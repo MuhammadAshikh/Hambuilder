@@ -20,9 +20,14 @@
 	"vars": {
 		"APP_ENV": "development",
 		"APP_ORIGIN": "http://127.0.0.1:5173",
-		"EMAIL_FROM": "no-reply@example.com"
+		"EMAIL_FROM": "no-reply@hamshake.com"
 	},
-	"send_email": [{ "name": "EMAIL" }],
+	"send_email": [
+		{
+			"name": "EMAIL",
+			"allowed_sender_addresses": ["no-reply@hamshake.com"]
+		}
+	],
 	"observability": {
 		"enabled": true
 	}

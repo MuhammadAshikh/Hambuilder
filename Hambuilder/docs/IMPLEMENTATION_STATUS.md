@@ -45,7 +45,7 @@ This checklist tracks the requested system by implementation phase. A phase is o
 - The React interface does not yet expose organization management, project CRUD, password recovery, or project-share management.
 - GitHub OAuth linking is implemented, but Copilot entitlement verification and AI generation are not. The AI endpoint returns 503.
 - The production Wrangler config intentionally lacks a D1 ID. `npm run deploy` is expected to stop until a real production database binding is added.
-- Production email requires an onboarded Cloudflare Email Service sender domain and `EMAIL_FROM`. The Worker uses the native `send_email` binding.
+- Production email uses `no-reply@hamshake.com`, an address on the enabled `hamshake.com` Cloudflare Email Service domain. The Worker uses the native `send_email` binding with an allowed-sender-address restriction.
 - `BETTER_AUTH_SECRET` is a required self-hosted Better Auth cryptographic secret, not a Better Auth API key. `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` identify the app's OAuth client; users authorize their own GitHub accounts, whose encrypted OAuth tokens are stored by Better Auth.
 - Cloudflare account credentials, production origin, D1/R2 resources, AI provider credentials, domain configuration, and billing requirements are not available in this workspace.
 - Generated-code storage and file generation, file editing, sandboxing, previews, generated-app databases, deployment, billing, and administration remain unimplemented.

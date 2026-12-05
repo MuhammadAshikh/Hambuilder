@@ -36,7 +36,7 @@ if (config.secrets?.required?.includes("BETTER_AUTH_SECRET") !== true) {
 if (
 	!config.send_email?.some((binding) => binding.name === "EMAIL") ||
 	!config.vars?.EMAIL_FROM ||
-	config.vars.EMAIL_FROM.includes("example.")
+	config.vars.EMAIL_FROM !== "no-reply@hamshake.com"
 ) {
 	console.error(
 		"Deployment blocked: configure the EMAIL send_email binding and an onboarded Cloudflare Email Service sender in apps/api/wrangler.jsonc.",

@@ -4,6 +4,6 @@
 # EMAIL_FROM must use a sender domain onboarded in Cloudflare Email Service.
 # GitHub OAuth app credentials identify this application; users authorize their own accounts in the browser.
 BETTER_AUTH_SECRET="replace-with-a-random-secret-at-least-32-characters"
-EMAIL_FROM="no-reply@example.com"
+EMAIL_FROM="no-reply@hamshake.com"
 # GITHUB_CLIENT_ID="your-github-oauth-app-client-id"
 # GITHUB_CLIENT_SECRET="your-github-oauth-app-client-secret"

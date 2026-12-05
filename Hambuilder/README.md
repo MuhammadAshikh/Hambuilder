@@ -32,7 +32,7 @@ Copy the Worker secret template beside the Wrangler config and replace the place
 Copy-Item apps/api/.dev.vars.example apps/api/.dev.vars
 ```
 
-Generate `BETTER_AUTH_SECRET` with `openssl rand -base64 32`. This is Better Auth's self-hosted signing/encryption secret, not a paid Better Auth API key. Set `EMAIL_FROM` to a sender address on a domain onboarded with Cloudflare Email Service. Local Wrangler email delivery is simulated unless you explicitly configure a remote binding. Do not commit `apps/api/.dev.vars`.
+Generate `BETTER_AUTH_SECRET` with `openssl rand -base64 32`. This is Better Auth's self-hosted signing/encryption secret, not a paid Better Auth API key. The application sends verification, reset, and invitation email from `no-reply@hamshake.com`, which is allowlisted on Cloudflare Email Service's `EMAIL` binding. Local Wrangler email delivery is simulated unless you explicitly configure a remote binding. Do not commit `apps/api/.dev.vars`.
 
 Apply the local D1 migration before starting the API:
 
