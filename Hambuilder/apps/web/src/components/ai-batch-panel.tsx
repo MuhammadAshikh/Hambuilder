@@ -1,11 +1,12 @@
-import { useMutation } from "@tanstack/react-query";
-import { useState, type KeyboardEvent } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Plus, Sparkles } from "lucide-react";
+import { useState, type FormEvent, type KeyboardEvent } from "react";
 import {
 	MAX_AI_BATCH_PROMPTS,
 	type ProjectAiBatchItem,
 	type ProjectResponse,
 } from "@hambuilder/shared-types";
-import { runAiBatch } from "../lib/api";
+import { createProject, runAiBatch } from "../lib/api";
 import { Button } from "./ui/button";
 
 type BatchResult = { prompt: string; item: ProjectAiBatchItem };
@@ -78,17 +79,41 @@ const EXAMPLE_PROMPTS = [
 ];
 
 export function AiBatchPanel({
+	organizationId,
 	projects,
 	activeProjectId,
 	onSelectProject,
 }: {
+	organizationId: string;
 	projects: ProjectResponse[];
 	activeProjectId: string;
 	onSelectProject: (projectId: string) => void;
 }) {
+	const queryClient = useQueryClient();
+	const [quickProjectName, setQuickProjectName] = useState("");
 	const [input, setInput] = useState("");
 	const [state, setState] = useState<BatchState | null>(null);
 	const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+
+	const quickCreate = useMutation({
+		mutationFn: () =>
+			createProject({
+				organizationId,
+				name: quickProjectName.trim(),
+			}),
+		onSuccess: async (created) => {
+			setQuickProjectName("");
+			onSelectProject(created.id);
+			await queryClient.invalidateQueries({ queryKey: ["projects"] });
+		},
+	});
+
+	function handleQuickCreate(event: FormEvent<HTMLFormElement>) {
+		event.preventDefault();
+		if (quickProjectName.trim()) {
+			quickCreate.mutate();
+		}
+	}
 
 	const prompts = parsePrompts(input);
 	const tooMany = prompts.length > MAX_AI_BATCH_PROMPTS;
@@ -157,29 +182,59 @@ export function AiBatchPanel({
 		<section
 			id="build-apps"
 			aria-labelledby="ai-batch-title"
-			className="mt-10 scroll-mt-6 rounded-2xl border border-slate-200 bg-white p-6 sm:p-7"
+			className="scroll-mt-6 rounded-2xl border border-slate-200/90 bg-white p-6 shadow-sm sm:p-7"
 		>
-			<div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+			<div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
 				<div>
-					<h2 id="ai-batch-title" className="text-lg font-semibold">
-						Build apps
-					</h2>
+					<div className="flex items-center gap-2">
+						<span className="flex size-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+							<Sparkles size={15} aria-hidden="true" />
+						</span>
+						<h2 id="ai-batch-title" className="text-lg font-semibold text-slate-950">
+							App prompt studio
+						</h2>
+					</div>
 					<p className="mt-1 text-sm text-slate-500">
-						Describe each app on its own line (up to {MAX_AI_BATCH_PROMPTS}). Every line is generated as a
+						Describe each app on its own line (up to {MAX_AI_BATCH_PROMPTS}). Every line generates a
 						separate, complete app.
 					</p>
 				</div>
 				{selectedProject && (
-					<p className="text-sm text-slate-500">
-						Building for <span className="font-medium text-slate-800">{selectedProject.name}</span>
-					</p>
+					<div className="inline-flex w-fit items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700">
+						<span>Project:</span>
+						<span className="font-semibold">{selectedProject.name}</span>
+					</div>
 				)}
 			</div>
 
 			{projects.length === 0 ? (
-				<p className="mt-5 rounded-lg border border-dashed border-slate-300 px-4 py-6 text-center text-sm text-slate-500">
-					Create a project above, then describe the apps you want to build in it.
-				</p>
+				<div className="mt-6 rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/60 to-slate-50 p-5 sm:p-6">
+					<h3 className="text-sm font-semibold text-slate-900">Create your first project to start building</h3>
+					<p className="mt-1 text-xs leading-5 text-slate-600">
+						Name a project for your apps (for example, &ldquo;Client Tools&rdquo; or &ldquo;SaaS Ideas&rdquo;),
+						then enter prompts to generate code.
+					</p>
+					<form className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center" onSubmit={handleQuickCreate}>
+						<input
+							required
+							maxLength={80}
+							aria-label="Project name"
+							value={quickProjectName}
+							onChange={(event) => setQuickProjectName(event.target.value)}
+							placeholder="My first AI app project"
+							className="block w-full flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+						/>
+						<Button type="submit" disabled={quickCreate.isPending || quickProjectName.trim() === ""}>
+							<Plus size={15} aria-hidden="true" />
+							{quickCreate.isPending ? "Creating…" : "Create project"}
+						</Button>
+					</form>
+					{quickCreate.isError && (
+						<div role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
+							{quickCreate.error.message}
+						</div>
+					)}
+				</div>
 			) : (
 				<div className="mt-5 space-y-4">
 					<label className="block text-sm font-medium text-slate-700">

@@ -3,7 +3,7 @@ import { Activity, Blocks, FolderKanban, LogOut, Plus, Settings2, Sparkles, type
 import { useState, type ReactNode } from "react";
 import { AiBatchPanel } from "./components/ai-batch-panel";
 import { AuthPanel } from "./components/auth-panel";
-import { LandingHero } from "./components/landing-hero";
+import { LandingHeader, LandingHero } from "./components/landing-hero";
 import { NewProjectForm } from "./components/new-project-form";
 import { WorkspaceSetup } from "./components/workspace-setup";
 import { Button } from "./components/ui/button";
@@ -50,10 +50,17 @@ function FullPageShell({ children }: { children: ReactNode }) {
 
 function LandingShell({ children }: { children: ReactNode }) {
 	return (
-		<div className="min-h-screen bg-[#f7f8fa] px-5 py-10 sm:px-8 lg:py-16">
-			<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-2 lg:gap-16">
-				<LandingHero />
-				<div className="w-full max-w-md justify-self-center lg:justify-self-end">{children}</div>
+		<div className="min-h-screen bg-gradient-to-b from-indigo-50/60 via-[#f7f8fa] to-[#f7f8fa]">
+			<LandingHeader />
+			<div className="px-5 py-10 sm:px-8 lg:py-16">
+				<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-12 lg:gap-12">
+					<div className="lg:col-span-7">
+						<LandingHero />
+					</div>
+					<div className="w-full max-w-md justify-self-center lg:col-span-5 lg:justify-self-end">
+						{children}
+					</div>
+				</div>
 			</div>
 		</div>
 	);
@@ -163,16 +170,23 @@ function App() {
 				</div>
 			</aside>
 
-			<div className="lg:pl-64">
-				<header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-5 sm:px-8">
-					<div className="flex items-center gap-2 text-sm text-slate-500">
+			<div className="min-w-0 lg:pl-64">
+				<header className="flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-5 sm:px-8">
+					<div className="flex min-w-0 items-center gap-2 text-sm text-slate-500">
 						<span className="font-semibold text-slate-900 lg:hidden">Hambuilder</span>
 						<span aria-hidden="true" className="hidden text-slate-300 lg:inline">
 							/
 						</span>
-						<span>Projects</span>
+						<span className="truncate font-medium text-slate-700">
+							{organizations.data[0]?.name ?? "Workspace"}
+						</span>
+						<span className="hidden rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 sm:inline-block">
+							Claude Haiku 5.5
+						</span>
 					</div>
-					<div className="text-sm text-slate-500">{session.data?.user.email}</div>
+					<div className="max-w-[200px] truncate text-sm text-slate-500 sm:max-w-xs">
+						{session.data?.user.email}
+					</div>
 				</header>
 
 				<nav
@@ -202,19 +216,25 @@ function App() {
 					</button>
 				</nav>
 
-				<main className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
-					<div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
+				<main className="mx-auto max-w-5xl px-5 py-8 sm:px-8 sm:py-12">
+					<div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
 						<div>
-							<h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Projects</h1>
+							<div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+								<Sparkles size={12} aria-hidden="true" />
+								AI App Builder
+							</div>
+							<h1 className="mt-3 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
+								What do you want to build?
+							</h1>
 							<p className="mt-2 max-w-xl text-sm leading-6 text-slate-500 sm:text-base">
-								Each project holds a set of apps. Pick one, describe the apps you want, and generate
-								them in a batch.
+								Describe your apps in plain language and generate working code in batches.
 							</p>
 						</div>
 						<Button
 							type="button"
 							aria-expanded={creatingProject}
 							onClick={() => setCreatingProject((open) => !open)}
+							className="shrink-0 self-start sm:self-auto"
 						>
 							<Plus size={16} aria-hidden="true" />
 							New project
@@ -222,7 +242,7 @@ function App() {
 					</div>
 
 					{creatingProject && (
-						<div className="mt-6">
+						<div className="mb-8">
 							<NewProjectForm
 								organizationId={organizationId}
 								onDone={() => setCreatingProject(false)}
@@ -230,10 +250,24 @@ function App() {
 						</div>
 					)}
 
-					<section aria-labelledby="project-list-title" className="mt-8">
-						<h2 id="project-list-title" className="text-sm font-semibold text-slate-700">
-							Your projects
-						</h2>
+					<AiBatchPanel
+						organizationId={organizationId}
+						projects={projects.data ?? []}
+						activeProjectId={activeProjectId}
+						onSelectProject={setActiveProjectId}
+					/>
+
+					<section aria-labelledby="project-list-title" className="mt-10">
+						<div className="flex items-center justify-between">
+							<h2 id="project-list-title" className="text-sm font-semibold text-slate-700">
+								Your projects
+							</h2>
+							{projects.isSuccess && projects.data.length > 0 && (
+								<span className="text-xs text-slate-400">
+									{projects.data.length} {projects.data.length === 1 ? "project" : "projects"}
+								</span>
+							)}
+						</div>
 						{projects.isPending && (
 							<p role="status" className="mt-3 text-sm text-slate-500">
 								Loading projects…
@@ -249,7 +283,7 @@ function App() {
 						)}
 						{projects.isSuccess && projects.data.length === 0 && (
 							<p className="mt-3 text-sm text-slate-500">
-								No projects yet. Create one to start building apps.
+								No projects yet. Create one in the studio above or with New project.
 							</p>
 						)}
 						{projects.isSuccess && projects.data.length > 0 && (
@@ -263,7 +297,7 @@ function App() {
 												isActive ? "border-indigo-300 ring-2 ring-indigo-100" : "border-slate-200"
 											}`}
 										>
-											<div className="font-medium">{project.name}</div>
+											<div className="font-medium text-slate-950">{project.name}</div>
 											{project.description && (
 												<p className="mt-1 line-clamp-2 text-sm text-slate-500">{project.description}</p>
 											)}
@@ -289,12 +323,6 @@ function App() {
 							</ul>
 						)}
 					</section>
-
-					<AiBatchPanel
-						projects={projects.data ?? []}
-						activeProjectId={activeProjectId}
-						onSelectProject={setActiveProjectId}
-					/>
 				</main>
 
 			</div>
