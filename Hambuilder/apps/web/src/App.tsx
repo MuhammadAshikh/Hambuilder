@@ -13,22 +13,22 @@ const QUICK_TEMPLATES = [
 	{
 		label: "SaaS Pricing Page",
 		prompt:
-			"Build a modern SaaS pricing page in a single HTML file with Tailwind CDN and a monthly/yearly toggle",
+			"Build a modern SaaS pricing page with React, Tailwind CSS, and a monthly/yearly toggle",
 	},
 	{
 		label: "Pomodoro Timer",
 		prompt:
-			"Build a Pomodoro focus timer app in a single HTML file with start, pause, reset, and session counter",
+			"Build a Pomodoro focus timer app with React, Tailwind CSS, start, pause, reset, and session counter",
 	},
 	{
 		label: "Expense Tracker",
 		prompt:
-			"Build a personal expense tracker in a single HTML file with category breakdown and add-expense form",
+			"Build a personal expense tracker with React, Tailwind CSS, category breakdown, and add-expense form",
 	},
 	{
 		label: "Habit Tracker",
 		prompt:
-			"Build a daily habit tracker in a single HTML file with streak counts and interactive check-ins",
+			"Build a daily habit tracker with React, Tailwind CSS, streak counts, and interactive check-ins",
 	},
 ];
 
@@ -254,7 +254,7 @@ function App() {
 							rows={3}
 							value={heroPrompt}
 							onChange={(e) => setHeroPrompt(e.target.value)}
-							placeholder="Build a modern SaaS analytics dashboard in a single HTML file with charts and dark mode…"
+							placeholder="Build a modern SaaS analytics dashboard with React, Tailwind CSS, charts, and dark mode…"
 							className="block w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
 						<div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">

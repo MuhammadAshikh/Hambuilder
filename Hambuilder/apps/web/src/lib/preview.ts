@@ -109,3 +109,63 @@ export function toPreviewHtml(code: string): string | null {
 	}
 	return extractCodeAndPreview(code).previewHtml;
 }
+
+export function languageForPath(
+	path: string,
+): "html" | "typescript" | "javascript" | "css" | "json" | "markdown" {
+	if (path.endsWith(".ts") || path.endsWith(".tsx")) return "typescript";
+	if (path.endsWith(".js") || path.endsWith(".jsx") || path.endsWith(".mjs")) return "javascript";
+	if (path.endsWith(".css")) return "css";
+	if (path.endsWith(".json") || path.endsWith(".jsonc")) return "json";
+	if (path.endsWith(".html") || path.endsWith(".htm")) return "html";
+	return "markdown";
+}
+
+export function buildMultiFilePreviewHtml(files: Record<string, string>): string | null {
+	const indexHtml = files["index.html"];
+	const appTsx = files["src/App.tsx"] ?? files["src/app.tsx"];
+
+	if (indexHtml && !indexHtml.includes('/src/main.tsx') && !appTsx) {
+		return indexHtml;
+	}
+
+	if (!appTsx) {
+		return indexHtml ?? null;
+	}
+
+	const cssContent = Object.entries(files)
+		.filter(([p]) => p.endsWith(".css"))
+		.map(([, c]) => c)
+		.join("\n");
+
+	// Strip ES imports/exports for in-browser Babel preview of App.tsx
+	const transformedSource = appTsx
+		.replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+		.replace(/^import\s+["'][^"']+["'];?\s*$/gm, "")
+		.replace(/export\s+default\s+/g, "const __DefaultApp__ = ")
+		.replace(/export\s+(function|const|class)\s+/g, "$1 ");
+
+	return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>${cssContent}</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react,typescript">
+const { useState, useEffect, useMemo, useRef, useCallback } = React;
+${transformedSource}
+const RootComp = typeof __DefaultApp__ !== "undefined" ? __DefaultApp__ : (typeof App !== "undefined" ? App : null);
+if (RootComp) {
+  ReactDOM.createRoot(document.getElementById("root")).render(<RootComp />);
+}
+</script>
+</body>
+</html>`;
+}

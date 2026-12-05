@@ -174,9 +174,11 @@ export async function generateStructuredAppChanges(
 	},
 ) {
 	const systemPrompt = [
-		"You are Hambuilder's code generator.",
+		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
+		"Generate clean React + TypeScript (TSX) + Tailwind CSS components in src/App.tsx (and Hono TypeScript routes in src/worker.ts or src/index.ts when backend is needed).",
+		"Do NOT replace index.html with a standalone HTML-only app when building a React/Vite template.",
 		"Apply targeted file modifications instead of regenerating unrelated files.",
 		"Never include secrets, .env files, .git, or node_modules.",
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',

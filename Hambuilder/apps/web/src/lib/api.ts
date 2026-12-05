@@ -3,10 +3,18 @@ import {
 	authSessionResponseSchema,
 	organizationResponseSchema,
 	projectAiBatchResultsResponseSchema,
+	projectDeploymentSchema,
+	projectFileMetaSchema,
 	projectResponseSchema,
+	projectVersionSchema,
+	stackSelectionSchema,
 	type AuthSessionResponse,
 	type OrganizationResponse,
+	type ProjectDeployment,
+	type ProjectFileMeta,
 	type ProjectResponse,
+	type ProjectVersion,
+	type StackSelection,
 } from "@hambuilder/shared-types";
 export class ApiError extends Error {
 	readonly status: number;
@@ -118,4 +126,120 @@ export async function runAiBatch(projectId: string, prompts: string[]) {
 		"Batch generation failed.",
 	);
 	return projectAiBatchResultsResponseSchema.parse(body).results;
+}
+
+export async function generateProjectApp(
+	projectId: string,
+	prompt: string,
+	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
+): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
+	const body = (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/generate`,
+		{ method: "POST", body: JSON.stringify({ prompt, templateId }) },
+		"App generation failed.",
+	)) as { stack: unknown; version: unknown; summary: string };
+	return {
+		stack: stackSelectionSchema.parse(body.stack),
+		version: projectVersionSchema.parse(body.version),
+		summary: String(body.summary ?? ""),
+	};
+}
+
+export async function listProjectVersions(
+	projectId: string,
+): Promise<{ currentVersionId: string | null; versions: ProjectVersion[] }> {
+	const body = (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/versions`,
+		{ method: "GET" },
+		"Could not load version history.",
+	)) as { currentVersionId: string | null; versions: unknown[] };
+	return {
+		currentVersionId: body.currentVersionId,
+		versions: projectVersionSchema.array().parse(body.versions),
+	};
+}
+
+export async function getVersionFiles(
+	projectId: string,
+	versionId: string,
+): Promise<ProjectFileMeta[]> {
+	const body = (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/files`,
+		{ method: "GET" },
+		"Could not load project files.",
+	)) as { files: unknown[] };
+	return projectFileMetaSchema.array().parse(body.files);
+}
+
+export async function getVersionFileContent(
+	projectId: string,
+	versionId: string,
+	path: string,
+): Promise<{ path: string; sha256: string; sizeBytes: number; content: string }> {
+	return (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/file?path=${encodeURIComponent(path)}`,
+		{ method: "GET" },
+		"Could not load file content.",
+	)) as { path: string; sha256: string; sizeBytes: number; content: string };
+}
+
+export async function commitProjectRevision(
+	projectId: string,
+	input: {
+		message: string;
+		upsertFiles: { path: string; content: string }[];
+		deletePaths?: string[];
+	},
+): Promise<ProjectVersion> {
+	const body = (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/versions`,
+		{
+			method: "POST",
+			body: JSON.stringify({
+				message: input.message,
+				checkpointType: "manual",
+				upsertFiles: input.upsertFiles,
+				deletePaths: input.deletePaths ?? [],
+			}),
+		},
+		"Could not save revision.",
+	)) as { version: unknown };
+	return projectVersionSchema.parse(body.version);
+}
+
+export async function restoreProjectVersion(
+	projectId: string,
+	targetVersionId: string,
+): Promise<ProjectVersion> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/versions/restore`,
+		{ method: "POST", body: JSON.stringify({ targetVersionId }) },
+		"Could not restore version.",
+	);
+	return projectVersionSchema.parse(body);
+}
+
+export async function exportProjectBundle(
+	projectId: string,
+	versionId?: string,
+): Promise<{ versionId: string; files: { path: string; sha256: string; content: string }[] }> {
+	const query = versionId ? `?versionId=${encodeURIComponent(versionId)}` : "";
+	return (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/export${query}`,
+		{ method: "GET" },
+		"Could not export project.",
+	)) as { versionId: string; files: { path: string; sha256: string; content: string }[] };
+}
+
+export async function deployProject(
+	projectId: string,
+	environment: "preview" | "production",
+	versionId?: string,
+): Promise<ProjectDeployment> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/deployments`,
+		{ method: "POST", body: JSON.stringify({ environment, versionId }) },
+		"Deployment failed.",
+	);
+	return projectDeploymentSchema.parse(body);
 }
