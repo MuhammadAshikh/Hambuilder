@@ -1,31 +1,41 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Blocks, FolderKanban, LogOut, Plus, Settings2, Sparkles, type LucideIcon } from "lucide-react";
+import { ArrowRight, Blocks, Code2, LogOut, Plus, Sparkles } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { AiBatchPanel } from "./components/ai-batch-panel";
 import { AuthPanel } from "./components/auth-panel";
+import { BuilderStudio } from "./components/builder-studio";
 import { LandingHeader, LandingHero } from "./components/landing-hero";
 import { NewProjectForm } from "./components/new-project-form";
-import { WorkspaceSetup } from "./components/workspace-setup";
 import { Button } from "./components/ui/button";
-import { getSession, listOrganizations, listProjects, signOut } from "./lib/api";
+import { WorkspaceSetup } from "./components/workspace-setup";
+import { createProject, getSession, listOrganizations, listProjects, signOut } from "./lib/api";
 
-function ComingSoonItem({ icon: Icon, label }: { icon: LucideIcon; label: string }) {
-	return (
-		<div
-			aria-disabled="true"
-			className="flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm text-slate-400"
-		>
-			<Icon size={17} aria-hidden="true" />
-			<span>{label}</span>
-			<span className="ml-auto text-[10px] font-semibold uppercase tracking-wide">Coming soon</span>
-		</div>
-	);
-}
+const QUICK_TEMPLATES = [
+	{
+		label: "SaaS Pricing Page",
+		prompt:
+			"Build a modern SaaS pricing page in a single HTML file with Tailwind CDN and a monthly/yearly toggle",
+	},
+	{
+		label: "Pomodoro Timer",
+		prompt:
+			"Build a Pomodoro focus timer app in a single HTML file with start, pause, reset, and session counter",
+	},
+	{
+		label: "Expense Tracker",
+		prompt:
+			"Build a personal expense tracker in a single HTML file with category breakdown and add-expense form",
+	},
+	{
+		label: "Habit Tracker",
+		prompt:
+			"Build a daily habit tracker in a single HTML file with streak counts and interactive check-ins",
+	},
+];
 
 function FullPageStatus({ message, isError = false }: { message: string; isError?: boolean }) {
 	return (
-		<div className="flex min-h-screen items-center justify-center bg-[#f7f8fa] px-5 text-sm text-slate-600">
-			<p role={isError ? "alert" : "status"} className={isError ? "text-rose-700" : undefined}>
+		<div className="flex min-h-screen items-center justify-center bg-zinc-950 px-5 text-sm text-zinc-400">
+			<p role={isError ? "alert" : "status"} className={isError ? "text-rose-400" : undefined}>
 				{message}
 			</p>
 		</div>
@@ -34,13 +44,13 @@ function FullPageStatus({ message, isError = false }: { message: string; isError
 
 function FullPageShell({ children }: { children: ReactNode }) {
 	return (
-		<div className="flex min-h-screen items-center justify-center bg-[#f7f8fa] px-5 py-10">
+		<div className="flex min-h-screen items-center justify-center bg-zinc-950 px-5 py-10 text-zinc-100">
 			<div className="w-full max-w-md">
 				<div className="mb-8 flex items-center justify-center gap-3">
 					<span className="flex size-9 items-center justify-center rounded-xl bg-indigo-600 text-white">
 						<Blocks size={19} aria-hidden="true" />
 					</span>
-					<span className="text-sm font-semibold tracking-tight text-slate-950">Hambuilder</span>
+					<span className="text-sm font-semibold tracking-tight text-white">Hambuilder</span>
 				</div>
 				{children}
 			</div>
@@ -50,15 +60,18 @@ function FullPageShell({ children }: { children: ReactNode }) {
 
 function LandingShell({ children }: { children: ReactNode }) {
 	return (
-		<div className="min-h-screen bg-gradient-to-b from-indigo-50/60 via-[#f7f8fa] to-[#f7f8fa]">
-			<LandingHeader />
-			<div className="px-5 py-10 sm:px-8 lg:py-16">
-				<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-12 lg:gap-12">
-					<div className="lg:col-span-7">
-						<LandingHero />
-					</div>
-					<div className="w-full max-w-md justify-self-center lg:col-span-5 lg:justify-self-end">
-						{children}
+		<div className="min-h-screen bg-zinc-950 text-zinc-100">
+			<div className="pointer-events-none fixed inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_70%)]" />
+			<div className="relative">
+				<LandingHeader />
+				<div className="px-5 py-12 sm:px-8 lg:py-20">
+					<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-12 lg:gap-12">
+						<div className="lg:col-span-7">
+							<LandingHero />
+						</div>
+						<div className="w-full max-w-md justify-self-center lg:col-span-5 lg:justify-self-end">
+							{children}
+						</div>
 					</div>
 				</div>
 			</div>
@@ -69,7 +82,9 @@ function LandingShell({ children }: { children: ReactNode }) {
 function App() {
 	const queryClient = useQueryClient();
 	const [creatingProject, setCreatingProject] = useState(false);
-	const [activeProjectId, setActiveProjectId] = useState("");
+	const [heroPrompt, setHeroPrompt] = useState("");
+	const [studioProjectId, setStudioProjectId] = useState<string | null>(null);
+	const [studioInitialPrompt, setStudioInitialPrompt] = useState<string | undefined>(undefined);
 
 	const session = useQuery({ queryKey: ["session"], queryFn: getSession, retry: false });
 	const signedIn = Boolean(session.data);
@@ -89,6 +104,26 @@ function App() {
 		retry: false,
 	});
 
+	const quickStartProject = useMutation({
+		mutationFn: async (promptText: string) => {
+			const existing = projects.data?.[0];
+			if (existing) {
+				return { projectId: existing.id, promptText };
+			}
+			const created = await createProject({
+				organizationId,
+				name: "My AI Apps",
+				description: "Created from Hambuilder prompt studio",
+			});
+			await queryClient.invalidateQueries({ queryKey: ["projects"] });
+			return { projectId: created.id, promptText };
+		},
+		onSuccess: ({ projectId, promptText }) => {
+			setStudioInitialPrompt(promptText);
+			setStudioProjectId(projectId);
+		},
+	});
+
 	const logout = useMutation({
 		mutationFn: signOut,
 		onSettled: () => {
@@ -96,6 +131,7 @@ function App() {
 			queryClient.removeQueries({ queryKey: ["projects"] });
 			queryClient.setQueryData(["session"], null);
 			setCreatingProject(false);
+			setStudioProjectId(null);
 		},
 	});
 
@@ -131,118 +167,147 @@ function App() {
 		);
 	}
 
+	const projectList = projects.data ?? [];
+
+	if (studioProjectId) {
+		const validId = projectList.some((p) => p.id === studioProjectId)
+			? studioProjectId
+			: (projectList[0]?.id ?? studioProjectId);
+		return (
+			<BuilderStudio
+				projects={projectList}
+				projectId={validId}
+				initialPrompt={studioInitialPrompt}
+				onSelectProject={(id) => {
+					setStudioInitialPrompt(undefined);
+					setStudioProjectId(id);
+				}}
+				onBack={() => setStudioProjectId(null)}
+			/>
+		);
+	}
+
 	return (
-		<div className="min-h-screen bg-[#f7f8fa] text-slate-950">
-			<aside className="fixed inset-y-0 left-0 hidden w-64 border-r border-slate-200 bg-white px-4 py-5 lg:flex lg:flex-col">
-				<a className="flex items-center gap-3 px-2" href="/" aria-label="Hambuilder home">
-					<span className="flex size-9 items-center justify-center rounded-xl bg-indigo-600 text-white">
-						<Blocks size={19} aria-hidden="true" />
-					</span>
-					<span className="text-sm font-semibold tracking-tight">Hambuilder</span>
-				</a>
+		<div className="min-h-screen bg-zinc-950 text-zinc-100">
+			<div className="pointer-events-none fixed inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_70%)]" />
 
-				<div className="mt-10 px-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
-					Workspace
-				</div>
-				<nav aria-label="Workspace navigation" className="mt-3 space-y-1">
-					<a
-						href="/"
-						aria-current="page"
-						className="flex items-center gap-3 rounded-lg bg-indigo-50 px-3 py-2.5 text-sm font-medium text-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-					>
-						<FolderKanban size={17} aria-hidden="true" />
-						Projects
-					</a>
-					<ComingSoonItem icon={Activity} label="Usage" />
-				</nav>
-
-				<div className="mt-auto border-t border-slate-100 pt-4">
-					<ComingSoonItem icon={Settings2} label="Settings" />
-					<button
-						type="button"
-						onClick={() => logout.mutate()}
-						disabled={logout.isPending}
-						className="mt-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-slate-600 hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50"
-					>
-						<LogOut size={17} aria-hidden="true" />
-						Sign out
-					</button>
-				</div>
-			</aside>
-
-			<div className="min-w-0 lg:pl-64">
-				<header className="flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-5 sm:px-8">
-					<div className="flex min-w-0 items-center gap-2 text-sm text-slate-500">
-						<span className="font-semibold text-slate-900 lg:hidden">Hambuilder</span>
-						<span aria-hidden="true" className="hidden text-slate-300 lg:inline">
-							/
+			<header className="relative border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
+				<div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-5 sm:px-8">
+					<div className="flex min-w-0 items-center gap-3">
+						<span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white">
+							<Blocks size={17} aria-hidden="true" />
 						</span>
-						<span className="truncate font-medium text-slate-700">
-							{organizations.data[0]?.name ?? "Workspace"}
+						<span className="text-sm font-semibold tracking-tight text-white">Hambuilder</span>
+						<span className="hidden rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-400 sm:inline-block">
+							{organizations.data[0]?.name}
 						</span>
-						<span className="hidden rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 sm:inline-block">
+						<span className="hidden items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-xs font-medium text-indigo-300 md:inline-flex">
+							<Sparkles size={11} aria-hidden="true" />
 							Claude Haiku 5.5
 						</span>
 					</div>
-					<div className="max-w-[200px] truncate text-sm text-slate-500 sm:max-w-xs">
-						{session.data?.user.email}
+
+					<div className="flex items-center gap-3">
+						<span className="hidden max-w-[200px] truncate text-xs text-zinc-400 sm:inline">
+							{session.data?.user.email}
+						</span>
+						<button
+							type="button"
+							onClick={() => logout.mutate()}
+							disabled={logout.isPending}
+							className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-50"
+						>
+							<LogOut size={13} aria-hidden="true" />
+							Sign out
+						</button>
 					</div>
-				</header>
+				</div>
+			</header>
 
-				<nav
-					aria-label="Mobile navigation"
-					className="flex items-center gap-2 overflow-x-auto border-b border-slate-200 bg-white px-5 py-2 lg:hidden"
-				>
-					<a
-						href="/"
-						aria-current="page"
-						className="rounded-lg bg-indigo-50 px-3 py-1.5 text-sm font-medium text-indigo-700"
+			<main className="relative mx-auto max-w-5xl px-5 py-12 sm:px-8 sm:py-16">
+				<section aria-labelledby="builder-hero-title" className="mx-auto max-w-3xl text-center">
+					<div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
+						<Sparkles size={12} aria-hidden="true" />
+						AI App Builder
+					</div>
+					<h1
+						id="builder-hero-title"
+						className="mt-4 text-4xl font-semibold tracking-tight text-white sm:text-5xl"
 					>
-						Projects
-					</a>
-					<span className="rounded-lg px-3 py-1.5 text-sm text-slate-400" aria-disabled="true">
-						Usage (soon)
-					</span>
-					<span className="rounded-lg px-3 py-1.5 text-sm text-slate-400" aria-disabled="true">
-						Settings (soon)
-					</span>
-					<button
-						type="button"
-						onClick={() => logout.mutate()}
-						disabled={logout.isPending}
-						className="ml-auto rounded-lg px-3 py-1.5 text-sm text-slate-600 disabled:opacity-50"
-					>
-						Sign out
-					</button>
-				</nav>
+						What do you want to build?
+					</h1>
+					<p className="mt-3 text-sm leading-6 text-zinc-400 sm:text-base">
+						Describe an app in plain English, then edit the code and test the live preview in the
+						studio.
+					</p>
 
-				<main className="mx-auto max-w-5xl px-5 py-8 sm:px-8 sm:py-12">
-					<div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+					<div className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-3 text-left shadow-2xl focus-within:border-indigo-500">
+						<textarea
+							aria-label="Describe the app you want to build"
+							rows={3}
+							value={heroPrompt}
+							onChange={(e) => setHeroPrompt(e.target.value)}
+							placeholder="Build a modern SaaS analytics dashboard in a single HTML file with charts and dark mode…"
+							className="block w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+						/>
+						<div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+							<span className="text-xs text-zinc-500">
+								Opens Code &amp; Live Preview Studio
+							</span>
+							<Button
+								type="button"
+								disabled={quickStartProject.isPending || heroPrompt.trim() === ""}
+								onClick={() => quickStartProject.mutate(heroPrompt.trim())}
+							>
+								{quickStartProject.isPending ? "Opening…" : "Open Studio"}
+								<ArrowRight size={15} aria-hidden="true" />
+							</Button>
+						</div>
+					</div>
+
+					{quickStartProject.isError && (
+						<div role="alert" className="mt-3 rounded-lg bg-rose-950/70 px-3 py-2 text-xs text-rose-200">
+							{quickStartProject.error.message}
+						</div>
+					)}
+
+					<div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+						{QUICK_TEMPLATES.map((tpl) => (
+							<button
+								key={tpl.label}
+								type="button"
+								onClick={() => setHeroPrompt(tpl.prompt)}
+								className="rounded-full border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900 hover:text-white"
+							>
+								{tpl.label}
+							</button>
+						))}
+					</div>
+				</section>
+
+				<section aria-labelledby="project-list-title" className="mt-16">
+					<div className="flex items-center justify-between gap-4">
 						<div>
-							<div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
-								<Sparkles size={12} aria-hidden="true" />
-								AI App Builder
-							</div>
-							<h1 className="mt-3 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
-								What do you want to build?
-							</h1>
-							<p className="mt-2 max-w-xl text-sm leading-6 text-slate-500 sm:text-base">
-								Describe your apps in plain language and generate working code in batches.
+							<h2 id="project-list-title" className="text-base font-semibold text-white">
+								Your projects
+							</h2>
+							<p className="mt-0.5 text-xs text-zinc-400">
+								Open any project in the Code &amp; Preview Studio.
 							</p>
 						</div>
 						<Button
 							type="button"
+							size="sm"
 							aria-expanded={creatingProject}
 							onClick={() => setCreatingProject((open) => !open)}
-							className="shrink-0 self-start sm:self-auto"
 						>
-							<Plus size={16} aria-hidden="true" />
+							<Plus size={15} aria-hidden="true" />
 							New project
 						</Button>
 					</div>
 
 					{creatingProject && (
-						<div className="mb-8">
+						<div className="mt-5">
 							<NewProjectForm
 								organizationId={organizationId}
 								onDone={() => setCreatingProject(false)}
@@ -250,82 +315,59 @@ function App() {
 						</div>
 					)}
 
-					<AiBatchPanel
-						organizationId={organizationId}
-						projects={projects.data ?? []}
-						activeProjectId={activeProjectId}
-						onSelectProject={setActiveProjectId}
-					/>
-
-					<section aria-labelledby="project-list-title" className="mt-10">
-						<div className="flex items-center justify-between">
-							<h2 id="project-list-title" className="text-sm font-semibold text-slate-700">
-								Your projects
-							</h2>
-							{projects.isSuccess && projects.data.length > 0 && (
-								<span className="text-xs text-slate-400">
-									{projects.data.length} {projects.data.length === 1 ? "project" : "projects"}
-								</span>
-							)}
+					{projects.isPending && (
+						<p role="status" className="mt-5 text-sm text-zinc-400">
+							Loading projects…
+						</p>
+					)}
+					{projects.isError && (
+						<div
+							role="alert"
+							className="mt-5 rounded-xl border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200"
+						>
+							{projects.error.message}
 						</div>
-						{projects.isPending && (
-							<p role="status" className="mt-3 text-sm text-slate-500">
-								Loading projects…
+					)}
+					{projects.isSuccess && projectList.length === 0 && (
+						<div className="mt-5 rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center">
+							<p className="text-sm text-zinc-400">
+								No projects yet. Type a prompt above to auto-create one and launch the studio, or
+								click New project.
 							</p>
-						)}
-						{projects.isError && (
-							<div
-								role="alert"
-								className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
-							>
-								{projects.error.message}
-							</div>
-						)}
-						{projects.isSuccess && projects.data.length === 0 && (
-							<p className="mt-3 text-sm text-slate-500">
-								No projects yet. Create one in the studio above or with New project.
-							</p>
-						)}
-						{projects.isSuccess && projects.data.length > 0 && (
-							<ul className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-								{projects.data.map((project) => {
-									const isActive = project.id === activeProjectId;
-									return (
-										<li
-											key={project.id}
-											className={`flex flex-col rounded-xl border bg-white p-4 ${
-												isActive ? "border-indigo-300 ring-2 ring-indigo-100" : "border-slate-200"
-											}`}
-										>
-											<div className="font-medium text-slate-950">{project.name}</div>
-											{project.description && (
-												<p className="mt-1 line-clamp-2 text-sm text-slate-500">{project.description}</p>
-											)}
-											<Button
-												type="button"
-												variant={isActive ? "default" : "outline"}
-												size="sm"
-												className="mt-4 self-start"
-												aria-pressed={isActive}
-												onClick={() => {
-													setActiveProjectId(project.id);
-													document
-														.getElementById("build-apps")
-														?.scrollIntoView({ behavior: "smooth", block: "start" });
-												}}
-											>
-												<Sparkles size={14} aria-hidden="true" />
-												{isActive ? "Building here" : "Build apps"}
-											</Button>
-										</li>
-									);
-								})}
-							</ul>
-						)}
-					</section>
-				</main>
-
-			</div>
+						</div>
+					)}
+					{projects.isSuccess && projectList.length > 0 && (
+						<ul className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+							{projectList.map((project) => (
+								<li
+									key={project.id}
+									className="flex flex-col justify-between rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 transition hover:border-zinc-700"
+								>
+									<div>
+										<div className="font-medium text-white">{project.name}</div>
+										{project.description && (
+											<p className="mt-1.5 line-clamp-2 text-xs leading-5 text-zinc-400">
+												{project.description}
+											</p>
+										)}
+									</div>
+									<button
+										type="button"
+										onClick={() => {
+											setStudioInitialPrompt(undefined);
+											setStudioProjectId(project.id);
+										}}
+										className="mt-5 inline-flex w-fit items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+									>
+										<Code2 size={13} aria-hidden="true" />
+										Open Code &amp; Preview
+									</button>
+								</li>
+							))}
+						</ul>
+					)}
+				</section>
+			</main>
 		</div>
 	);
 }

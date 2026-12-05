@@ -4,7 +4,7 @@ import { signIn, signUp } from "../lib/api";
 import { Button } from "./ui/button";
 
 const inputClass =
-	"mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500";
+	"mt-1 block w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500";
 
 type Mode = "signin" | "signup";
 
@@ -42,18 +42,18 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 
 	if (pendingVerification) {
 		return (
-			<section aria-labelledby="auth-title" className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-				<h1 id="auth-title" className="text-2xl font-semibold tracking-tight">
+			<section aria-labelledby="auth-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-8 shadow-2xl">
+				<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-white">
 					Check your email
 				</h1>
-				<p className="mt-3 text-sm leading-6 text-slate-600">
-					We sent a verification link to <strong>{pendingVerification}</strong>. Open it, then sign in
+				<p className="mt-3 text-sm leading-6 text-zinc-400">
+					We sent a verification link to <strong className="text-zinc-200">{pendingVerification}</strong>. Open it, then sign in
 					here.
 				</p>
 				<Button
 					type="button"
 					variant="outline"
-					className="mt-6 w-full"
+					className="mt-6 w-full border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700"
 					onClick={() => {
 						setPendingVerification(null);
 						setMode("signin");
@@ -68,11 +68,11 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 	const isSignUp = mode === "signup";
 
 	return (
-		<section aria-labelledby="auth-title" className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-			<h1 id="auth-title" className="text-2xl font-semibold tracking-tight">
+		<section aria-labelledby="auth-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-8 shadow-2xl">
+			<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-white">
 				{isSignUp ? "Create your account" : "Sign in to Hambuilder"}
 			</h1>
-			<p className="mt-2 text-sm text-slate-500">
+			<p className="mt-2 text-sm text-zinc-400">
 				{isSignUp
 					? "Choose any password you like."
 					: "Use the email and password for your account."}
@@ -80,7 +80,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 
 			<form className="mt-6 space-y-4" onSubmit={handleSubmit}>
 				{isSignUp && (
-					<label className="block text-sm font-medium text-slate-700">
+					<label className="block text-sm font-medium text-zinc-300">
 						Name
 						<input
 							required
@@ -91,7 +91,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 						/>
 					</label>
 				)}
-				<label className="block text-sm font-medium text-slate-700">
+				<label className="block text-sm font-medium text-zinc-300">
 					Email
 					<input
 						required
@@ -102,7 +102,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 						className={inputClass}
 					/>
 				</label>
-				<label className="block text-sm font-medium text-slate-700">
+				<label className="block text-sm font-medium text-zinc-300">
 					Password
 					<input
 						required
@@ -116,7 +116,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 				</label>
 
 				{submit.isError && (
-					<div role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800">
+					<div role="alert" className="rounded-lg bg-rose-950/70 px-3 py-2 text-sm text-rose-200">
 						{submit.error.message}
 					</div>
 				)}
@@ -128,7 +128,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 
 			<button
 				type="button"
-				className="mt-5 w-full text-center text-sm text-indigo-700 hover:underline"
+				className="mt-5 w-full text-center text-sm text-indigo-400 hover:underline"
 				onClick={() => {
 					submit.reset();
 					setMode(isSignUp ? "signin" : "signup");

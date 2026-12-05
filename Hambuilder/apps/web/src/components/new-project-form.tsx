@@ -33,41 +33,48 @@ export function NewProjectForm({
 	}
 
 	return (
-		<section aria-labelledby="new-project-title" className="mt-8 rounded-2xl border border-slate-200 bg-white p-6">
-			<h2 id="new-project-title" className="text-lg font-semibold">
+		<section aria-labelledby="new-project-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 shadow-xl">
+			<h2 id="new-project-title" className="text-lg font-semibold text-white">
 				New project
 			</h2>
 
 			<form className="mt-5 space-y-4" onSubmit={handleSubmit}>
-				<label className="block text-sm font-medium text-slate-700">
+				<label className="block text-sm font-medium text-zinc-300">
 					Name
 					<input
 						required
 						maxLength={80}
 						value={name}
 						onChange={(event) => setName(event.target.value)}
-						className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+						placeholder="SaaS Starter"
+						className="mt-1 block w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
 					/>
 				</label>
-				<label className="block text-sm font-medium text-slate-700">
-					Description <span className="font-normal text-slate-400">(optional)</span>
+				<label className="block text-sm font-medium text-zinc-300">
+					Description <span className="font-normal text-zinc-500">(optional)</span>
 					<textarea
 						maxLength={500}
 						rows={3}
 						value={description}
 						onChange={(event) => setDescription(event.target.value)}
-						className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+						placeholder="What are you building in this project?"
+						className="mt-1 block w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
 					/>
 				</label>
 
 				{create.isError && (
-					<div role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800">
+					<div role="alert" className="rounded-lg bg-rose-950/70 px-3 py-2 text-sm text-rose-200">
 						{create.error.message}
 					</div>
 				)}
 
 				<div className="flex justify-end gap-2">
-					<Button type="button" variant="outline" onClick={onDone}>
+					<Button
+						type="button"
+						variant="outline"
+						className="border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+						onClick={onDone}
+					>
 						Cancel
 					</Button>
 					<Button type="submit" disabled={create.isPending || name.trim() === ""}>
