@@ -12,6 +12,26 @@ export const apiErrorResponseSchema = z.object({
 	error: z.string().min(1),
 });
 
+export const authSessionResponseSchema = z
+	.object({
+		user: z.object({
+			id: z.string().min(1),
+			name: z.string(),
+			email: z.string().email(),
+		}),
+	})
+	.nullable();
+
+export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>;
+
+export const organizationResponseSchema = z.object({
+	id: z.string().min(1),
+	name: z.string().min(1),
+	slug: z.string().min(1),
+});
+
+export type OrganizationResponse = z.infer<typeof organizationResponseSchema>;
+
 export type ApiErrorResponse = z.infer<typeof apiErrorResponseSchema>;
 
 const projectNameSchema = z.string().trim().min(1).max(80);
