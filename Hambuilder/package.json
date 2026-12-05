@@ -1,0 +1,33 @@
+{
+  "name": "hambuilder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "drizzle-kit": "1.0.0-rc.1",
+    "wrangler": "^4.171.0"
+  },
+  "overrides": {
+    "ws": "^8.23.1",
+    "drizzle-kit": "1.0.0-rc.1"
+  },
+  "scripts": {
+    "dev": "concurrently --kill-others --names api,web \"npm run dev:api\" \"npm run dev:web\"",
+    "setup:d1": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/api/scripts/setup-live-d1.ps1 -AccountId 93437481925eb40c2cf81e6099df3a7b",
+    "dev:api": "npm run dev --workspace=@hambuilder/api",
+    "dev:web": "npm run dev --workspace=@hambuilder/web",
+    "build": "npm run build --workspace=@hambuilder/web && npm run typecheck --workspace=@hambuilder/api",
+    "test": "npm run test --workspace=@hambuilder/api",
+    "lint": "npm run lint --workspace=@hambuilder/web",
+    "cf-typegen": "npm run cf-typegen --workspace=@hambuilder/api",
+    "deploy": "npm run build && npm run deploy --workspace=@hambuilder/api"
+  }
+}

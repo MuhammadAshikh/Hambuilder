@@ -1,0 +1,33 @@
+{
+  "name": "@hambuilder/api",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit",
+    "deploy": "node scripts/validate-deploy.mjs && wrangler deploy --config wrangler.jsonc",
+    "dev": "wrangler dev --config wrangler.local.jsonc",
+    "start": "wrangler dev --config wrangler.local.jsonc",
+    "test": "vitest run --config vitest.config.mts",
+    "typecheck": "tsc --noEmit",
+    "cf-typegen": "wrangler types --config wrangler.local.jsonc",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local --config wrangler.local.jsonc",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote --config wrangler.jsonc"
+  },
+  "dependencies": {
+    "@better-auth/drizzle-adapter": "^1.7.29",
+    "@hambuilder/shared-types": "*",
+    "@hambuilder/virtual-fs": "*",
+    "@hono/zod-validator": "^0.7.6",
+    "better-auth": "^1.7.29",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.23",
+    "zod": "^4.3.5"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.4.3",
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3",
+    "vitest": "~5.0.3",
+    "wrangler": "^4.170.0"
+  }
+}

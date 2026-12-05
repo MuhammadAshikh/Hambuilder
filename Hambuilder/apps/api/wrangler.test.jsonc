@@ -1,0 +1,27 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "hambuilder-test",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-02",
+	"compatibility_flags": ["nodejs_compat"],
+	"assets": {
+		"directory": "../web/dist",
+		"not_found_handling": "single-page-application",
+		"run_worker_first": ["/api/*"]
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "hambuilder-test",
+			"database_id": "00000000-0000-0000-0000-000000000002",
+			"migrations_dir": "migrations"
+		}
+	],
+	"vars": {
+		"APP_ENV": "test",
+		"APP_ORIGIN": "http://localhost",
+		"EMAIL_FROM": "no-reply@example.test",
+		"BETTER_AUTH_SECRET": "this-is-a-test-only-secret-not-for-deployments"
+	},
+	"send_email": [{ "name": "EMAIL" }]
+}
