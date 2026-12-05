@@ -109,6 +109,6 @@ No real D1, R2, sandbox, container, preview, or Workers for Platforms resources 
 
 ## Remaining work
 
-The current UI supports email authentication and project APIs. App generation calls `claude-haiku-5-5` from `POST /api/projects/:projectId/ai` when `ANTHROPIC_API_KEY` is configured, and returns the generated text. Generated files are not yet persisted. The application still needs project-file persistence in R2, versioning, secure sandboxing, previews, generated-app databases, deployment, usage/billing, and end-to-end production tests.
+The current UI supports email authentication, project APIs, and a dashboard batch-generation panel that runs up to 10 prompts through the synchronous batch endpoint. The asynchronous batch-job flow has no UI yet. App generation calls `claude-haiku-5-5` from `POST /api/projects/:projectId/ai` when `ANTHROPIC_API_KEY` is configured, and returns the generated text. Batch generation is available through `POST /api/projects/:projectId/ai/batch` (synchronous) and `POST /api/projects/:projectId/ai/batch-jobs` with `GET /api/projects/:projectId/ai/batch-jobs/:jobId` (asynchronous, discounted via the Anthropic Message Batches API). Generated files are not yet persisted. The application still needs project-file persistence in R2, versioning, secure sandboxing, previews, generated-app databases, deployment, usage/billing, and end-to-end production tests.
 
 See [implementation status](./docs/IMPLEMENTATION_STATUS.md) for phase tracking, architecture decisions, official references, and limitations.

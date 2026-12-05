@@ -5,13 +5,13 @@ import {
 	Blocks,
 	CircleHelp,
 	Code2,
-	Cpu,
 	FolderKanban,
 	Plus,
 	Settings2,
 } from "lucide-react";
 import { healthResponseSchema } from "@hambuilder/shared-types";
 import { Button } from "./components/ui/button";
+import { AiBatchPanel } from "./components/ai-batch-panel";
 
 async function getApiHealth() {
 	const response = await fetch("/api/health");
@@ -147,25 +147,7 @@ function App() {
 						</div>
 					)}
 
-					<section
-						aria-labelledby="empty-projects-title"
-						className="mt-10 flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center"
-					>
-						<div className="flex size-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
-							<FolderKanban size={22} aria-hidden="true" />
-						</div>
-						<h2 id="empty-projects-title" className="mt-5 text-lg font-semibold">
-							Project dashboard is not connected
-						</h2>
-						<p className="mt-2 max-w-md text-sm leading-6 text-slate-500">
-							Sign in to get started. Project management is not yet available
-							in this interface; no project list or generated results are shown here.
-						</p>
-						<div className="mt-7 flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
-							<Cpu size={14} aria-hidden="true" />
-							AI generation is not connected yet.
-						</div>
-					</section>
+					<AiBatchPanel />
 
 					<footer className="mt-8 flex flex-col gap-2 border-t border-slate-200 pt-5 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
 						<span>Core workspace foundation</span>

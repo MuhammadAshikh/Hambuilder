@@ -7,16 +7,27 @@ import { createMiddleware } from "hono/factory";
 import {
 	apiErrorResponseSchema,
 	healthResponseSchema,
+	projectAiBatchJobResponseSchema,
+	projectAiBatchRequestSchema,
+	projectAiBatchResultsResponseSchema,
 	projectAiRequestSchema,
 	projectCreateRequestSchema,
 	projectMemberRequestSchema,
 	projectMemberResponseSchema,
 	projectResponseSchema,
 	projectUpdateRequestSchema,
+	type ProjectAiBatchItem,
 } from "@hambuilder/shared-types";
 import { AuthConfigurationError, createAuth } from "./auth";
-import { member, project, projectMember } from "./db/schema";
-import { AiGenerationError, generateAppCode } from "./ai/anthropic";
+import { aiBatchJob, member, project, projectMember } from "./db/schema";
+import {
+	AiGenerationError,
+	fetchAppCodeBatchResults,
+	generateAppCode,
+	generateAppCodeBatch,
+	retrieveAppCodeBatch,
+	submitAppCodeBatch,
+} from "./ai/anthropic";
 
 type AppEnvironment = {
 	Bindings: Env;
@@ -279,37 +290,9 @@ app.post(
 		result.success ? undefined : invalidBodyResponse(context),
 	),
 	async (context) => {
-		const db = drizzle(context.env.DB);
-		const access = await db
-			.select({ role: projectMember.role })
-			.from(projectMember)
-			.innerJoin(project, eq(projectMember.projectId, project.id))
-			.innerJoin(
-				member,
-				and(
-					eq(member.organizationId, project.organizationId),
-					eq(member.userId, projectMember.userId),
-				),
-			)
-			.where(
-				and(
-					eq(projectMember.projectId, context.req.param("projectId")),
-					eq(projectMember.userId, context.get("userId")),
-				),
-			)
-			.get();
-
-		if (!access) {
-			return context.json(
-				apiErrorResponseSchema.parse({ error: "Project not found." }),
-				404,
-			);
-		}
-		if (access.role !== "owner" && access.role !== "editor") {
-			return context.json(
-				apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }),
-				403,
-			);
+		const denied = await editorAccessError(context, context.req.param("projectId"));
+		if (denied) {
+			return denied;
 		}
 		const apiKey = context.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
@@ -322,6 +305,187 @@ app.post(
 		try {
 			const generated = await generateAppCode(apiKey, context.req.valid("json").prompt);
 			return context.json(generated);
+		} catch (error) {
+			if (error instanceof AiGenerationError) {
+				return context.json(
+					apiErrorResponseSchema.parse({ error: "AI generation failed." }),
+					502,
+				);
+			}
+			throw error;
+		}
+	},
+);
+
+async function findProjectRole(d1: D1Database, projectId: string, userId: string) {
+	const access = await drizzle(d1)
+		.select({ role: projectMember.role })
+		.from(projectMember)
+		.innerJoin(project, eq(projectMember.projectId, project.id))
+		.innerJoin(
+			member,
+			and(
+				eq(member.organizationId, project.organizationId),
+				eq(member.userId, projectMember.userId),
+			),
+		)
+		.where(and(eq(projectMember.projectId, projectId), eq(projectMember.userId, userId)))
+		.get();
+	return access?.role;
+}
+
+async function editorAccessError(context: Context<AppEnvironment>, projectId: string) {
+	const role = await findProjectRole(context.env.DB, projectId, context.get("userId"));
+	if (!role) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (role !== "owner" && role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+	}
+	return null;
+}
+
+function aiBatchJobPayload(job: {
+	id: string;
+	status: "processing" | "completed";
+	promptCount: number;
+	results: ProjectAiBatchItem[] | null;
+}) {
+	return projectAiBatchJobResponseSchema.parse({
+		id: job.id,
+		status: job.status,
+		promptCount: job.promptCount,
+		results: job.results,
+	});
+}
+
+app.post(
+	"/api/projects/:projectId/ai/batch",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", projectAiBatchRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const denied = await editorAccessError(context, context.req.param("projectId"));
+		if (denied) {
+			return denied;
+		}
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(
+				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
+				503,
+			);
+		}
+
+		const results = await generateAppCodeBatch(apiKey, context.req.valid("json").prompts);
+		return context.json(projectAiBatchResultsResponseSchema.parse({ results }));
+	},
+);
+
+app.post(
+	"/api/projects/:projectId/ai/batch-jobs",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", projectAiBatchRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const denied = await editorAccessError(context, projectId);
+		if (denied) {
+			return denied;
+		}
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(
+				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
+				503,
+			);
+		}
+
+		const { prompts } = context.req.valid("json");
+		try {
+			const submitted = await submitAppCodeBatch(apiKey, prompts);
+			const now = new Date();
+			const job = {
+				id: crypto.randomUUID(),
+				projectId,
+				createdBy: context.get("userId"),
+				providerBatchId: submitted.id,
+				status: "processing" as const,
+				promptCount: prompts.length,
+				results: null,
+				createdAt: now,
+				updatedAt: now,
+			};
+			await drizzle(context.env.DB).insert(aiBatchJob).values(job);
+			return context.json(aiBatchJobPayload(job), 202);
+		} catch (error) {
+			if (error instanceof AiGenerationError) {
+				return context.json(
+					apiErrorResponseSchema.parse({ error: "AI generation failed." }),
+					502,
+				);
+			}
+			throw error;
+		}
+	},
+);
+
+app.get(
+	"/api/projects/:projectId/ai/batch-jobs/:jobId",
+	requireSession,
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const role = await findProjectRole(context.env.DB, projectId, context.get("userId"));
+		if (!role) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+
+		const db = drizzle(context.env.DB);
+		const job = await db
+			.select()
+			.from(aiBatchJob)
+			.where(
+				and(
+					eq(aiBatchJob.id, context.req.param("jobId")),
+					eq(aiBatchJob.projectId, projectId),
+				),
+			)
+			.get();
+		if (!job) {
+			return context.json(apiErrorResponseSchema.parse({ error: "AI batch job not found." }), 404);
+		}
+		if (job.status === "completed") {
+			return context.json(aiBatchJobPayload(job));
+		}
+
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(
+				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
+				503,
+			);
+		}
+
+		try {
+			const remote = await retrieveAppCodeBatch(apiKey, job.providerBatchId);
+			if (remote.processing_status !== "ended") {
+				return context.json(aiBatchJobPayload(job));
+			}
+			if (!remote.results_url) {
+				throw new AiGenerationError("Batch ended without a results URL.");
+			}
+
+			const results = await fetchAppCodeBatchResults(apiKey, remote.results_url);
+			const updatedAt = new Date();
+			await db
+				.update(aiBatchJob)
+				.set({ status: "completed", results, updatedAt })
+				.where(eq(aiBatchJob.id, job.id));
+			return context.json(aiBatchJobPayload({ ...job, status: "completed", results }));
 		} catch (error) {
 			if (error instanceof AiGenerationError) {
 				return context.json(

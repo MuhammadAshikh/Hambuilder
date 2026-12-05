@@ -5,6 +5,7 @@ import {
 	text,
 	uniqueIndex,
 } from "drizzle-orm/sqlite-core";
+import type { ProjectAiBatchItem } from "@hambuilder/shared-types";
 
 export const user = sqliteTable("user", {
 	id: text("id").primaryKey(),
@@ -180,6 +181,26 @@ export const projectMember = sqliteTable(
 			table.userId,
 		),
 	],
+);
+
+export const aiBatchJob = sqliteTable(
+	"ai_batch_job",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		createdBy: text("created_by")
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		providerBatchId: text("provider_batch_id").notNull(),
+		status: text("status", { enum: ["processing", "completed"] }).notNull(),
+		promptCount: integer("prompt_count").notNull(),
+		results: text("results", { mode: "json" }).$type<ProjectAiBatchItem[]>(),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [index("ai_batch_job_project_id_idx").on(table.projectId)],
 );
 
 export const authSchema = {

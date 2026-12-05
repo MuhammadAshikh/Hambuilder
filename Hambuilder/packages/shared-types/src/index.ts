@@ -69,3 +69,37 @@ export const projectAiResponseSchema = z.object({
 	text: z.string().min(1).max(60000),
 	finishReason: z.string().min(1).max(64),
 });
+
+export const MAX_AI_BATCH_PROMPTS = 10;
+
+export const projectAiBatchRequestSchema = z.object({
+	prompts: z
+		.array(z.string().trim().min(1).max(8000))
+		.min(1)
+		.max(MAX_AI_BATCH_PROMPTS),
+}).strict();
+
+export const projectAiBatchItemSchema = z.discriminatedUnion("status", [
+	projectAiResponseSchema.extend({
+		index: z.number().int().nonnegative(),
+		status: z.literal("succeeded"),
+	}),
+	z.object({
+		index: z.number().int().nonnegative(),
+		status: z.literal("failed"),
+		error: z.string().min(1).max(200),
+	}),
+]);
+
+export type ProjectAiBatchItem = z.infer<typeof projectAiBatchItemSchema>;
+
+export const projectAiBatchResultsResponseSchema = z.object({
+	results: z.array(projectAiBatchItemSchema),
+});
+
+export const projectAiBatchJobResponseSchema = z.object({
+	id: identifierSchema,
+	status: z.enum(["processing", "completed"]),
+	promptCount: z.number().int().positive(),
+	results: z.array(projectAiBatchItemSchema).nullable(),
+});

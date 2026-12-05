@@ -1,4 +1,4 @@
-import { projectAiResponseSchema } from "@hambuilder/shared-types";
+import { projectAiResponseSchema, type ProjectAiBatchItem } from "@hambuilder/shared-types";
 import { z } from "zod";
 
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
@@ -17,27 +17,41 @@ export class AiGenerationError extends Error {
 	}
 }
 
-export async function generateAppCode(apiKey: string, prompt: string) {
-	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
-		method: "POST",
-		headers: {
-			"content-type": "application/json",
-			"x-api-key": apiKey,
-			"anthropic-version": "2023-06-01",
-		},
-		body: JSON.stringify({
-			model: ANTHROPIC_MODEL,
-			max_tokens: MAX_OUTPUT_TOKENS,
-			messages: [{ role: "user", content: prompt }],
-		}),
-		signal: AbortSignal.timeout(120_000),
-	});
+const ANTHROPIC_BATCHES_URL = "https://api.anthropic.com/v1/messages/batches";
+const SYNC_BATCH_CONCURRENCY = 3;
+const REQUEST_TIMEOUT_MS = 120_000;
 
-	if (!response.ok) {
-		throw new AiGenerationError(`Model API returned HTTP ${response.status}.`);
-	}
+const anthropicBatchSchema = z.object({
+	id: z.string().min(1),
+	processing_status: z.enum(["in_progress", "canceling", "ended"]),
+	results_url: z.string().nullable(),
+});
 
-	const message = anthropicMessageSchema.parse(await response.json());
+const anthropicBatchResultLineSchema = z.object({
+	custom_id: z.string().regex(/^prompt-\d+$/),
+	result: z.object({
+		type: z.string(),
+		message: anthropicMessageSchema.optional(),
+	}),
+});
+
+function anthropicHeaders(apiKey: string) {
+	return {
+		"content-type": "application/json",
+		"x-api-key": apiKey,
+		"anthropic-version": "2023-06-01",
+	};
+}
+
+function messageParams(prompt: string) {
+	return {
+		model: ANTHROPIC_MODEL,
+		max_tokens: MAX_OUTPUT_TOKENS,
+		messages: [{ role: "user", content: prompt }],
+	};
+}
+
+function toAppCodeResponse(message: z.infer<typeof anthropicMessageSchema>) {
 	const text = message.content
 		.filter((block) => block.type === "text")
 		.map((block) => block.text ?? "")
@@ -47,4 +61,98 @@ export async function generateAppCode(apiKey: string, prompt: string) {
 		text,
 		finishReason: message.stop_reason ?? "unknown",
 	});
+}
+
+function assertOk(response: Response) {
+	if (!response.ok) {
+		throw new AiGenerationError(`Model API returned HTTP ${response.status}.`);
+	}
+}
+
+export async function generateAppCode(apiKey: string, prompt: string) {
+	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+		method: "POST",
+		headers: anthropicHeaders(apiKey),
+		body: JSON.stringify(messageParams(prompt)),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+	return toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
+}
+
+async function mapWithConcurrency<T, R>(
+	items: T[],
+	limit: number,
+	task: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	const results: R[] = new Array(items.length);
+	let next = 0;
+	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+		while (next < items.length) {
+			const index = next++;
+			results[index] = await task(items[index], index);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
+// Synchronous batch: each prompt is generated with bounded concurrency, and one failure does not fail the others.
+export async function generateAppCodeBatch(apiKey: string, prompts: string[]): Promise<ProjectAiBatchItem[]> {
+	return mapWithConcurrency(prompts, SYNC_BATCH_CONCURRENCY, async (prompt, index): Promise<ProjectAiBatchItem> => {
+		try {
+			return { index, status: "succeeded", ...(await generateAppCode(apiKey, prompt)) };
+		} catch {
+			return { index, status: "failed", error: "AI generation failed." };
+		}
+	});
+}
+
+// Asynchronous batch: submits prompts to the Anthropic Message Batches API (discounted, processed later).
+export async function submitAppCodeBatch(apiKey: string, prompts: string[]) {
+	const response = await fetch(ANTHROPIC_BATCHES_URL, {
+		method: "POST",
+		headers: anthropicHeaders(apiKey),
+		body: JSON.stringify({
+			requests: prompts.map((prompt, index) => ({
+				custom_id: `prompt-${index}`,
+				params: messageParams(prompt),
+			})),
+		}),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+	return anthropicBatchSchema.parse(await response.json());
+}
+
+export async function retrieveAppCodeBatch(apiKey: string, providerBatchId: string) {
+	const response = await fetch(`${ANTHROPIC_BATCHES_URL}/${encodeURIComponent(providerBatchId)}`, {
+		headers: anthropicHeaders(apiKey),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+	return anthropicBatchSchema.parse(await response.json());
+}
+
+export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: string): Promise<ProjectAiBatchItem[]> {
+	const response = await fetch(resultsUrl, {
+		headers: anthropicHeaders(apiKey),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+
+	const lines = (await response.text()).split("\n").filter((line) => line.trim() !== "");
+	const items = lines.map((line): ProjectAiBatchItem => {
+		const parsed = anthropicBatchResultLineSchema.parse(JSON.parse(line));
+		const index = Number(parsed.custom_id.slice("prompt-".length));
+		if (parsed.result.type !== "succeeded" || !parsed.result.message) {
+			return { index, status: "failed", error: "AI generation did not complete." };
+		}
+		try {
+			return { index, status: "succeeded", ...toAppCodeResponse(parsed.result.message) };
+		} catch {
+			return { index, status: "failed", error: "AI generation returned an invalid response." };
+		}
+	});
+	return items.sort((a, b) => a.index - b.index);
 }

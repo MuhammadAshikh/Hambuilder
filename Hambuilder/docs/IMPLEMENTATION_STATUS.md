@@ -43,7 +43,7 @@ This checklist tracks the requested system by implementation phase. A phase is o
 ## Current limitations and prerequisites
 
 - The React interface does not yet expose organization management, project CRUD, password recovery, or project-share management.
-- App generation calls `claude-haiku-5-5` through the Anthropic Messages API from `POST /api/projects/:projectId/ai` when the `ANTHROPIC_API_KEY` Worker secret is set; without it the endpoint returns 503. Generated files are not yet persisted, sandboxed, or previewed.
+- App generation calls `claude-haiku-5-5` through the Anthropic Messages API from `POST /api/projects/:projectId/ai` when the `ANTHROPIC_API_KEY` Worker secret is set; without it the endpoint returns 503. Batch generation is available through `POST /api/projects/:projectId/ai/batch` (synchronous, up to 10 prompts, bounded concurrency, per-item results) and `POST /api/projects/:projectId/ai/batch-jobs` plus `GET /api/projects/:projectId/ai/batch-jobs/:jobId` (asynchronous through the Anthropic Message Batches API at a lower cost; the GET polls and stores results when the batch ends). The dashboard has a batch panel for the synchronous endpoint only; the asynchronous job flow is API-only. Generated files are not yet persisted, sandboxed, or previewed.
 - The production Wrangler config intentionally lacks a D1 ID. `npm run deploy` is expected to stop until a real production database binding is added.
 - Production email uses `no-reply@hamshake.com`, an address on the enabled `hamshake.com` Cloudflare Email Service domain. The Worker uses the native `send_email` binding with an allowed-sender-address restriction.
 - `BETTER_AUTH_SECRET` is a required self-hosted Better Auth cryptographic secret, not a Better Auth API key.

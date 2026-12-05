@@ -436,6 +436,100 @@ describe("API", () => {
 			vi.unstubAllGlobals();
 		}
 
+		const batchPrompts = { ...env, ANTHROPIC_API_KEY: "test-anthropic-key" };
+		const jsonHeaders = (cookie: string) => ({
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			Cookie: cookie,
+		});
+		let batchPolls = 0;
+		const mockBatchFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			const messagesUrl = "https://api.anthropic.com/v1/messages";
+			const batchesUrl = `${messagesUrl}/batches`;
+			if (target === messagesUrl) {
+				const prompt = (JSON.parse(String(init?.body)) as { messages: { content: string }[] }).messages[0].content;
+				if (prompt === "fail") {
+					return new Response("overloaded", { status: 529 });
+				}
+				return Response.json({ content: [{ type: "text", text: `code for ${prompt}` }], stop_reason: "end_turn" });
+			}
+			if (target === batchesUrl) {
+				return Response.json({ id: "msgbatch_1", processing_status: "in_progress", results_url: null });
+			}
+			if (target === `${batchesUrl}/msgbatch_1`) {
+				batchPolls += 1;
+				return Response.json({
+					id: "msgbatch_1",
+					processing_status: batchPolls < 2 ? "in_progress" : "ended",
+					results_url: `${batchesUrl}/msgbatch_1/results`,
+				});
+			}
+			if (target === `${batchesUrl}/msgbatch_1/results`) {
+				const succeeded = { type: "succeeded", message: { content: [{ type: "text", text: "second" }], stop_reason: "end_turn" } };
+				return new Response(
+					[
+						JSON.stringify({ custom_id: "prompt-1", result: succeeded }),
+						JSON.stringify({ custom_id: "prompt-0", result: { type: "errored", error: {} } }),
+					].join("\n"),
+				);
+			}
+			throw new Error("Unexpected outbound request in AI batch test.");
+		});
+		vi.stubGlobal("fetch", mockBatchFetch);
+		try {
+			const batchUrl = `${API_ORIGIN}/api/projects/${created.id}/ai/batch`;
+			const syncBatch = await app.fetch(
+				new Request(batchUrl, {
+					method: "POST",
+					headers: jsonHeaders(editor.cookie),
+					body: JSON.stringify({ prompts: ["a", "fail", "c"] }),
+				}),
+				batchPrompts,
+			);
+			expect(syncBatch.status).toBe(200);
+			await expect(syncBatch.json()).resolves.toEqual({
+				results: [
+					{ index: 0, status: "succeeded", text: "code for a", finishReason: "end_turn" },
+					{ index: 1, status: "failed", error: "AI generation failed." },
+					{ index: 2, status: "succeeded", text: "code for c", finishReason: "end_turn" },
+				],
+			});
+
+			const submitUrl = `${API_ORIGIN}/api/projects/${created.id}/ai/batch-jobs`;
+			const submitted = await app.fetch(
+				new Request(submitUrl, {
+					method: "POST",
+					headers: jsonHeaders(editor.cookie),
+					body: JSON.stringify({ prompts: ["first", "second"] }),
+				}),
+				batchPrompts,
+			);
+			expect(submitted.status).toBe(202);
+			const job = (await submitted.json()) as { id: string; status: string; promptCount: number };
+			expect(job).toMatchObject({ status: "processing", promptCount: 2 });
+
+			const jobUrl = `${submitUrl}/${job.id}`;
+			const pending = await app.fetch(new Request(jobUrl, { headers: { Cookie: viewer.cookie } }), batchPrompts);
+			await expect(pending.json()).resolves.toMatchObject({ id: job.id, status: "processing", results: null });
+
+			const done = await app.fetch(new Request(jobUrl, { headers: { Cookie: viewer.cookie } }), batchPrompts);
+			await expect(done.json()).resolves.toEqual({
+				id: job.id,
+				status: "completed",
+				promptCount: 2,
+				results: [
+					{ index: 0, status: "failed", error: "AI generation did not complete." },
+					{ index: 1, status: "succeeded", text: "second", finishReason: "end_turn" },
+				],
+			});
+
+			const unrelated = await app.fetch(new Request(jobUrl, { headers: { Cookie: unrelatedUser.cookie } }), batchPrompts);
+			expect(unrelated.status).toBe(404);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+
 		const viewerRead = await SELF.fetch(
 			`${API_ORIGIN}/api/projects/${created.id}`,
 			{ headers: { Cookie: viewer.cookie } },
