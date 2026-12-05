@@ -103,7 +103,19 @@ No Cloudflare account resources or production credentials are configured here. T
 5. Apply migrations with `npm run db:migrate:remote --workspace=@hambuilder/api`.
 6. Deploy with `npm run deploy`.
 
-Do not use `wrangler.local.jsonc` or `wrangler.test.jsonc` for deployment. No real D1, R2, sandbox, container, preview, or Workers for Platforms resources are provisioned by this repository. A Cloudflare account login and a verified sending domain are required to provision and exercise the production Email Service binding.
+Do not use `wrangler.local.jsonc` or `wrangler.test.jsonc` for deployment.
+
+### Cloudflare Workers Builds settings
+
+In the Cloudflare Worker build configuration, use the repository root and these commands:
+
+- Root directory: `/`
+- Build command: `npm ci && npm run build`
+- Deploy command: `npm run deploy`
+
+Do not use plain `npx wrangler deploy` as the deploy command for this monorepo. That command runs from the repository root but the Worker configuration and build output are in `apps/api` and `apps/web/dist`; the deploy script builds the SPA and invokes Wrangler with `apps/api/wrangler.jsonc`.
+
+No real D1, R2, sandbox, container, preview, or Workers for Platforms resources are provisioned by this repository. A Cloudflare account login and a verified sending domain are required to provision and exercise the production Email Service binding.
 
 ## Remaining work
 
