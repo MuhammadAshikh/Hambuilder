@@ -16,6 +16,7 @@ import {
 } from "@hambuilder/shared-types";
 import { AuthConfigurationError, createAuth } from "./auth";
 import { member, project, projectMember } from "./db/schema";
+import { AiGenerationError, generateAppCode } from "./ai/anthropic";
 
 type AppEnvironment = {
 	Bindings: Env;
@@ -310,10 +311,26 @@ app.post(
 				403,
 			);
 		}
-		return context.json(
-			apiErrorResponseSchema.parse({ error: "Copilot generation is not configured." }),
-			503,
-		);
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(
+				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
+				503,
+			);
+		}
+
+		try {
+			const generated = await generateAppCode(apiKey, context.req.valid("json").prompt);
+			return context.json(generated);
+		} catch (error) {
+			if (error instanceof AiGenerationError) {
+				return context.json(
+					apiErrorResponseSchema.parse({ error: "AI generation failed." }),
+					502,
+				);
+			}
+			throw error;
+		}
 	},
 );
 

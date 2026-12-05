@@ -7,7 +7,7 @@ This checklist tracks the requested system by implementation phase. A phase is o
 - Keep the builder in this isolated `Hambuilder` workspace; do not modify the parent Scoop checkout.
 - Use an npm-workspaces monorepo. The API is a Hono Worker; the React/Vite SPA is served as Worker Static Assets and calls `/api/*`.
 - Use Better Auth with D1-backed Drizzle storage for passwords, sessions, verification tokens, password-reset tokens, organization memberships/invitations, and auth rate limits.
-- GitHub account linking is available through Better Auth. OAuth access tokens are encrypted at rest and belong to the linked user; provider-token retrieval and refresh HTTP endpoints are disabled. Copilot inference and its isolated runtime are not implemented.
+- Copilot inference and its isolated runtime are not implemented.
 - Require verified email before sessions in every non-test environment. Deliver verification, reset, and organization-invitation mail through the Cloudflare Email Service Worker binding; no third-party mail API key is used.
 - Treat the D1 IDs in `wrangler.local.jsonc` and `wrangler.test.jsonc` as local-only Miniflare identifiers. Production deployment uses only `wrangler.jsonc`, has no fake database ID, and is guarded until a real D1 binding and required secrets are configured.
 - Keep generated code out of the trusted API process. Sandbox/deployment integrations must use supported Cloudflare isolation controls and remain unavailable until configured.
@@ -18,7 +18,7 @@ This checklist tracks the requested system by implementation phase. A phase is o
 ## Phases
 
 - [x] Phase 1 — Monorepo foundation, shared types, React/Vite client, Hono Worker, API health check, and initial virtual-path safety helper.
-- [~] Phase 2 — Authentication and project-control-plane foundation: verified-email/password auth, GitHub account linking, password reset, organization/invitation plugin, D1 schema/migration, project CRUD, project roles, tenant membership checks, and CSRF-origin checks. Organization/project UI and production configuration remain.
+- [~] Phase 2 — Authentication and project-control-plane foundation: verified-email/password auth, password reset, organization/invitation plugin, D1 schema/migration, project CRUD, project roles, tenant membership checks, and CSRF-origin checks. Organization/project UI and production configuration remain.
 - [ ] Phase 3 — Tenant-scoped R2 source/assets storage and virtual file system synchronization.
 - [ ] Phase 4 — Content-addressed versions, diffs, restore, concurrency control, and retention.
 - [ ] Phase 5 — Isolated sandbox lifecycle and resource limits using the currently supported Cloudflare APIs.
@@ -43,10 +43,10 @@ This checklist tracks the requested system by implementation phase. A phase is o
 ## Current limitations and prerequisites
 
 - The React interface does not yet expose organization management, project CRUD, password recovery, or project-share management.
-- GitHub OAuth linking is implemented, but Copilot entitlement verification and AI generation are not. The AI endpoint returns 503.
+- App generation calls `claude-haiku-5-5` through the Anthropic Messages API from `POST /api/projects/:projectId/ai` when the `ANTHROPIC_API_KEY` Worker secret is set; without it the endpoint returns 503. Generated files are not yet persisted, sandboxed, or previewed.
 - The production Wrangler config intentionally lacks a D1 ID. `npm run deploy` is expected to stop until a real production database binding is added.
 - Production email uses `no-reply@hamshake.com`, an address on the enabled `hamshake.com` Cloudflare Email Service domain. The Worker uses the native `send_email` binding with an allowed-sender-address restriction.
-- `BETTER_AUTH_SECRET` is a required self-hosted Better Auth cryptographic secret, not a Better Auth API key. `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` identify the app's OAuth client; users authorize their own GitHub accounts, whose encrypted OAuth tokens are stored by Better Auth.
+- `BETTER_AUTH_SECRET` is a required self-hosted Better Auth cryptographic secret, not a Better Auth API key.
 - Cloudflare account credentials, production origin, D1/R2 resources, AI provider credentials, domain configuration, and billing requirements are not available in this workspace.
 - Generated-code storage and file generation, file editing, sandboxing, previews, generated-app databases, deployment, billing, and administration remain unimplemented.
 
@@ -57,7 +57,6 @@ This checklist tracks the requested system by implementation phase. A phase is o
 - [Better Auth Drizzle adapter](https://better-auth.com/docs/adapters/drizzle) and [organization plugin](https://better-auth.com/docs/plugins/organization) — D1 schema and organization behavior.
 - [Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/) — local secret files and required production secrets.
 - [Cloudflare Email Service Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/) — native Worker `send_email` binding for transactional email.
-- [Better Auth GitHub provider](https://better-auth.com/docs/authentication/github) — GitHub account linking configuration.
 - [Copilot SDK multi-tenancy](https://github.com/github/copilot-sdk/blob/main/docs/setup/multi-tenancy.md) — per-user tokens and empty-mode isolation requirements for the future runtime.
 - [Workers Vitest integration](https://developers.cloudflare.com/workers/testing/vitest-integration/) — D1 binding test setup.
 - [Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/) — serving the built SPA from the Worker.

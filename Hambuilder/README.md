@@ -1,13 +1,12 @@
 # Hambuilder
 
-Hambuilder is an AI application-builder foundation using React, Vite, TypeScript, Hono, open-source Better Auth, Drizzle, and Cloudflare Workers. Authentication, GitHub account linking, and tenant-scoped project APIs are implemented; Copilot generation, sandbox execution, source storage, versioning, and production deployment are not implemented yet.
+Hambuilder is an AI application-builder foundation using React, Vite, TypeScript, Hono, open-source Better Auth, Drizzle, and Cloudflare Workers. Authentication, tenant-scoped project APIs, and single-call app generation with `claude-haiku-5-5` are implemented; sandbox execution, source storage, versioning, and production deployment are not implemented yet.
 
 ## Requirements
 
 - Node.js 22.12 or newer
 - npm
 - A Cloudflare account with Email Service enabled and a sender domain onboarded for real email delivery
-- A GitHub OAuth app for users to authorize their own GitHub/Copilot accounts
 
 ## Local development
 
@@ -65,14 +64,6 @@ Open `http://127.0.0.1:5173` for the frontend and account form. The API at `http
 
 The Better Auth endpoints are mounted under `/api/auth/*`. Organization management and invitations use Better Auth's organization plugin. Project endpoints require a session, same-origin mutation requests, an organization membership, and explicit project membership. Project access is checked on the server; a project ID alone grants no access.
 
-## Connecting GitHub
-
-GitHub OAuth is how the app obtains a user's own GitHub authorization for Copilot; it is not a platform-owned Copilot subscription or a substitute for the user's consent. Create a GitHub OAuth app with callback URL `http://127.0.0.1:5173/api/auth/callback/github` for local development. Set the app's `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` together in `apps/api/.dev.vars`, and restart the API. For production, create an app whose callback URL is your public origin followed by `/api/auth/callback/github`, then set both values as Worker secrets. The user signs in and authorizes their own GitHub account in the browser. Never put user access tokens in environment variables or browser code.
-
-Sign in to Hambuilder and select **Connect GitHub**. Better Auth requires the GitHub account's verified email to match the Hambuilder email. OAuth access tokens are encrypted at rest using the Better Auth secret; rotating that secret without a migration makes existing encrypted tokens unreadable. The provider-token retrieval and refresh HTTP endpoints are disabled; the server can access tokens through Better Auth's server API.
-
-Connecting GitHub does **not** yet activate Copilot or verify that the account has Copilot access. The Copilot SDK runtime, per-user session isolation, generation tools, and deployment integration still need implementation. `POST /api/projects/:projectId/ai` returns HTTP 503 after authorization. No Workers AI binding is configured.
-
 ## Checks
 
 ```powershell
@@ -82,7 +73,7 @@ npm run build
 npm audit
 ```
 
-The test suite applies the committed D1 migration to an isolated local test database and exercises account signup, mocked GitHub OAuth linking and encrypted token storage, organization creation, project CRUD, cross-user access denial, CSRF origin checks, and path traversal validation. It does not make live GitHub or AI calls.
+The test suite applies the committed D1 migration to an isolated local test database and exercises account signup, organization creation, project CRUD, cross-user access denial, CSRF origin checks, and path traversal validation. It does not make live AI calls.
 
 ## Cloudflare deployment
 
@@ -91,13 +82,12 @@ No Cloudflare account resources or production credentials are configured here. T
 1. Authenticate Wrangler using your Cloudflare account.
 2. Create a production database with `npx wrangler d1 create hambuilder-prod`.
 3. Add its returned name and ID to `d1_databases` in `apps/api/wrangler.jsonc`, with binding `DB` and migrations directory `migrations`.
-4. Onboard and verify an email sender domain in Cloudflare Email Service. Set `EMAIL_FROM` in the production `vars` of `apps/api/wrangler.jsonc` to an address from that domain. Configure the Worker secrets `APP_ORIGIN` (the exact public HTTPS origin), `BETTER_AUTH_SECRET` (at least 32 random characters), and the GitHub OAuth app's `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`:
+4. Onboard and verify an email sender domain in Cloudflare Email Service. Set `EMAIL_FROM` in the production `vars` of `apps/api/wrangler.jsonc` to an address from that domain. Configure the Worker secrets `APP_ORIGIN` (the exact public HTTPS origin), `BETTER_AUTH_SECRET` (at least 32 random characters), and `ANTHROPIC_API_KEY` (server-side key for `claude-haiku-5-5` app generation):
 
    ```powershell
    npx wrangler secret put APP_ORIGIN --config apps/api/wrangler.jsonc
    npx wrangler secret put BETTER_AUTH_SECRET --config apps/api/wrangler.jsonc
-   npx wrangler secret put GITHUB_CLIENT_ID --config apps/api/wrangler.jsonc
-   npx wrangler secret put GITHUB_CLIENT_SECRET --config apps/api/wrangler.jsonc
+   npx wrangler secret put ANTHROPIC_API_KEY --config apps/api/wrangler.jsonc
    ```
 
 5. Apply migrations with `npm run db:migrate:remote --workspace=@hambuilder/api`.
@@ -119,6 +109,6 @@ No real D1, R2, sandbox, container, preview, or Workers for Platforms resources 
 
 ## Remaining work
 
-The current UI supports email authentication and GitHub account linking, but project management and AI generation are not connected. The application still needs project-file persistence in R2, versioning, secure sandboxing, Copilot orchestration, previews, generated-app databases, deployment, usage/billing, and end-to-end production tests.
+The current UI supports email authentication and project APIs. App generation calls `claude-haiku-5-5` from `POST /api/projects/:projectId/ai` when `ANTHROPIC_API_KEY` is configured, and returns the generated text. Generated files are not yet persisted. The application still needs project-file persistence in R2, versioning, secure sandboxing, previews, generated-app databases, deployment, usage/billing, and end-to-end production tests.
 
 See [implementation status](./docs/IMPLEMENTATION_STATUS.md) for phase tracking, architecture decisions, official references, and limitations.

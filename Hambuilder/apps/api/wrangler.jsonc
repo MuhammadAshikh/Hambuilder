@@ -29,10 +29,9 @@
 	],
 	"secrets": {
 		"required": [
+			"ANTHROPIC_API_KEY",
 			"APP_ORIGIN",
-			"BETTER_AUTH_SECRET",
-			"GITHUB_CLIENT_ID",
-			"GITHUB_CLIENT_SECRET"
+			"BETTER_AUTH_SECRET"
 		]
 	},
 	"observability": {

@@ -2,8 +2,6 @@
 # BETTER_AUTH_SECRET is a self-hosted Better Auth signing/encryption secret, not an API key.
 # Generate a local secret with: openssl rand -base64 32
 # EMAIL_FROM must use a sender domain onboarded in Cloudflare Email Service.
-# GitHub OAuth app credentials identify this application; users authorize their own accounts in the browser.
-BETTER_AUTH_SECRET="replace-with-a-random-secret-at-least-32-characters"
+# ANTHROPIC_API_KEY enables app generation with claude-haiku-5-5. Keep it server-side only.
 EMAIL_FROM="no-reply@hamshake.com"
-# GITHUB_CLIENT_ID="your-github-oauth-app-client-id"
-# GITHUB_CLIENT_SECRET="your-github-oauth-app-client-secret"
+# ANTHROPIC_API_KEY="your-anthropic-api-key"

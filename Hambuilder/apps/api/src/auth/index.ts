@@ -11,11 +11,7 @@ const authEnvironmentSchema = z.object({
 	APP_ORIGIN: z.string().url(),
 	BETTER_AUTH_SECRET: z.string().min(32),
 	EMAIL_FROM: z.string().min(1),
-	GITHUB_CLIENT_ID: z.string().min(1).optional(),
-	GITHUB_CLIENT_SECRET: z.string().min(1).optional(),
-}).refine(
-	(value) => Boolean(value.GITHUB_CLIENT_ID) === Boolean(value.GITHUB_CLIENT_SECRET),
-);
+});
 
 export class AuthConfigurationError extends Error {
 	constructor() {
@@ -58,27 +54,16 @@ export function createAuth(env: Env) {
 
 	const origin = getApplicationOrigin(env);
 	const testMode = parsed.data.APP_ENV === "test";
-	const github = parsed.data.GITHUB_CLIENT_ID && parsed.data.GITHUB_CLIENT_SECRET
-		? {
-			clientId: parsed.data.GITHUB_CLIENT_ID,
-			clientSecret: parsed.data.GITHUB_CLIENT_SECRET,
-		}
-		: undefined;
 
 	return betterAuth({
 		appName: "Hambuilder",
 		baseURL: `${origin}/api/auth`,
 		secret: parsed.data.BETTER_AUTH_SECRET,
 		trustedOrigins: [origin],
-		disabledPaths: ["/get-access-token", "/refresh-token"],
 		database: drizzleAdapter(drizzle(env.DB), {
 			provider: "sqlite",
 			schema: authSchema,
 		}),
-		account: {
-			encryptOAuthTokens: true,
-		},
-		socialProviders: github ? { github } : {},
 		emailAndPassword: {
 			enabled: true,
 			minPasswordLength: 12,

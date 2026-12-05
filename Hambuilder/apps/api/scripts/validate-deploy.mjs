@@ -43,12 +43,3 @@ if (
 	);
 	process.exitCode = 1;
 }
-
-for (const name of ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"]) {
-	if (config.secrets?.required?.includes(name) !== true) {
-		console.error(
-			`Deployment blocked: ${name} must be declared as a required Worker secret for GitHub OAuth.`,
-		);
-		process.exitCode = 1;
-	}
-}

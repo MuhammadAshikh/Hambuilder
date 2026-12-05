@@ -3,8 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import app from "../src/index";
-import { createAuth } from "../src/auth";
-import { account, member } from "../src/db/schema";
+import { member } from "../src/db/schema";
 import {
 	InvalidProjectPathError,
 	normalizeProjectPath,
@@ -179,140 +178,6 @@ describe("API", () => {
 		await expect(response.json()).resolves.toEqual({
 			error: "Authentication required.",
 		});
-	});
-
-	it("starts GitHub linking only for an authenticated user with complete OAuth configuration", async () => {
-		const user = await createAuthenticatedUser();
-		const link = (cookie: string, extraEnv: Partial<Env>, origin = APP_ORIGIN) =>
-			app.fetch(
-				new Request(`${API_ORIGIN}/api/auth/link-social`, {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Origin: origin,
-						Cookie: cookie,
-					},
-					body: JSON.stringify({
-						provider: "github",
-						callbackURL: "/",
-						disableRedirect: true,
-					}),
-				}),
-				{ ...env, ...extraEnv },
-			);
-		const github = {
-			GITHUB_CLIENT_ID: "test-client-id",
-			GITHUB_CLIENT_SECRET: "test-client-secret",
-		};
-
-		expect((await link("", github)).status).toBe(401);
-		expect((await link(user.cookie, { GITHUB_CLIENT_ID: "test-client-id" })).status).toBe(503);
-		expect((await link(user.cookie, github, "https://attacker.example")).status).toBe(403);
-
-		const response = await link(user.cookie, github);
-		expect(response.status).toBe(200);
-		const result = (await response.json()) as { url: string };
-		const authorizationUrl = new URL(result.url);
-		expect(authorizationUrl.origin).toBe("https://github.com");
-		expect(authorizationUrl.pathname).toBe("/login/oauth/authorize");
-		expect(authorizationUrl.searchParams.get("client_id")).toBe("test-client-id");
-		expect(authorizationUrl.searchParams.get("state")).toBeTruthy();
-		expect(authorizationUrl.searchParams.get("redirect_uri")).toBe(
-			`${APP_ORIGIN}/api/auth/callback/github`,
-		);
-		expect(result.url).not.toContain("test-client-secret");
-	});
-
-	it("links the user's GitHub identity and encrypts its token", async () => {
-		const user = await createAuthenticatedUser();
-		const other = await createAuthenticatedUser();
-		const githubEnv = {
-			...env,
-			GITHUB_CLIENT_ID: "test-client-id",
-			GITHUB_CLIENT_SECRET: "test-client-secret",
-		};
-		const start = await app.fetch(
-			new Request(`${API_ORIGIN}/api/auth/link-social`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					Origin: APP_ORIGIN,
-					Cookie: user.cookie,
-				},
-				body: JSON.stringify({ provider: "github", callbackURL: "/", disableRedirect: true }),
-			}),
-			githubEnv,
-		);
-		expect(start.status).toBe(200);
-		const { url } = (await start.json()) as { url: string };
-		const state = new URL(url).searchParams.get("state");
-		const stateCookie = start.headers.get("set-cookie")?.split(";", 1)[0];
-		expect(state).toBeTruthy();
-		expect(stateCookie).toBeTruthy();
-
-		const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
-			const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-			if (target === "https://github.com/login/oauth/access_token") {
-				return Response.json({ access_token: "synthetic-oauth-token", token_type: "bearer" });
-			}
-			if (target === "https://api.github.com/user") {
-				return Response.json({ id: 12345, login: "test-user", email: user.email });
-			}
-			if (target === "https://api.github.com/user/emails") {
-				return Response.json([{ email: user.email, primary: true, verified: true }]);
-			}
-			throw new Error("Unexpected outbound request in OAuth test.");
-		});
-		vi.stubGlobal("fetch", mockFetch);
-		try {
-			const callback = await app.fetch(
-				new Request(`${API_ORIGIN}/api/auth/callback/github?code=synthetic-code&state=${state}`, {
-					headers: { Cookie: `${user.cookie}; ${stateCookie}` },
-				}),
-				githubEnv,
-			);
-			expect(callback.status).toBe(302);
-			expect(callback.headers.get("location")).toBe("/");
-			expect(mockFetch).toHaveBeenCalledTimes(3);
-		} finally {
-			vi.unstubAllGlobals();
-		}
-
-		const db = drizzle(env.DB);
-		const linked = await db.select().from(account).where(
-			and(eq(account.userId, user.userId), eq(account.providerId, "github")),
-		).get();
-		expect(linked?.accountId).toBe("12345");
-		expect(linked?.accessToken).toBeTruthy();
-		expect(linked?.accessToken).not.toBe("synthetic-oauth-token");
-		expect(linked).toBeDefined();
-		if (!linked) throw new Error("Linked GitHub account not found.");
-		for (const path of ["get-access-token", "refresh-token"]) {
-			const response = await app.fetch(
-				new Request(`${API_ORIGIN}/api/auth/${path}`, {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Origin: APP_ORIGIN,
-						Cookie: user.cookie,
-					},
-					body: JSON.stringify({ accountId: linked.id }),
-				}),
-				githubEnv,
-			);
-			expect(response.status).toBe(404);
-		}
-		const token = await createAuth(githubEnv).api.getAccessToken({
-			body: { accountId: linked.id, userId: user.userId },
-		});
-		expect(token.accessToken).toBe("synthetic-oauth-token");
-		await expect(createAuth(githubEnv).api.getAccessToken({
-			body: { accountId: linked.id, userId: other.userId },
-		})).rejects.toThrow();
-		const otherGithubAccounts = await db.select().from(account).where(
-			and(eq(account.userId, other.userId), eq(account.providerId, "github")),
-		);
-		expect(otherGithubAccounts).toHaveLength(0);
 	});
 
 	it("creates and updates projects only within the authenticated user's scope", async () => {
@@ -531,8 +396,45 @@ describe("API", () => {
 		const aiResponse = await aiRequest(editor.cookie, "Build a page");
 		expect(aiResponse.status).toBe(503);
 		await expect(aiResponse.json()).resolves.toEqual({
-			error: "Copilot generation is not configured.",
+			error: "AI generation is not configured.",
 		});
+
+		const mockModelFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (target !== "https://api.anthropic.com/v1/messages") {
+				throw new Error("Unexpected outbound request in AI test.");
+			}
+			const sent = JSON.parse(String(init?.body)) as { model: string };
+			expect(sent.model).toBe("claude-haiku-5-5");
+			expect(new Headers(init?.headers).get("x-api-key")).toBe("test-anthropic-key");
+			return Response.json({
+				content: [{ type: "text", text: "export default function Page() {}" }],
+				stop_reason: "end_turn",
+			});
+		});
+		vi.stubGlobal("fetch", mockModelFetch);
+		try {
+			const configured = await app.fetch(
+				new Request(`${API_ORIGIN}/api/projects/${created.id}/ai`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Cookie: editor.cookie,
+					},
+					body: JSON.stringify({ prompt: "Build a page" }),
+				}),
+				{ ...env, ANTHROPIC_API_KEY: "test-anthropic-key" },
+			);
+			expect(configured.status).toBe(200);
+			await expect(configured.json()).resolves.toEqual({
+				text: "export default function Page() {}",
+				finishReason: "end_turn",
+			});
+			expect(mockModelFetch).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 
 		const viewerRead = await SELF.fetch(
 			`${API_ORIGIN}/api/projects/${created.id}`,

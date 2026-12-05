@@ -12,7 +12,6 @@ import {
 } from "lucide-react";
 import { healthResponseSchema } from "@hambuilder/shared-types";
 import { Button } from "./components/ui/button";
-import { GitHubAccount } from "./components/github-account";
 
 async function getApiHealth() {
 	const response = await fetch("/api/health");
@@ -148,8 +147,6 @@ function App() {
 						</div>
 					)}
 
-					<GitHubAccount />
-
 					<section
 						aria-labelledby="empty-projects-title"
 						className="mt-10 flex min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center"
@@ -161,7 +158,7 @@ function App() {
 							Project dashboard is not connected
 						</h2>
 						<p className="mt-2 max-w-md text-sm leading-6 text-slate-500">
-							Sign in and connect GitHub above. Project management is not yet available
+							Sign in to get started. Project management is not yet available
 							in this interface; no project list or generated results are shown here.
 						</p>
 						<div className="mt-7 flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
