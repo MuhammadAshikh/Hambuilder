@@ -29,9 +29,7 @@ All generated source files, manifests, builds, and backups are isolated by tenan
 ### Required in `apps/api/wrangler.jsonc` / Worker Secrets
 - `DB` (D1 binding): Control-plane database (`hambuilder-prod`).
 - `STORAGE` (R2Bucket binding): Production object storage (`hambuilder-storage-prod`).
+- `SANDBOX` (Durable Object + Cloudflare Container binding): `BuildSandboxContainer` (`scheduling_policy: "durable_object"`) with `@cloudflare/sandbox` (`DirectoryBackupGateway`, `S3Gateway`) exported from `apps/api/src/index.ts`, exposed via `POST /api/projects/:projectId/build`.
 - `EMAIL` (`send_email` binding): Email verification and notifications.
 - `APP_ENV`, `APP_ORIGIN`, `EMAIL_FROM`: Runtime configuration.
 - `ANTHROPIC_API_KEY`, `BETTER_AUTH_SECRET`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`: Required Worker secrets (all configured on `hambuilder`).
-
-### Optional / Provisioning-Dependent Bindings
-- `SANDBOX` (Cloudflare Container Durable Object): Implemented in `apps/api/src/sandbox/runner.ts` (`BuildSandboxContainer`) with `@cloudflare/sandbox` (`DirectoryBackupGateway`, `S3Gateway`) exported from `apps/api/src/index.ts` and exposed via `POST /api/projects/:projectId/build`. Deploying `containers` + `new_sqlite_classes` in `wrangler.jsonc` returned `Authentication error [code: 10000]` from the Cloudflare API with the current account/OAuth session, so `SANDBOX` is not yet bound in `apps/api/wrangler.jsonc` (`/build` returns `503` until bound).

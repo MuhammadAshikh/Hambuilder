@@ -33,6 +33,27 @@
 			"bucket_name": "hambuilder-storage-prod"
 		}
 	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "SANDBOX",
+				"class_name": "BuildSandboxContainer"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["BuildSandboxContainer"]
+		}
+	],
+	"containers": [
+		{
+			"name": "hambuilder-sandbox",
+			"class_name": "BuildSandboxContainer",
+			"scheduling_policy": "durable_object"
+		}
+	],
 	"secrets": {
 		"required": [
 			"ANTHROPIC_API_KEY",
