@@ -1,6 +1,16 @@
 const MAX_PROJECT_PATH_BYTES = 1024;
 const encoder = new TextEncoder();
 
+const FORBIDDEN_PATH_PATTERNS = [
+	/^node_modules(\/|$)/i,
+	/\/node_modules(\/|$)/i,
+	/^\.git(\/|$)/i,
+	/^\.wrangler(\/|$)/i,
+	/(^|\/)\.env(\.|$)/i,
+	/\.pem$/i,
+	/\.key$/i,
+];
+
 export class InvalidProjectPathError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -39,4 +49,24 @@ export function normalizeProjectPath(path: unknown): string {
 	}
 
 	return segments.join("/");
+}
+
+export function assertSafeProjectFilePath(path: unknown): string {
+	const normalized = normalizeProjectPath(path);
+	if (FORBIDDEN_PATH_PATTERNS.some((pattern) => pattern.test(normalized))) {
+		throw new InvalidProjectPathError(
+			`Path "${normalized}" is not allowed in source snapshots.`,
+		);
+	}
+	return normalized;
+}
+
+export async function sha256Hex(content: string | Uint8Array): Promise<string> {
+	const bytes = typeof content === "string" ? encoder.encode(content) : content;
+	const copy = new Uint8Array(bytes.byteLength);
+	copy.set(bytes);
+	const digest = await crypto.subtle.digest("SHA-256", copy);
+	return Array.from(new Uint8Array(digest))
+		.map((b) => b.toString(16).padStart(2, "0"))
+		.join("");
 }

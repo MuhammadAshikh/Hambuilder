@@ -6,6 +6,9 @@ import { bodyLimit } from "hono/body-limit";
 import { createMiddleware } from "hono/factory";
 import {
 	apiErrorResponseSchema,
+	commitRevisionRequestSchema,
+	deploymentCreateRequestSchema,
+	deploymentRollbackRequestSchema,
 	healthResponseSchema,
 	projectAiBatchJobResponseSchema,
 	projectAiBatchRequestSchema,
@@ -16,18 +19,58 @@ import {
 	projectMemberResponseSchema,
 	projectResponseSchema,
 	projectUpdateRequestSchema,
+	restoreVersionRequestSchema,
+	sandboxBuildRequestSchema,
+	structuredGenerateRequestSchema,
 	type ProjectAiBatchItem,
 } from "@hambuilder/shared-types";
+import { InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import { AuthConfigurationError, createAuth } from "./auth";
-import { aiBatchJob, member, project, projectMember } from "./db/schema";
+import { aiBatchJob, auditLog, member, project, projectMember, usageRecord } from "./db/schema";
 import {
 	AiGenerationError,
 	fetchAppCodeBatchResults,
 	generateAppCode,
 	generateAppCodeBatch,
+	generateStructuredAppChanges,
 	retrieveAppCodeBatch,
 	submitAppCodeBatch,
 } from "./ai/anthropic";
+import {
+	DeploymentConfigError,
+	DeploymentFailedError,
+	deployProjectVersion,
+	listDeployments,
+	rollbackDeployment,
+} from "./deploy/cloudflare";
+import {
+	BuildSandboxContainer,
+	SandboxUnavailableError,
+	runSandboxBuild,
+} from "./sandbox/runner";
+import { recordAuditLog, recordUsage } from "./security/audit";
+import {
+	StorageQuotaExceededError,
+	StorageUnavailableError,
+	requireStorageBucket,
+} from "./storage/r2";
+import {
+	STARTER_TEMPLATES,
+	selectStackForPrompt,
+	type StarterTemplateId,
+} from "./templates/registry";
+import {
+	VersionNotFoundError,
+	commitRevision,
+	diffVersions,
+	exportProjectBundle,
+	getCurrentHead,
+	getFileContent,
+	getVersionFiles,
+	initProjectFromTemplate,
+	listVersions,
+	restoreVersion,
+} from "./vcs/service";
 
 type AppEnvironment = {
 	Bindings: Env;
@@ -50,7 +93,7 @@ app.use("/api/*", async (context, next) => {
 	await next();
 });
 
-app.use("/api/*", bodyLimit({ maxSize: 64 * 1024 }));
+app.use("/api/*", bodyLimit({ maxSize: 512 * 1024 }));
 
 app.get("/api/health", (context) => {
 	const response = healthResponseSchema.parse({
@@ -780,6 +823,554 @@ app.delete(
 	},
 );
 
+async function findProjectWithRole(d1: D1Database, projectId: string, userId: string) {
+	return drizzle(d1)
+		.select({ role: projectMember.role, project })
+		.from(projectMember)
+		.innerJoin(project, eq(projectMember.projectId, project.id))
+		.innerJoin(
+			member,
+			and(
+				eq(member.organizationId, project.organizationId),
+				eq(member.userId, projectMember.userId),
+			),
+		)
+		.where(and(eq(projectMember.projectId, projectId), eq(projectMember.userId, userId)))
+		.get();
+}
+
+function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) {
+	if (
+		error instanceof StorageUnavailableError ||
+		error instanceof DeploymentConfigError ||
+		error instanceof SandboxUnavailableError
+	) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 503);
+	}
+	if (error instanceof InvalidProjectPathError || error instanceof StorageQuotaExceededError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 400);
+	}
+	if (error instanceof VersionNotFoundError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 404);
+	}
+	if (error instanceof AiGenerationError || error instanceof DeploymentFailedError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+	}
+	throw error;
+}
+
+app.get("/api/templates", requireSession, (context) => {
+	const templates = Object.values(STARTER_TEMPLATES).map((t) => ({
+		id: t.id,
+		version: t.version,
+		name: t.name,
+		description: t.description,
+		fileCount: t.files.length,
+	}));
+	return context.json({ templates });
+});
+
+app.post(
+	"/api/projects/:projectId/init",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+
+		const body = (await context.req.json().catch(() => ({}))) as { templateId?: StarterTemplateId };
+		const templateId: StarterTemplateId =
+			body.templateId && body.templateId in STARTER_TEMPLATES
+				? body.templateId
+				: "react-vite-tailwind";
+
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const result = await initProjectFromTemplate(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				templateId,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "project.init_template",
+				resourceType: "project_version",
+				resourceId: result.version.id,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { templateId },
+			});
+			return context.json(result.version, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/versions", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const db = drizzle(context.env.DB);
+	const [versions, head] = await Promise.all([
+		listVersions(db, projectId),
+		getCurrentHead(db, projectId),
+	]);
+	return context.json({
+		currentVersionId: head?.currentVersionId ?? null,
+		versions,
+	});
+});
+
+app.post(
+	"/api/projects/:projectId/versions",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", commitRevisionRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+
+		const body = context.req.valid("json");
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const result = await commitRevision(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				checkpointType: body.checkpointType,
+				message: body.message,
+				upsertFiles: body.upsertFiles,
+				deletePaths: body.deletePaths,
+			});
+			await recordUsage(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				kind: "storage_bytes",
+				quantity: result.version.totalBytes,
+			});
+			return context.json(result, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/versions/diff", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const from = context.req.query("from");
+	const to = context.req.query("to");
+	if (!from || !to) {
+		return context.json(
+			apiErrorResponseSchema.parse({ error: "Query parameters 'from' and 'to' are required." }),
+			400,
+		);
+	}
+	const diff = await diffVersions(drizzle(context.env.DB), projectId, from, to);
+	return context.json(diff);
+});
+
+app.get("/api/projects/:projectId/versions/:versionId/files", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const files = await getVersionFiles(
+		drizzle(context.env.DB),
+		projectId,
+		context.req.param("versionId"),
+	);
+	return context.json({ files });
+});
+
+app.get("/api/projects/:projectId/versions/:versionId/file", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const path = context.req.query("path");
+	if (!path) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Query parameter 'path' is required." }), 400);
+	}
+	try {
+		const bucket = requireStorageBucket(context.env.STORAGE);
+		const file = await getFileContent(
+			drizzle(context.env.DB),
+			bucket,
+			projectId,
+			context.req.param("versionId"),
+			path,
+		);
+		return context.json(file);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.post(
+	"/api/projects/:projectId/versions/restore",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", restoreVersionRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const version = await restoreVersion(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				targetVersionId: context.req.valid("json").targetVersionId,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "version.restore",
+				resourceType: "project_version",
+				resourceId: version.id,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { targetVersionId: context.req.valid("json").targetVersionId },
+			});
+			return context.json(version, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/export", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const bucket = requireStorageBucket(context.env.STORAGE);
+		const bundle = await exportProjectBundle(
+			drizzle(context.env.DB),
+			bucket,
+			projectId,
+			context.req.query("versionId"),
+		);
+		return context.json(bundle);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.post(
+	"/api/projects/:projectId/generate",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", structuredGenerateRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(
+				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
+				503,
+			);
+		}
+
+		const body = context.req.valid("json");
+		const stack = selectStackForPrompt(body.prompt, body.templateId);
+		const template = STARTER_TEMPLATES[stack.templateId];
+
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			let head = await getCurrentHead(db, projectId);
+			if (!head) {
+				const init = await initProjectFromTemplate(db, bucket, {
+					orgId: access.project.organizationId,
+					projectId,
+					userId: context.get("userId"),
+					templateId: stack.templateId,
+				});
+				head = {
+					projectId,
+					currentVersionId: init.version.id,
+					undoVersionId: null,
+					redoVersionId: null,
+					updatedAt: new Date(),
+				};
+			}
+
+			const existingFiles = await getVersionFiles(db, projectId, head.currentVersionId);
+			const changes = await generateStructuredAppChanges(apiKey, {
+				prompt: body.prompt,
+				templateName: template.name,
+				existingPaths: existingFiles.map((f) => f.path),
+			});
+
+			const { version } = await commitRevision(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				checkpointType: "post_ai",
+				message: changes.summary,
+				upsertFiles: changes.upsertFiles,
+				deletePaths: changes.deletePaths,
+			});
+
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "ai.generate",
+				resourceType: "project_version",
+				resourceId: version.id,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { stack, fileCount: version.fileCount },
+			});
+			await recordUsage(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				kind: "storage_bytes",
+				quantity: version.totalBytes,
+			});
+
+			return context.json({ stack, version, summary: changes.summary }, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/deployments", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const deployments = await listDeployments(drizzle(context.env.DB), projectId);
+	return context.json({ deployments });
+});
+
+app.post(
+	"/api/projects/:projectId/deployments",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", deploymentCreateRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project deployment is forbidden." }), 403);
+		}
+		const body = context.req.valid("json");
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const deployment = await deployProjectVersion(db, bucket, {
+				accountId: context.env.CLOUDFLARE_ACCOUNT_ID,
+				apiToken: context.env.CLOUDFLARE_API_TOKEN,
+				projectId,
+				projectSlug: access.project.slug,
+				userId: context.get("userId"),
+				environment: body.environment,
+				versionId: body.versionId,
+			});
+			await recordUsage(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				kind: "deployment",
+				quantity: 1,
+				metadata: { environment: body.environment, deploymentId: deployment.id },
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "deployment.create",
+				resourceType: "project_deployment",
+				resourceId: deployment.id,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { environment: body.environment, status: deployment.status },
+			});
+			return context.json(deployment, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.post(
+	"/api/projects/:projectId/deployments/rollback",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", deploymentRollbackRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project deployment is forbidden." }), 403);
+		}
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const deployment = await rollbackDeployment(db, bucket, {
+				accountId: context.env.CLOUDFLARE_ACCOUNT_ID,
+				apiToken: context.env.CLOUDFLARE_API_TOKEN,
+				projectId,
+				projectSlug: access.project.slug,
+				userId: context.get("userId"),
+				targetDeploymentId: context.req.valid("json").targetDeploymentId,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "deployment.rollback",
+				resourceType: "project_deployment",
+				resourceId: deployment.id,
+				ipAddress: context.req.header("cf-connecting-ip"),
+			});
+			return context.json(deployment, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.post(
+	"/api/projects/:projectId/build",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", sandboxBuildRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project building is forbidden." }), 403);
+		}
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const result = await runSandboxBuild(db, bucket, context.env.SANDBOX, {
+				projectId,
+				versionId: context.req.valid("json").versionId,
+			});
+			await recordUsage(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				kind: "build_ms",
+				quantity: result.durationMs,
+				metadata: { success: result.success, versionId: result.versionId },
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "sandbox.build",
+				resourceType: "project_version",
+				resourceId: result.versionId,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { success: result.success, durationMs: result.durationMs },
+			});
+			return context.json(result);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/audit", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const logs = await drizzle(context.env.DB)
+		.select()
+		.from(auditLog)
+		.where(eq(auditLog.projectId, projectId))
+		.orderBy(desc(auditLog.createdAt))
+		.limit(50);
+	return context.json({ logs });
+});
+
+app.get("/api/projects/:projectId/usage", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const records = await drizzle(context.env.DB)
+		.select()
+		.from(usageRecord)
+		.where(eq(usageRecord.projectId, projectId))
+		.orderBy(desc(usageRecord.createdAt))
+		.limit(50);
+	return context.json({ records });
+});
+
 app.notFound((context) =>
 	context.json(apiErrorResponseSchema.parse({ error: "Not found." }), 404),
 );
@@ -800,4 +1391,6 @@ app.onError((error, context) => {
 	);
 });
 
+export { DirectoryBackupGateway, S3Gateway } from "@cloudflare/sandbox";
+export { BuildSandboxContainer };
 export default app;

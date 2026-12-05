@@ -123,3 +123,138 @@ export const projectAiBatchJobResponseSchema = z.object({
 	promptCount: z.number().int().positive(),
 	results: z.array(projectAiBatchItemSchema).nullable(),
 });
+
+export const stackSelectionSchema = z.object({
+	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "hono-api"]),
+	frontend: z.boolean(),
+	backend: z.boolean(),
+	database: z.enum(["none", "d1", "hyperdrive-postgres"]),
+	auth: z.boolean(),
+	storage: z.enum(["none", "r2"]),
+	optionalServices: z.array(
+		z.enum(["queues", "durable-objects", "kv", "workflows", "containers"]),
+	),
+});
+
+export type StackSelection = z.infer<typeof stackSelectionSchema>;
+
+export const checkpointTypeSchema = z.enum([
+	"init",
+	"pre_ai",
+	"post_ai",
+	"manual",
+	"restore",
+]);
+
+export type CheckpointType = z.infer<typeof checkpointTypeSchema>;
+
+export const projectFileInputSchema = z.object({
+	path: z.string().min(1).max(1024),
+	content: z.string().max(512_000),
+});
+
+export const projectFileMetaSchema = z.object({
+	path: z.string().min(1),
+	sha256: z.string().length(64),
+	sizeBytes: z.number().int().nonnegative(),
+});
+
+export type ProjectFileMeta = z.infer<typeof projectFileMetaSchema>;
+
+export const projectVersionSchema = z.object({
+	id: identifierSchema,
+	projectId: identifierSchema,
+	parentVersionId: identifierSchema.nullable(),
+	revisionNumber: z.number().int().positive(),
+	checkpointType: checkpointTypeSchema,
+	message: z.string().min(1).max(240),
+	manifestHash: z.string().length(64),
+	fileCount: z.number().int().nonnegative(),
+	totalBytes: z.number().int().nonnegative(),
+	createdAt: z.iso.datetime(),
+});
+
+export type ProjectVersion = z.infer<typeof projectVersionSchema>;
+
+export const commitRevisionRequestSchema = z
+	.object({
+		message: z.string().trim().min(1).max(240),
+		checkpointType: checkpointTypeSchema.default("manual"),
+		upsertFiles: z.array(projectFileInputSchema).max(100).default([]),
+		deletePaths: z.array(z.string().min(1).max(1024)).max(100).default([]),
+	})
+	.strict();
+
+export const restoreVersionRequestSchema = z
+	.object({
+		targetVersionId: identifierSchema,
+	})
+	.strict();
+
+export const versionDiffResponseSchema = z.object({
+	fromVersionId: identifierSchema,
+	toVersionId: identifierSchema,
+	added: z.array(z.string()),
+	modified: z.array(z.string()),
+	deleted: z.array(z.string()),
+});
+
+export const structuredGenerateRequestSchema = z
+	.object({
+		prompt: z.string().trim().min(1).max(8000),
+		templateId: z
+			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "hono-api"])
+			.default("auto"),
+	})
+	.strict();
+
+export const deploymentEnvironmentSchema = z.enum(["preview", "production"]);
+
+export const deploymentCreateRequestSchema = z
+	.object({
+		environment: deploymentEnvironmentSchema,
+		versionId: identifierSchema.optional(),
+		customDomain: z.string().trim().min(3).max(253).optional(),
+	})
+	.strict();
+
+export const deploymentRollbackRequestSchema = z
+	.object({
+		targetDeploymentId: identifierSchema,
+	})
+	.strict();
+
+export const projectDeploymentSchema = z.object({
+	id: identifierSchema,
+	projectId: identifierSchema,
+	versionId: identifierSchema,
+	environment: deploymentEnvironmentSchema,
+	status: z.enum(["queued", "building", "validating", "live", "failed", "rolled_back"]),
+	url: z.string().nullable(),
+	workerName: z.string(),
+	errorMessage: z.string().nullable(),
+	createdAt: z.iso.datetime(),
+	updatedAt: z.iso.datetime(),
+});
+
+export type ProjectDeployment = z.infer<typeof projectDeploymentSchema>;
+
+export const sandboxBuildRequestSchema = z
+	.object({
+		versionId: identifierSchema.optional(),
+	})
+	.strict();
+
+export const sandboxBuildStepSchema = z.object({
+	name: z.string(),
+	ok: z.boolean(),
+	output: z.string(),
+});
+
+export const sandboxBuildResponseSchema = z.object({
+	success: z.boolean(),
+	durationMs: z.number().int().nonnegative(),
+	steps: z.array(sandboxBuildStepSchema),
+});
+
+export type SandboxBuildResponse = z.infer<typeof sandboxBuildResponseSchema>;

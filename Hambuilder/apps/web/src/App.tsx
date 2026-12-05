@@ -85,6 +85,7 @@ function App() {
 	const [heroPrompt, setHeroPrompt] = useState("");
 	const [studioProjectId, setStudioProjectId] = useState<string | null>(null);
 	const [studioInitialPrompt, setStudioInitialPrompt] = useState<string | undefined>(undefined);
+	const [studioAutoRun, setStudioAutoRun] = useState(false);
 
 	const session = useQuery({ queryKey: ["session"], queryFn: getSession, retry: false });
 	const signedIn = Boolean(session.data);
@@ -120,6 +121,7 @@ function App() {
 		},
 		onSuccess: ({ projectId, promptText }) => {
 			setStudioInitialPrompt(promptText);
+			setStudioAutoRun(true);
 			setStudioProjectId(projectId);
 		},
 	});
@@ -178,11 +180,16 @@ function App() {
 				projects={projectList}
 				projectId={validId}
 				initialPrompt={studioInitialPrompt}
+				autoRun={studioAutoRun}
 				onSelectProject={(id) => {
 					setStudioInitialPrompt(undefined);
+					setStudioAutoRun(false);
 					setStudioProjectId(id);
 				}}
-				onBack={() => setStudioProjectId(null)}
+				onBack={() => {
+					setStudioAutoRun(false);
+					setStudioProjectId(null);
+				}}
 			/>
 		);
 	}
@@ -259,7 +266,7 @@ function App() {
 								disabled={quickStartProject.isPending || heroPrompt.trim() === ""}
 								onClick={() => quickStartProject.mutate(heroPrompt.trim())}
 							>
-								{quickStartProject.isPending ? "Opening…" : "Open Studio"}
+								{quickStartProject.isPending ? "Starting…" : "Generate"}
 								<ArrowRight size={15} aria-hidden="true" />
 							</Button>
 						</div>
@@ -355,6 +362,7 @@ function App() {
 										type="button"
 										onClick={() => {
 											setStudioInitialPrompt(undefined);
+											setStudioAutoRun(false);
 											setStudioProjectId(project.id);
 										}}
 										className="mt-5 inline-flex w-fit items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"

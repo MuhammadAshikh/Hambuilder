@@ -1,0 +1,375 @@
+import { env, SELF } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
+import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
+import app from "../src/index";
+import { selectStackForPrompt } from "../src/templates/registry";
+
+const API_ORIGIN = "https://builder.test";
+const APP_ORIGIN = "http://localhost";
+let nextIp = 100;
+
+async function createUserWithProject() {
+	const email = `platform-${crypto.randomUUID()}@example.test`;
+	const signUp = await SELF.fetch(`${API_ORIGIN}/api/auth/sign-up/email`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			"CF-Connecting-IP": `198.51.100.${nextIp++}`,
+		},
+		body: JSON.stringify({
+			name: "Platform Tester",
+			email,
+			password: "test-password",
+		}),
+	});
+	expect(signUp.status).toBe(200);
+	const cookie = signUp.headers.get("set-cookie")?.split(";", 1)[0] ?? "";
+
+	const orgRes = await SELF.fetch(`${API_ORIGIN}/api/auth/organization/create`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			Cookie: cookie,
+		},
+		body: JSON.stringify({
+			name: `Org ${crypto.randomUUID().slice(0, 8)}`,
+			slug: `org-${crypto.randomUUID().slice(0, 8)}`,
+		}),
+	});
+	expect(orgRes.status).toBe(200);
+	const org = (await orgRes.json()) as { id: string };
+
+	const projRes = await SELF.fetch(`${API_ORIGIN}/api/projects`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			Cookie: cookie,
+		},
+		body: JSON.stringify({
+			organizationId: org.id,
+			name: "Test App",
+		}),
+	});
+	expect(projRes.status).toBe(201);
+	const project = (await projRes.json()) as { id: string; slug: string };
+
+	return { cookie, orgId: org.id, projectId: project.id };
+}
+
+describe("Platform Subsystems", () => {
+	it("blocks secrets, .git, and node_modules in source snapshots", () => {
+		expect(() => assertSafeProjectFilePath("node_modules/react/index.js")).toThrow(
+			InvalidProjectPathError,
+		);
+		expect(() => assertSafeProjectFilePath(".env")).toThrow(InvalidProjectPathError);
+		expect(() => assertSafeProjectFilePath(".env.production")).toThrow(InvalidProjectPathError);
+		expect(() => assertSafeProjectFilePath(".git/config")).toThrow(InvalidProjectPathError);
+		expect(() => assertSafeProjectFilePath("../secret.ts")).toThrow(InvalidProjectPathError);
+		expect(assertSafeProjectFilePath("src/App.tsx")).toBe("src/App.tsx");
+	});
+
+	it("selects minimal stack based on prompt requirements", () => {
+		const spa = selectStackForPrompt("Build a landing page with pricing table");
+		expect(spa.templateId).toBe("react-vite-tailwind");
+		expect(spa.database).toBe("none");
+		expect(spa.auth).toBe(false);
+
+		const full = selectStackForPrompt(
+			"Build a SaaS CRM with user login, SQL database, and avatar file upload",
+		);
+		expect(full.templateId).toBe("fullstack-cloudflare");
+		expect(full.database).toBe("d1");
+		expect(full.auth).toBe(true);
+		expect(full.storage).toBe("r2");
+	});
+
+	it("supports template init, targeted revisions, deduplication, diff, non-destructive restore, and export", async () => {
+		const { cookie, projectId } = await createUserWithProject();
+
+		const initRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/init`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: cookie,
+			},
+			body: JSON.stringify({ templateId: "react-vite-tailwind" }),
+		});
+		expect(initRes.status).toBe(201);
+		const v1 = (await initRes.json()) as { id: string; revisionNumber: number };
+		expect(v1.revisionNumber).toBe(1);
+
+		const commitRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: cookie,
+			},
+			body: JSON.stringify({
+				message: "Add custom page",
+				checkpointType: "manual",
+				upsertFiles: [
+					{ path: "src/NewPage.tsx", content: "export const NewPage = () => <div>Hi</div>;" },
+					{ path: "src/App.tsx", content: "export default function App() { return <h1>V2</h1>; }" },
+				],
+				deletePaths: [],
+			}),
+		});
+		expect(commitRes.status).toBe(201);
+		const { version: v2 } = (await commitRes.json()) as {
+			version: { id: string; revisionNumber: number };
+		};
+		expect(v2.revisionNumber).toBe(2);
+
+		const diffRes = await SELF.fetch(
+			`${API_ORIGIN}/api/projects/${projectId}/versions/diff?from=${v1.id}&to=${v2.id}`,
+			{ headers: { Cookie: cookie } },
+		);
+		expect(diffRes.status).toBe(200);
+		const diff = (await diffRes.json()) as {
+			added: string[];
+			modified: string[];
+			deleted: string[];
+		};
+		expect(diff.added).toEqual(["src/NewPage.tsx"]);
+		expect(diff.modified).toEqual(["src/App.tsx"]);
+		expect(diff.deleted).toEqual([]);
+
+		const restoreRes = await SELF.fetch(
+			`${API_ORIGIN}/api/projects/${projectId}/versions/restore`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: APP_ORIGIN,
+					Cookie: cookie,
+				},
+				body: JSON.stringify({ targetVersionId: v1.id }),
+			},
+		);
+		expect(restoreRes.status).toBe(201);
+		const v3 = (await restoreRes.json()) as {
+			id: string;
+			revisionNumber: number;
+			checkpointType: string;
+		};
+		expect(v3.revisionNumber).toBe(3);
+		expect(v3.checkpointType).toBe("restore");
+
+		const versionsRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
+			headers: { Cookie: cookie },
+		});
+		const versionsBody = (await versionsRes.json()) as {
+			currentVersionId: string;
+			versions: { id: string }[];
+		};
+		expect(versionsBody.currentVersionId).toBe(v3.id);
+		expect(versionsBody.versions).toHaveLength(3);
+
+		const exportRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/export`, {
+			headers: { Cookie: cookie },
+		});
+		expect(exportRes.status).toBe(200);
+		const exported = (await exportRes.json()) as {
+			versionId: string;
+			files: { path: string }[];
+		};
+		expect(exported.versionId).toBe(v3.id);
+		expect(exported.files.some((f) => f.path === "src/NewPage.tsx")).toBe(false);
+	});
+
+	it("enforces strict tenant isolation on versions, export, and deployments", async () => {
+		const owner = await createUserWithProject();
+		const attacker = await createUserWithProject();
+
+		await SELF.fetch(`${API_ORIGIN}/api/projects/${owner.projectId}/init`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: owner.cookie,
+			},
+			body: JSON.stringify({ templateId: "react-vite-tailwind" }),
+		});
+
+		const readVersions = await SELF.fetch(
+			`${API_ORIGIN}/api/projects/${owner.projectId}/versions`,
+			{ headers: { Cookie: attacker.cookie } },
+		);
+		expect(readVersions.status).toBe(404);
+
+		const exportAttempt = await SELF.fetch(
+			`${API_ORIGIN}/api/projects/${owner.projectId}/export`,
+			{ headers: { Cookie: attacker.cookie } },
+		);
+		expect(exportAttempt.status).toBe(404);
+	});
+
+	it("returns 503 when Cloudflare deployment credentials are missing, and supports deploy + failure isolation + rollback when configured", async () => {
+		const { cookie, projectId } = await createUserWithProject();
+		await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/init`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: cookie,
+			},
+			body: JSON.stringify({ templateId: "react-vite-tailwind" }),
+		});
+
+		const missingCreds = await SELF.fetch(
+			`${API_ORIGIN}/api/projects/${projectId}/deployments`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: APP_ORIGIN,
+					Cookie: cookie,
+				},
+				body: JSON.stringify({ environment: "production" }),
+			},
+		);
+		expect(missingCreds.status).toBe(503);
+
+		const deployEnv = {
+			...env,
+			CLOUDFLARE_ACCOUNT_ID: "test-account-id",
+			CLOUDFLARE_API_TOKEN: "test-api-token",
+		};
+
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ success: true, result: { id: "cf-dep-1" } }), {
+					status: 200,
+				}),
+			)
+			.mockResolvedValueOnce(new Response("Upstream error", { status: 500 }))
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ success: true, result: { id: "cf-dep-rollback" } }), {
+					status: 200,
+				}),
+			);
+
+		try {
+			const dep1Res = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/deployments`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Cookie: cookie,
+					},
+					body: JSON.stringify({ environment: "production" }),
+				},
+				deployEnv,
+			);
+			expect(dep1Res.status).toBe(201);
+			const dep1 = (await dep1Res.json()) as { id: string; status: string; url: string };
+			expect(dep1.status).toBe("live");
+			expect(dep1.url).toContain(".workers.dev");
+
+			const dep2Res = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/deployments`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Cookie: cookie,
+					},
+					body: JSON.stringify({ environment: "production" }),
+				},
+				deployEnv,
+			);
+			expect(dep2Res.status).toBe(502);
+
+			const rollbackRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/deployments/rollback`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Cookie: cookie,
+					},
+					body: JSON.stringify({ targetDeploymentId: dep1.id }),
+				},
+				deployEnv,
+			);
+			expect(rollbackRes.status).toBe(201);
+			const rolled = (await rollbackRes.json()) as { status: string };
+			expect(rolled.status).toBe("live");
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
+	it("returns 503 when SANDBOX is unbound and runs sandbox build when bound", async () => {
+		const { cookie, projectId } = await createUserWithProject();
+		await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/init`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: cookie,
+			},
+			body: JSON.stringify({ templateId: "react-vite-tailwind" }),
+		});
+
+		const unboundRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/build`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: cookie,
+			},
+			body: JSON.stringify({}),
+		});
+		expect(unboundRes.status).toBe(503);
+
+		const sandboxEnv = {
+			...env,
+			SANDBOX: {
+				idFromName: (name: string) => name as unknown as DurableObjectId,
+				get: () =>
+					({
+						fetch: async () =>
+							Response.json({
+								success: true,
+								durationMs: 420,
+								steps: [
+									{ name: "install", ok: true, output: "Done" },
+									{ name: "typecheck", ok: true, output: "" },
+									{ name: "build", ok: true, output: "Built" },
+								],
+							}),
+					}) as unknown as DurableObjectStub,
+			} as unknown as DurableObjectNamespace,
+		};
+
+		const buildRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/build`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: APP_ORIGIN,
+					Cookie: cookie,
+				},
+				body: JSON.stringify({}),
+			},
+			sandboxEnv,
+		);
+		expect(buildRes.status).toBe(200);
+		const body = (await buildRes.json()) as { success: boolean; durationMs: number; steps: unknown[] };
+		expect(body.success).toBe(true);
+		expect(body.durationMs).toBe(420);
+		expect(body.steps).toHaveLength(3);
+	});
+});

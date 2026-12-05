@@ -14,7 +14,7 @@ import {
 	Smartphone,
 	Sparkles,
 } from "lucide-react";
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
 	MAX_AI_BATCH_PROMPTS,
 	type ProjectAiBatchItem,
@@ -49,12 +49,14 @@ export function BuilderStudio({
 	projects,
 	projectId,
 	initialPrompt,
+	autoRun = false,
 	onSelectProject,
 	onBack,
 }: {
 	projects: ProjectResponse[];
 	projectId: string;
 	initialPrompt?: string;
+	autoRun?: boolean;
 	onSelectProject: (id: string) => void;
 	onBack: () => void;
 }) {
@@ -104,6 +106,17 @@ export function BuilderStudio({
 			generate.mutate(prompts);
 		}
 	}
+
+	const autoRanRef = useRef(false);
+	useEffect(() => {
+		if (autoRun && !autoRanRef.current && projectId && initialPrompt) {
+			const initialPrompts = parsePrompts(initialPrompt);
+			if (initialPrompts.length > 0 && initialPrompts.length <= MAX_AI_BATCH_PROMPTS) {
+				autoRanRef.current = true;
+				generate.mutate(initialPrompts);
+			}
+		}
+	}, [autoRun, initialPrompt, projectId, generate]);
 
 	function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -366,7 +379,20 @@ export function BuilderStudio({
 				</aside>
 
 				<main className="flex min-h-0 flex-1 bg-zinc-900/40">
-					{!activeEntry ? (
+					{generate.isPending ? (
+						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+							<div className="flex size-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
+								<Sparkles size={22} className="animate-pulse" aria-hidden="true" />
+							</div>
+							<h2 className="mt-4 text-base font-semibold text-zinc-100">
+								Building your app…
+							</h2>
+							<p className="mt-1.5 max-w-sm text-xs leading-5 text-zinc-400">
+								Generating code with Claude Haiku 5.5. Your code and live preview will appear here
+								shortly.
+							</p>
+						</div>
+					) : !activeEntry ? (
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
 							<div className="flex size-12 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-indigo-400">
 								<Code2 size={22} aria-hidden="true" />

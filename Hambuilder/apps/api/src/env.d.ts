@@ -5,4 +5,8 @@ interface Env {
 	EMAIL_FROM: string;
 	EMAIL: SendEmail;
 	ANTHROPIC_API_KEY?: string;
+	STORAGE?: R2Bucket;
+	SANDBOX?: DurableObjectNamespace;
+	CLOUDFLARE_API_TOKEN?: string;
+	CLOUDFLARE_ACCOUNT_ID?: string;
 }

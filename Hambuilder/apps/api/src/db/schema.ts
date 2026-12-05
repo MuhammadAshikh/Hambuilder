@@ -203,6 +203,170 @@ export const aiBatchJob = sqliteTable(
 	(table) => [index("ai_batch_job_project_id_idx").on(table.projectId)],
 );
 
+export const projectVersion = sqliteTable(
+	"project_version",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		parentVersionId: text("parent_version_id"),
+		revisionNumber: integer("revision_number").notNull(),
+		checkpointType: text("checkpoint_type", {
+			enum: ["init", "pre_ai", "post_ai", "manual", "restore"],
+		}).notNull(),
+		message: text("message").notNull(),
+		manifestHash: text("manifest_hash").notNull(),
+		manifestR2Key: text("manifest_r2_key").notNull(),
+		fileCount: integer("file_count").notNull(),
+		totalBytes: integer("total_bytes").notNull(),
+		createdBy: text("created_by")
+			.notNull()
+			.references(() => user.id, { onDelete: "restrict" }),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("project_version_project_id_idx").on(table.projectId),
+		uniqueIndex("project_version_project_rev_unique").on(
+			table.projectId,
+			table.revisionNumber,
+		),
+	],
+);
+
+export const projectFile = sqliteTable(
+	"project_file",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		versionId: text("version_id")
+			.notNull()
+			.references(() => projectVersion.id, { onDelete: "cascade" }),
+		path: text("path").notNull(),
+		sha256: text("sha256").notNull(),
+		sizeBytes: integer("size_bytes").notNull(),
+		blobR2Key: text("blob_r2_key").notNull(),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("project_file_version_id_idx").on(table.versionId),
+		uniqueIndex("project_file_version_path_unique").on(
+			table.versionId,
+			table.path,
+		),
+	],
+);
+
+export const projectHead = sqliteTable("project_head", {
+	projectId: text("project_id")
+		.primaryKey()
+		.references(() => project.id, { onDelete: "cascade" }),
+	currentVersionId: text("current_version_id")
+		.notNull()
+		.references(() => projectVersion.id, { onDelete: "restrict" }),
+	undoVersionId: text("undo_version_id"),
+	redoVersionId: text("redo_version_id"),
+	updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const projectDeployment = sqliteTable(
+	"project_deployment",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		versionId: text("version_id")
+			.notNull()
+			.references(() => projectVersion.id, { onDelete: "restrict" }),
+		environment: text("environment", {
+			enum: ["preview", "production"],
+		}).notNull(),
+		status: text("status", {
+			enum: ["queued", "building", "validating", "live", "failed", "rolled_back"],
+		}).notNull(),
+		url: text("url"),
+		cfDeploymentId: text("cf_deployment_id"),
+		workerName: text("worker_name").notNull(),
+		errorMessage: text("error_message"),
+		deployedBy: text("deployed_by")
+			.notNull()
+			.references(() => user.id, { onDelete: "restrict" }),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [index("project_deployment_project_id_idx").on(table.projectId)],
+);
+
+export const projectResource = sqliteTable(
+	"project_resource",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		environment: text("environment", {
+			enum: ["preview", "production"],
+		}).notNull(),
+		resourceType: text("resource_type", {
+			enum: ["worker", "d1", "r2", "kv", "queue", "hyperdrive"],
+		}).notNull(),
+		resourceName: text("resource_name").notNull(),
+		externalId: text("external_id"),
+		configJson: text("config_json"),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [index("project_resource_project_id_idx").on(table.projectId)],
+);
+
+export const usageRecord = sqliteTable(
+	"usage_record",
+	{
+		id: text("id").primaryKey(),
+		organizationId: text("organization_id")
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		projectId: text("project_id").references(() => project.id, {
+			onDelete: "set null",
+		}),
+		userId: text("user_id")
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		kind: text("kind", {
+			enum: ["ai_tokens", "storage_bytes", "deployment", "build_ms"],
+		}).notNull(),
+		quantity: integer("quantity").notNull(),
+		metadataJson: text("metadata_json"),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("usage_record_org_id_idx").on(table.organizationId),
+		index("usage_record_project_id_idx").on(table.projectId),
+	],
+);
+
+export const auditLog = sqliteTable(
+	"audit_log",
+	{
+		id: text("id").primaryKey(),
+		organizationId: text("organization_id").notNull(),
+		projectId: text("project_id"),
+		userId: text("user_id").notNull(),
+		action: text("action").notNull(),
+		resourceType: text("resource_type").notNull(),
+		resourceId: text("resource_id").notNull(),
+		ipAddress: text("ip_address"),
+		metadataJson: text("metadata_json"),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("audit_log_org_id_idx").on(table.organizationId),
+		index("audit_log_project_id_idx").on(table.projectId),
+	],
+);
+
 export const authSchema = {
 	account,
 	invitation,

@@ -156,3 +156,45 @@ export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: strin
 	});
 	return items.sort((a, b) => a.index - b.index);
 }
+
+const structuredGenerationOutputSchema = z.object({
+	summary: z.string().min(1).max(240),
+	upsertFiles: z
+		.array(z.object({ path: z.string().min(1).max(1024), content: z.string().max(512_000) }))
+		.max(40),
+	deletePaths: z.array(z.string().min(1).max(1024)).max(40).default([]),
+});
+
+export async function generateStructuredAppChanges(
+	apiKey: string,
+	input: {
+		prompt: string;
+		templateName: string;
+		existingPaths: string[];
+	},
+) {
+	const systemPrompt = [
+		"You are Hambuilder's code generator.",
+		`Target template: ${input.templateName}.`,
+		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
+		"Apply targeted file modifications instead of regenerating unrelated files.",
+		"Never include secrets, .env files, .git, or node_modules.",
+		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
+	].join("\n");
+
+	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+		method: "POST",
+		headers: anthropicHeaders(apiKey),
+		body: JSON.stringify({
+			model: ANTHROPIC_MODEL,
+			max_tokens: MAX_OUTPUT_TOKENS,
+			system: systemPrompt,
+			messages: [{ role: "user", content: input.prompt }],
+		}),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+	const { text } = toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
+	const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
+	return structuredGenerationOutputSchema.parse(JSON.parse(cleaned));
+}

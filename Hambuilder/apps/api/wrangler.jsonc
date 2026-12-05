@@ -27,11 +27,19 @@
 			"migrations_dir": "migrations"
 		}
 	],
+	"r2_buckets": [
+		{
+			"binding": "STORAGE",
+			"bucket_name": "hambuilder-storage-prod"
+		}
+	],
 	"secrets": {
 		"required": [
 			"ANTHROPIC_API_KEY",
 			"APP_ORIGIN",
-			"BETTER_AUTH_SECRET"
+			"BETTER_AUTH_SECRET",
+			"CLOUDFLARE_ACCOUNT_ID",
+			"CLOUDFLARE_API_TOKEN"
 		]
 	},
 	"observability": {

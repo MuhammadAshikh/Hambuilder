@@ -17,6 +17,12 @@
 			"migrations_dir": "migrations"
 		}
 	],
+	"r2_buckets": [
+		{
+			"binding": "STORAGE",
+			"bucket_name": "hambuilder-storage-local"
+		}
+	],
 	"vars": {
 		"APP_ENV": "development",
 		"APP_ORIGIN": "http://127.0.0.1:5173",

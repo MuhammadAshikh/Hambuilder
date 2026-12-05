@@ -1,0 +1,444 @@
+import type { CheckpointType, ProjectFileMeta, ProjectVersion } from "@hambuilder/shared-types";
+import { assertSafeProjectFilePath, sha256Hex } from "@hambuilder/virtual-fs";
+import { and, desc, eq } from "drizzle-orm";
+import { projectFile, projectHead, projectVersion } from "../db/schema";
+import {
+	MAX_PROJECT_STORAGE_BYTES,
+	StorageQuotaExceededError,
+	putDeduplicatedBlob,
+	r2Keys,
+} from "../storage/r2";
+import { STARTER_TEMPLATES, type StarterTemplateId } from "../templates/registry";
+
+type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
+
+export class VersionNotFoundError extends Error {
+	constructor(message = "Version not found.") {
+		super(message);
+		this.name = "VersionNotFoundError";
+	}
+}
+
+function toVersionDto(row: typeof projectVersion.$inferSelect): ProjectVersion {
+	return {
+		id: row.id,
+		projectId: row.projectId,
+		parentVersionId: row.parentVersionId,
+		revisionNumber: row.revisionNumber,
+		checkpointType: row.checkpointType,
+		message: row.message,
+		manifestHash: row.manifestHash,
+		fileCount: row.fileCount,
+		totalBytes: row.totalBytes,
+		createdAt: row.createdAt.toISOString(),
+	};
+}
+
+export async function getCurrentHead(db: Database, projectId: string) {
+	const [head] = await db
+		.select()
+		.from(projectHead)
+		.where(eq(projectHead.projectId, projectId))
+		.limit(1);
+	return head ?? null;
+}
+
+export async function listVersions(db: Database, projectId: string): Promise<ProjectVersion[]> {
+	const rows = await db
+		.select()
+		.from(projectVersion)
+		.where(eq(projectVersion.projectId, projectId))
+		.orderBy(desc(projectVersion.revisionNumber));
+	return rows.map(toVersionDto);
+}
+
+export async function getVersionFiles(
+	db: Database,
+	projectId: string,
+	versionId: string,
+): Promise<ProjectFileMeta[]> {
+	const rows = await db
+		.select()
+		.from(projectFile)
+		.where(and(eq(projectFile.projectId, projectId), eq(projectFile.versionId, versionId)));
+
+	return rows
+		.map((r) => ({
+			path: r.path,
+			sha256: r.sha256,
+			sizeBytes: r.sizeBytes,
+		}))
+		.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export async function getFileContent(
+	db: Database,
+	bucket: R2Bucket,
+	projectId: string,
+	versionId: string,
+	rawPath: string,
+): Promise<{ path: string; sha256: string; sizeBytes: number; content: string }> {
+	const safePath = assertSafeProjectFilePath(rawPath);
+	const [file] = await db
+		.select()
+		.from(projectFile)
+		.where(
+			and(
+				eq(projectFile.projectId, projectId),
+				eq(projectFile.versionId, versionId),
+				eq(projectFile.path, safePath),
+			),
+		)
+		.limit(1);
+
+	if (!file) {
+		throw new VersionNotFoundError(`File "${safePath}" not found in version.`);
+	}
+
+	const object = await bucket.get(file.blobR2Key);
+	if (!object) {
+		throw new VersionNotFoundError(`Blob missing for "${safePath}".`);
+	}
+
+	return {
+		path: file.path,
+		sha256: file.sha256,
+		sizeBytes: file.sizeBytes,
+		content: await object.text(),
+	};
+}
+
+export async function commitRevision(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		orgId: string;
+		projectId: string;
+		userId: string;
+		checkpointType: CheckpointType;
+		message: string;
+		upsertFiles: { path: string; content: string }[];
+		deletePaths: string[];
+	},
+): Promise<{ version: ProjectVersion; deduplicatedCount: number }> {
+	const head = await getCurrentHead(db, input.projectId);
+	const [latestRev] = await db
+		.select({ revisionNumber: projectVersion.revisionNumber })
+		.from(projectVersion)
+		.where(eq(projectVersion.projectId, input.projectId))
+		.orderBy(desc(projectVersion.revisionNumber))
+		.limit(1);
+
+	const nextRevision = (latestRev?.revisionNumber ?? 0) + 1;
+	const parentVersionId = head?.currentVersionId ?? null;
+
+	const fileMap = new Map<
+		string,
+		{ path: string; sha256: string; sizeBytes: number; blobR2Key: string }
+	>();
+
+	if (parentVersionId) {
+		const parentFiles = await db
+			.select()
+			.from(projectFile)
+			.where(
+				and(
+					eq(projectFile.projectId, input.projectId),
+					eq(projectFile.versionId, parentVersionId),
+				),
+			);
+		for (const f of parentFiles) {
+			fileMap.set(f.path, {
+				path: f.path,
+				sha256: f.sha256,
+				sizeBytes: f.sizeBytes,
+				blobR2Key: f.blobR2Key,
+			});
+		}
+	}
+
+	for (const del of input.deletePaths) {
+		const safePath = assertSafeProjectFilePath(del);
+		fileMap.delete(safePath);
+	}
+
+	let deduplicatedCount = 0;
+	for (const file of input.upsertFiles) {
+		const safePath = assertSafeProjectFilePath(file.path);
+		const sha256 = await sha256Hex(file.content);
+		const stored = await putDeduplicatedBlob(
+			bucket,
+			input.orgId,
+			input.projectId,
+			sha256,
+			file.content,
+		);
+		if (stored.deduplicated) {
+			deduplicatedCount++;
+		}
+		fileMap.set(safePath, {
+			path: safePath,
+			sha256,
+			sizeBytes: stored.sizeBytes,
+			blobR2Key: stored.key,
+		});
+	}
+
+	const entries = Array.from(fileMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+	const totalBytes = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
+	if (totalBytes > MAX_PROJECT_STORAGE_BYTES) {
+		throw new StorageQuotaExceededError(
+			`Project snapshot exceeds ${MAX_PROJECT_STORAGE_BYTES} byte limit.`,
+		);
+	}
+
+	const versionId = crypto.randomUUID();
+	const now = new Date();
+	const manifestPayload = JSON.stringify({
+		versionId,
+		projectId: input.projectId,
+		parentVersionId,
+		revisionNumber: nextRevision,
+		checkpointType: input.checkpointType,
+		message: input.message,
+		files: entries.map(({ path, sha256, sizeBytes }) => ({ path, sha256, sizeBytes })),
+		createdAt: now.toISOString(),
+	});
+	const manifestHash = await sha256Hex(manifestPayload);
+	const manifestR2Key = r2Keys.versionManifest(input.orgId, input.projectId, versionId);
+
+	await bucket.put(manifestR2Key, manifestPayload, {
+		httpMetadata: { contentType: "application/json; charset=utf-8" },
+		customMetadata: { orgId: input.orgId, projectId: input.projectId, versionId, manifestHash },
+	});
+
+	await db.insert(projectVersion).values({
+		id: versionId,
+		projectId: input.projectId,
+		parentVersionId,
+		revisionNumber: nextRevision,
+		checkpointType: input.checkpointType,
+		message: input.message,
+		manifestHash,
+		manifestR2Key,
+		fileCount: entries.length,
+		totalBytes,
+		createdBy: input.userId,
+		createdAt: now,
+	});
+
+	if (entries.length > 0) {
+		await db.insert(projectFile).values(
+			entries.map((entry) => ({
+				id: crypto.randomUUID(),
+				projectId: input.projectId,
+				versionId,
+				path: entry.path,
+				sha256: entry.sha256,
+				sizeBytes: entry.sizeBytes,
+				blobR2Key: entry.blobR2Key,
+				createdAt: now,
+			})),
+		);
+	}
+
+	if (head) {
+		await db
+			.update(projectHead)
+			.set({
+				currentVersionId: versionId,
+				undoVersionId: head.currentVersionId,
+				redoVersionId: null,
+				updatedAt: now,
+			})
+			.where(eq(projectHead.projectId, input.projectId));
+	} else {
+		await db.insert(projectHead).values({
+			projectId: input.projectId,
+			currentVersionId: versionId,
+			undoVersionId: null,
+			redoVersionId: null,
+			updatedAt: now,
+		});
+	}
+
+	return {
+		version: {
+			id: versionId,
+			projectId: input.projectId,
+			parentVersionId,
+			revisionNumber: nextRevision,
+			checkpointType: input.checkpointType,
+			message: input.message,
+			manifestHash,
+			fileCount: entries.length,
+			totalBytes,
+			createdAt: now.toISOString(),
+		},
+		deduplicatedCount,
+	};
+}
+
+export async function initProjectFromTemplate(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		orgId: string;
+		projectId: string;
+		userId: string;
+		templateId: StarterTemplateId;
+	},
+) {
+	const template = STARTER_TEMPLATES[input.templateId];
+	return commitRevision(db, bucket, {
+		orgId: input.orgId,
+		projectId: input.projectId,
+		userId: input.userId,
+		checkpointType: "init",
+		message: `Initialize from ${template.name} (${template.version})`,
+		upsertFiles: template.files,
+		deletePaths: [],
+	});
+}
+
+export async function restoreVersion(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		orgId: string;
+		projectId: string;
+		userId: string;
+		targetVersionId: string;
+	},
+): Promise<ProjectVersion> {
+	const [target] = await db
+		.select()
+		.from(projectVersion)
+		.where(
+			and(
+				eq(projectVersion.id, input.targetVersionId),
+				eq(projectVersion.projectId, input.projectId),
+			),
+		)
+		.limit(1);
+
+	if (!target) {
+		throw new VersionNotFoundError("Target version not found.");
+	}
+
+	const targetFiles = await db
+		.select()
+		.from(projectFile)
+		.where(
+			and(
+				eq(projectFile.projectId, input.projectId),
+				eq(projectFile.versionId, input.targetVersionId),
+			),
+		);
+
+	const head = await getCurrentHead(db, input.projectId);
+	const currentFiles = head
+		? await db
+				.select({ path: projectFile.path })
+				.from(projectFile)
+				.where(
+					and(
+						eq(projectFile.projectId, input.projectId),
+						eq(projectFile.versionId, head.currentVersionId),
+					),
+				)
+		: [];
+
+	const targetPaths = new Set(targetFiles.map((f) => f.path));
+	const deletePaths = currentFiles.filter((f) => !targetPaths.has(f.path)).map((f) => f.path);
+
+	const upsertFiles: { path: string; content: string }[] = [];
+	for (const tf of targetFiles) {
+		const obj = await bucket.get(tf.blobR2Key);
+		if (!obj) {
+			throw new VersionNotFoundError(`Missing blob for "${tf.path}" during restore.`);
+		}
+		upsertFiles.push({ path: tf.path, content: await obj.text() });
+	}
+
+	const { version } = await commitRevision(db, bucket, {
+		orgId: input.orgId,
+		projectId: input.projectId,
+		userId: input.userId,
+		checkpointType: "restore",
+		message: `Restore revision #${target.revisionNumber}`,
+		upsertFiles,
+		deletePaths,
+	});
+
+	return version;
+}
+
+export async function diffVersions(
+	db: Database,
+	projectId: string,
+	fromVersionId: string,
+	toVersionId: string,
+) {
+	const [fromFiles, toFiles] = await Promise.all([
+		getVersionFiles(db, projectId, fromVersionId),
+		getVersionFiles(db, projectId, toVersionId),
+	]);
+
+	const fromMap = new Map(fromFiles.map((f) => [f.path, f.sha256]));
+	const toMap = new Map(toFiles.map((f) => [f.path, f.sha256]));
+
+	const added: string[] = [];
+	const modified: string[] = [];
+	const deleted: string[] = [];
+
+	for (const [path, hash] of toMap) {
+		const prevHash = fromMap.get(path);
+		if (!prevHash) {
+			added.push(path);
+		} else if (prevHash !== hash) {
+			modified.push(path);
+		}
+	}
+
+	for (const path of fromMap.keys()) {
+		if (!toMap.has(path)) {
+			deleted.push(path);
+		}
+	}
+
+	return { fromVersionId, toVersionId, added, modified, deleted };
+}
+
+export async function exportProjectBundle(
+	db: Database,
+	bucket: R2Bucket,
+	projectId: string,
+	versionId?: string,
+) {
+	const head = await getCurrentHead(db, projectId);
+	const resolvedVersionId = versionId ?? head?.currentVersionId;
+	if (!resolvedVersionId) {
+		throw new VersionNotFoundError("Project has no versions yet.");
+	}
+
+	const rows = await db
+		.select()
+		.from(projectFile)
+		.where(
+			and(
+				eq(projectFile.projectId, projectId),
+				eq(projectFile.versionId, resolvedVersionId),
+			),
+		);
+
+	const files: { path: string; sha256: string; content: string }[] = [];
+	for (const row of rows.sort((a, b) => a.path.localeCompare(b.path))) {
+		const obj = await bucket.get(row.blobR2Key);
+		if (obj) {
+			files.push({ path: row.path, sha256: row.sha256, content: await obj.text() });
+		}
+	}
+
+	return { versionId: resolvedVersionId, files };
+}
