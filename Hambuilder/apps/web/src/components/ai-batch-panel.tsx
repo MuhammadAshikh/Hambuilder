@@ -71,15 +71,35 @@ function ResultItem({
 	);
 }
 
-export function AiBatchPanel({ projects }: { projects: ProjectResponse[] }) {
-	const [projectId, setProjectId] = useState("");
+const EXAMPLE_PROMPTS = [
+	"Build a todo app with categories, due dates, and drag-to-reorder",
+	"Build an expense tracker with monthly charts and CSV export",
+	"Build a booking page for a barber shop with service list and time slots",
+];
+
+export function AiBatchPanel({
+	projects,
+	activeProjectId,
+	onSelectProject,
+}: {
+	projects: ProjectResponse[];
+	activeProjectId: string;
+	onSelectProject: (projectId: string) => void;
+}) {
 	const [input, setInput] = useState("");
 	const [state, setState] = useState<BatchState | null>(null);
 	const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
 	const prompts = parsePrompts(input);
 	const tooMany = prompts.length > MAX_AI_BATCH_PROMPTS;
-	const selectedProjectId = projectId || projects[0]?.id || "";
+	const selectedProjectId = projects.some((project) => project.id === activeProjectId)
+		? activeProjectId
+		: (projects[0]?.id ?? "");
+	const selectedProject = projects.find((project) => project.id === selectedProjectId);
+
+	function addExample(example: string) {
+		setInput((current) => (current.trim() ? `${current.trimEnd()}\n${example}` : example));
+	}
 	const canRun = Boolean(selectedProjectId) && prompts.length > 0 && !tooMany;
 
 	const batch = useMutation({
@@ -134,24 +154,39 @@ export function AiBatchPanel({ projects }: { projects: ProjectResponse[] }) {
 		state?.results.flatMap((result) => (result.item.status === "succeeded" ? [result.item.text] : [])) ?? [];
 
 	return (
-		<section aria-labelledby="ai-batch-title" className="mt-10 rounded-2xl border border-slate-200 bg-white p-6">
-			<h2 id="ai-batch-title" className="text-lg font-semibold">
-				Batch app generation
-			</h2>
-			<p className="mt-1 text-sm text-slate-500">
-				Enter one prompt per line (up to {MAX_AI_BATCH_PROMPTS}). Each prompt is generated separately
-				and results are shown in order.
-			</p>
+		<section
+			id="build-apps"
+			aria-labelledby="ai-batch-title"
+			className="mt-10 scroll-mt-6 rounded-2xl border border-slate-200 bg-white p-6 sm:p-7"
+		>
+			<div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+				<div>
+					<h2 id="ai-batch-title" className="text-lg font-semibold">
+						Build apps
+					</h2>
+					<p className="mt-1 text-sm text-slate-500">
+						Describe each app on its own line (up to {MAX_AI_BATCH_PROMPTS}). Every line is generated as a
+						separate, complete app.
+					</p>
+				</div>
+				{selectedProject && (
+					<p className="text-sm text-slate-500">
+						Building for <span className="font-medium text-slate-800">{selectedProject.name}</span>
+					</p>
+				)}
+			</div>
 
 			{projects.length === 0 ? (
-				<p className="mt-4 text-sm text-slate-500">Create a project first to run a batch.</p>
+				<p className="mt-5 rounded-lg border border-dashed border-slate-300 px-4 py-6 text-center text-sm text-slate-500">
+					Create a project above, then describe the apps you want to build in it.
+				</p>
 			) : (
 				<div className="mt-5 space-y-4">
 					<label className="block text-sm font-medium text-slate-700">
 						Project
 						<select
 							value={selectedProjectId}
-							onChange={(event) => setProjectId(event.target.value)}
+							onChange={(event) => onSelectProject(event.target.value)}
 							className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
 						>
 							{projects.map((item) => (
@@ -162,28 +197,44 @@ export function AiBatchPanel({ projects }: { projects: ProjectResponse[] }) {
 						</select>
 					</label>
 
+					<div>
+						<div className="text-sm font-medium text-slate-700">Start from an example</div>
+						<div className="mt-2 flex flex-wrap gap-2">
+							{EXAMPLE_PROMPTS.map((example) => (
+								<button
+									key={example}
+									type="button"
+									onClick={() => addExample(example)}
+									className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+								>
+									{example}
+								</button>
+							))}
+						</div>
+					</div>
+
 					<label className="block text-sm font-medium text-slate-700">
-						Prompts
+						Your app prompts
 						<textarea
 							value={input}
 							onChange={(event) => setInput(event.target.value)}
 							onKeyDown={handleKeyDown}
 							rows={5}
-							placeholder={"Build a todo app with auth\nBuild a expense tracker"}
+							placeholder={"Describe an app, one per line\nBuild a recipe manager with shopping lists"}
 							aria-describedby="batch-hint"
-							className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+							className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
 						/>
 					</label>
 
 					<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 						<span id="batch-hint" className={`text-xs ${tooMany ? "text-rose-600" : "text-slate-500"}`}>
-							{prompts.length} / {MAX_AI_BATCH_PROMPTS} prompts
-							{tooMany ? " — too many" : ""} · Ctrl+Enter to run
+							{prompts.length} / {MAX_AI_BATCH_PROMPTS} apps
+							{tooMany ? " — too many" : ""} · Ctrl+Enter to generate
 						</span>
 						<Button type="button" disabled={!canRun || batch.isPending} onClick={run}>
 							{batch.isPending
-								? `Generating ${prompts.length} prompt${prompts.length === 1 ? "" : "s"}…`
-								: "Run batch"}
+								? `Generating ${prompts.length} app${prompts.length === 1 ? "" : "s"}…`
+								: `Generate ${prompts.length} app${prompts.length === 1 ? "" : "s"}`}
 						</Button>
 					</div>
 

@@ -66,7 +66,7 @@ export function createAuth(env: Env) {
 		}),
 		emailAndPassword: {
 			enabled: true,
-			minPasswordLength: 12,
+			minPasswordLength: 1,
 			maxPasswordLength: 128,
 			requireEmailVerification: !testMode,
 			sendResetPassword: async ({ user, url }) => {

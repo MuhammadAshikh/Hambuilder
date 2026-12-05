@@ -42,7 +42,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 
 	if (pendingVerification) {
 		return (
-			<section aria-labelledby="auth-title" className="mx-auto mt-16 max-w-md rounded-2xl border border-slate-200 bg-white p-8">
+			<section aria-labelledby="auth-title" className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
 				<h1 id="auth-title" className="text-2xl font-semibold tracking-tight">
 					Check your email
 				</h1>
@@ -68,13 +68,13 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 	const isSignUp = mode === "signup";
 
 	return (
-		<section aria-labelledby="auth-title" className="mx-auto mt-16 max-w-md rounded-2xl border border-slate-200 bg-white p-8">
+		<section aria-labelledby="auth-title" className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
 			<h1 id="auth-title" className="text-2xl font-semibold tracking-tight">
 				{isSignUp ? "Create your account" : "Sign in to Hambuilder"}
 			</h1>
 			<p className="mt-2 text-sm text-slate-500">
 				{isSignUp
-					? "Passwords need at least 12 characters."
+					? "Choose any password you like."
 					: "Use the email and password for your account."}
 			</p>
 
@@ -107,7 +107,6 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 					<input
 						required
 						type="password"
-						minLength={isSignUp ? 12 : undefined}
 						maxLength={128}
 						autoComplete={isSignUp ? "new-password" : "current-password"}
 						value={password}

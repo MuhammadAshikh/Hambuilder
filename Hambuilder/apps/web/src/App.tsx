@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Blocks, FolderKanban, LogOut, Plus, Settings2, type LucideIcon } from "lucide-react";
+import { Activity, Blocks, FolderKanban, LogOut, Plus, Settings2, Sparkles, type LucideIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { AiBatchPanel } from "./components/ai-batch-panel";
 import { AuthPanel } from "./components/auth-panel";
+import { LandingHero } from "./components/landing-hero";
 import { NewProjectForm } from "./components/new-project-form";
 import { WorkspaceSetup } from "./components/workspace-setup";
 import { Button } from "./components/ui/button";
@@ -47,9 +48,21 @@ function FullPageShell({ children }: { children: ReactNode }) {
 	);
 }
 
+function LandingShell({ children }: { children: ReactNode }) {
+	return (
+		<div className="min-h-screen bg-[#f7f8fa] px-5 py-10 sm:px-8 lg:py-16">
+			<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-2 lg:gap-16">
+				<LandingHero />
+				<div className="w-full max-w-md justify-self-center lg:justify-self-end">{children}</div>
+			</div>
+		</div>
+	);
+}
+
 function App() {
 	const queryClient = useQueryClient();
 	const [creatingProject, setCreatingProject] = useState(false);
+	const [activeProjectId, setActiveProjectId] = useState("");
 
 	const session = useQuery({ queryKey: ["session"], queryFn: getSession, retry: false });
 	const signedIn = Boolean(session.data);
@@ -89,9 +102,9 @@ function App() {
 
 	if (!signedIn) {
 		return (
-			<FullPageShell>
+			<LandingShell>
 				<AuthPanel onSignedIn={() => void session.refetch()} />
-			</FullPageShell>
+			</LandingShell>
 		);
 	}
 
@@ -192,9 +205,10 @@ function App() {
 				<main className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
 					<div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
 						<div>
-							<h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Your projects</h1>
+							<h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Projects</h1>
 							<p className="mt-2 max-w-xl text-sm leading-6 text-slate-500 sm:text-base">
-								Describe the app you want and generate it in batches from one workspace.
+								Each project holds a set of apps. Pick one, describe the apps you want, and generate
+								them in a batch.
 							</p>
 						</div>
 						<Button
@@ -218,7 +232,7 @@ function App() {
 
 					<section aria-labelledby="project-list-title" className="mt-8">
 						<h2 id="project-list-title" className="text-sm font-semibold text-slate-700">
-							Project list
+							Your projects
 						</h2>
 						{projects.isPending && (
 							<p role="status" className="mt-3 text-sm text-slate-500">
@@ -235,25 +249,54 @@ function App() {
 						)}
 						{projects.isSuccess && projects.data.length === 0 && (
 							<p className="mt-3 text-sm text-slate-500">
-								No projects yet. Create one to get started.
+								No projects yet. Create one to start building apps.
 							</p>
 						)}
 						{projects.isSuccess && projects.data.length > 0 && (
-							<ul className="mt-3 grid gap-3 sm:grid-cols-2">
-								{projects.data.map((project) => (
-									<li key={project.id} className="rounded-xl border border-slate-200 bg-white p-4">
-										<div className="font-medium">{project.name}</div>
-										{project.description && (
-											<p className="mt-1 text-sm text-slate-500">{project.description}</p>
-										)}
-									</li>
-								))}
+							<ul className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+								{projects.data.map((project) => {
+									const isActive = project.id === activeProjectId;
+									return (
+										<li
+											key={project.id}
+											className={`flex flex-col rounded-xl border bg-white p-4 ${
+												isActive ? "border-indigo-300 ring-2 ring-indigo-100" : "border-slate-200"
+											}`}
+										>
+											<div className="font-medium">{project.name}</div>
+											{project.description && (
+												<p className="mt-1 line-clamp-2 text-sm text-slate-500">{project.description}</p>
+											)}
+											<Button
+												type="button"
+												variant={isActive ? "default" : "outline"}
+												size="sm"
+												className="mt-4 self-start"
+												aria-pressed={isActive}
+												onClick={() => {
+													setActiveProjectId(project.id);
+													document
+														.getElementById("build-apps")
+														?.scrollIntoView({ behavior: "smooth", block: "start" });
+												}}
+											>
+												<Sparkles size={14} aria-hidden="true" />
+												{isActive ? "Building here" : "Build apps"}
+											</Button>
+										</li>
+									);
+								})}
 							</ul>
 						)}
 					</section>
 
-					<AiBatchPanel projects={projects.data ?? []} />
+					<AiBatchPanel
+						projects={projects.data ?? []}
+						activeProjectId={activeProjectId}
+						onSelectProject={setActiveProjectId}
+					/>
 				</main>
+
 			</div>
 		</div>
 	);
