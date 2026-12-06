@@ -1199,6 +1199,30 @@ app.post(
 				deletePaths: changes.deletePaths,
 			});
 
+			// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
+			const addsMigration = changes.upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
+			if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
+				try {
+					const credentials = requireCloudflareCredentials(context.env);
+					const bundle = await exportProjectBundle(db, bucket, projectId);
+					const database = await ensureProjectDatabase(db, credentials, {
+						projectId,
+						projectSlug: access.project.slug,
+						environment: "preview",
+					});
+					await applyD1Migrations(credentials, database.databaseId, bundle.files);
+				} catch (databaseError) {
+					console.error(
+						JSON.stringify({
+							event: "project_database_provision_failed",
+							projectId,
+							errorName: databaseError instanceof Error ? databaseError.name : "UnknownError",
+							errorMessage: (databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
+						}),
+					);
+				}
+			}
+
 			await recordAuditLog(db, {
 				organizationId: access.project.organizationId,
 				projectId,

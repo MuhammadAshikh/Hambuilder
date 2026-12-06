@@ -194,7 +194,7 @@ function showPreviewError(message) {
     };
   }
   try {
-    var compiled = Babel.transform(source, { filename: "App.tsx", plugins: [stripModules], presets: ["react", "typescript"] }).code;
+    var compiled = Babel.transform(source, { filename: "App.tsx", plugins: [stripModules], presets: [["react", { runtime: "classic" }], "typescript"] }).code;
     var factory = new Function(
       "React",
       "ReactDOM",
