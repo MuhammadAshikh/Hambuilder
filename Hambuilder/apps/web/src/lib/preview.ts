@@ -155,6 +155,19 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
 <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 <style>${cssContent}</style>
+<script>
+window.addEventListener("error", function (event) {
+  showPreviewError(event.message || "Unknown error");
+});
+function showPreviewError(message) {
+  var root = document.getElementById("root");
+  if (!root) return;
+  var pre = document.createElement("pre");
+  pre.style.cssText = "color:#f87171;background:#111;padding:16px;margin:0;white-space:pre-wrap;font:13px/1.5 monospace;min-height:100vh";
+  pre.textContent = "Preview error: " + message;
+  root.replaceChildren(pre);
+}
+</script>
 </head>
 <body>
 <div id="root"></div>
@@ -164,6 +177,8 @@ ${transformedSource}
 const RootComp = typeof __DefaultApp__ !== "undefined" ? __DefaultApp__ : (typeof App !== "undefined" ? App : null);
 if (RootComp) {
   ReactDOM.createRoot(document.getElementById("root")).render(<RootComp />);
+} else {
+  showPreviewError("src/App.tsx must export a default component.");
 }
 </script>
 </body>

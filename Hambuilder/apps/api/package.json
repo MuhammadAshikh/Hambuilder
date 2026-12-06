@@ -14,6 +14,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote --config wrangler.jsonc"
   },
   "dependencies": {
+    "@babel/parser": "^7.29.17",
     "@better-auth/drizzle-adapter": "^1.7.29",
     "@cloudflare/sandbox": "^1.0.3",
     "@hambuilder/shared-types": "*",

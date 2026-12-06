@@ -38,6 +38,7 @@ import {
 	retrieveAppCodeBatch,
 	submitAppCodeBatch,
 } from "./ai/anthropic";
+import { findSyntaxErrors } from "./ai/code-validation";
 import {
 	DeploymentConfigError,
 	DeploymentFailedError,
@@ -1139,29 +1140,36 @@ app.post(
 		try {
 			const bucket = requireStorageBucket(context.env.STORAGE);
 			const db = drizzle(context.env.DB);
-			let head = await getCurrentHead(db, projectId);
-			if (!head) {
-				const init = await initProjectFromTemplate(db, bucket, {
-					orgId: access.project.organizationId,
-					projectId,
-					userId: context.get("userId"),
-					templateId: stack.templateId,
+			const head = await getCurrentHead(db, projectId);
+			const existingPaths = head
+				? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
+				: template.files.map((f) => f.path);
+			const generationInput = { prompt: body.prompt, templateName: template.name, existingPaths };
+			let changes = await generateStructuredAppChanges(apiKey, generationInput);
+			let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
+			if (syntaxErrors.length > 0) {
+				changes = await generateStructuredAppChanges(apiKey, {
+					...generationInput,
+					prompt: `${body.prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
 				});
-				head = {
-					projectId,
-					currentVersionId: init.version.id,
-					undoVersionId: null,
-					redoVersionId: null,
-					updatedAt: new Date(),
-				};
+				syntaxErrors = findSyntaxErrors(changes.upsertFiles);
+				if (syntaxErrors.length > 0) {
+					return context.json(
+						apiErrorResponseSchema.parse({
+							error: `Generated code has syntax errors. ${syntaxErrors[0]}`,
+						}),
+						422,
+					);
+				}
 			}
 
-			const existingFiles = await getVersionFiles(db, projectId, head.currentVersionId);
-			const changes = await generateStructuredAppChanges(apiKey, {
-				prompt: body.prompt,
-				templateName: template.name,
-				existingPaths: existingFiles.map((f) => f.path),
-			});
+			// A project's first generation saves the starter template and AI changes as one revision.
+			const baseFiles = head
+				? []
+				: template.files.filter((f) => !changes.deletePaths.includes(f.path));
+			const upsertFiles = [
+				...new Map([...baseFiles, ...changes.upsertFiles].map((f) => [f.path, f])).values(),
+			];
 
 			const { version } = await commitRevision(db, bucket, {
 				orgId: access.project.organizationId,
@@ -1169,7 +1177,7 @@ app.post(
 				userId: context.get("userId"),
 				checkpointType: "post_ai",
 				message: changes.summary,
-				upsertFiles: changes.upsertFiles,
+				upsertFiles,
 				deletePaths: changes.deletePaths,
 			});
 

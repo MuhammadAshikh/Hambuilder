@@ -4,6 +4,7 @@ import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/
 import app from "../src/index";
 import { applyD1Migrations, splitSqlStatements } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
+import { findSyntaxErrors } from "../src/ai/code-validation";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -61,6 +62,16 @@ async function createUserWithProject() {
 }
 
 describe("Platform Subsystems", () => {
+	it("reports syntax errors in generated TSX so broken code is not saved", () => {
+		const errors = findSyntaxErrors([
+			{ path: "src/App.tsx", content: "export default function App() {\n\treturn <div>ok</div>;\n}" },
+			{ path: "src/broken.tsx", content: "export default function App() {\n\t{items.map((i) => {\n}" },
+			{ path: "README.md", content: "not code {{{" },
+		]);
+		expect(errors).toHaveLength(1);
+		expect(errors[0]).toContain("src/broken.tsx");
+	});
+
 	it("blocks secrets, .git, and node_modules in source snapshots", () => {
 		expect(() => assertSafeProjectFilePath("node_modules/react/index.js")).toThrow(
 			InvalidProjectPathError,
