@@ -6,6 +6,7 @@ import {
 	Code2,
 	Columns2,
 	Copy,
+	Database,
 	Download,
 	Eye,
 	FileCode2,
@@ -26,14 +27,16 @@ import {
 	deployProject,
 	exportProjectBundle,
 	generateProjectApp,
+	getProjectDatabase,
 	listProjectVersions,
+	provisionProjectDatabase,
 	restoreProjectVersion,
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath } from "../lib/preview";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
-type LeftTab = "build" | "history";
+type LeftTab = "build" | "history" | "database";
 
 export function BuilderStudio({
 	projects,
@@ -70,6 +73,19 @@ export function BuilderStudio({
 	});
 
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
+
+	const databaseQuery = useQuery({
+		queryKey: ["project-database", projectId],
+		queryFn: () => getProjectDatabase(projectId),
+		enabled: Boolean(projectId) && leftTab === "database",
+	});
+
+	const provisionDatabase = useMutation({
+		mutationFn: () => provisionProjectDatabase(projectId),
+		onSuccess: (data) => {
+			queryClient.setQueryData(["project-database", projectId], data);
+		},
+	});
 
 	const bundleQuery = useQuery({
 		queryKey: ["project-bundle", projectId, currentVersionId],
@@ -346,10 +362,79 @@ export function BuilderStudio({
 							<History size={12} aria-hidden="true" />
 							Versions ({versionsQuery.data?.versions.length ?? 0})
 						</button>
+						<button
+							type="button"
+							onClick={() => setLeftTab("database")}
+							className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
+								leftTab === "database"
+									? "border-indigo-500 text-white"
+									: "border-transparent text-zinc-400 hover:text-zinc-200"
+							}`}
+						>
+							<Database size={12} aria-hidden="true" />
+							Database
+						</button>
 					</div>
 
 					<div className="min-h-0 flex-1 overflow-y-auto p-4">
-						{leftTab === "build" ? (
+						{leftTab === "database" ? (
+							<div className="space-y-3">
+								<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+									<div className="text-xs font-semibold text-zinc-200">Preview database (D1)</div>
+									<p className="mt-1 break-all text-xs text-zinc-400">
+										{databaseQuery.data?.provisioned
+											? databaseQuery.data.databaseName
+											: "Not provisioned yet. Each project gets its own D1 database."}
+									</p>
+								</div>
+
+								{(databaseQuery.error || provisionDatabase.error) && (
+									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+										{(provisionDatabase.error ?? databaseQuery.error)?.message}
+									</div>
+								)}
+
+								<button
+									type="button"
+									disabled={provisionDatabase.isPending || !currentVersionId}
+									onClick={() => provisionDatabase.mutate()}
+									className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+								>
+									<RefreshCw size={12} aria-hidden="true" />
+									{provisionDatabase.isPending
+										? "Applying migrations…"
+										: databaseQuery.data?.provisioned
+											? "Apply migrations and refresh"
+											: "Provision database"}
+								</button>
+								{!currentVersionId && (
+									<p className="text-[11px] text-zinc-500">Generate the app first, then provision its database.</p>
+								)}
+
+								{databaseQuery.data?.provisioned && (
+									<div className="space-y-1.5">
+										<div className="text-xs font-semibold text-zinc-300">
+											Tables ({databaseQuery.data.tables.length})
+										</div>
+										{databaseQuery.data.tables.length === 0 ? (
+											<p className="text-xs text-zinc-500">
+												No tables yet. Tables are created from migrations/*.sql files in the project.
+											</p>
+										) : (
+											databaseQuery.data.tables.map((table) => (
+												<div
+													key={table.name}
+													className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-xs"
+												>
+													<span className="font-mono text-zinc-200">{table.name}</span>
+													<span className="text-zinc-500">{table.rowCount} rows</span>
+												</div>
+											))
+										)}
+									</div>
+								)}
+							</div>
+						) : leftTab === "build" ? (
 							<div className="space-y-4">
 								{lastSummary && (
 									<div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">

@@ -22,6 +22,7 @@ import {
 	restoreVersionRequestSchema,
 	databaseBackupRequestSchema,
 	databaseRestoreRequestSchema,
+	projectDatabaseSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
 	type ProjectAiBatchItem,
@@ -52,7 +53,14 @@ import {
 	listDatabaseBackups,
 	restoreDatabaseFromBackup,
 } from "./cloudflare/database-recovery";
-import { D1ProvisioningError } from "./cloudflare/d1";
+import {
+	type CloudflareCredentials,
+	D1ProvisioningError,
+	applyD1Migrations,
+	ensureProjectDatabase,
+	findProjectDatabase,
+	listD1Tables,
+} from "./cloudflare/d1";
 import {
 	BuildSandboxContainer,
 	SandboxUnavailableError,
@@ -849,6 +857,16 @@ async function findProjectWithRole(d1: D1Database, projectId: string, userId: st
 		.get();
 }
 
+function requireCloudflareCredentials(env: {
+	CLOUDFLARE_ACCOUNT_ID?: string;
+	CLOUDFLARE_API_TOKEN?: string;
+}): CloudflareCredentials {
+	if (!env.CLOUDFLARE_ACCOUNT_ID || !env.CLOUDFLARE_API_TOKEN) {
+		throw new DeploymentConfigError("Cloudflare credentials are not configured for this Worker.");
+	}
+	return { accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_API_TOKEN };
+}
+
 function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) {
 	if (
 		error instanceof StorageUnavailableError ||
@@ -1310,6 +1328,64 @@ app.post(
 				metadata: { restoreDatabase: body.restoreDatabase === true },
 			});
 			return context.json(deployment, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+// Each project gets its own preview D1 database. GET only reads state; POST creates the
+// database if needed and applies the head version's migrations.
+app.get("/api/projects/:projectId/database", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const db = drizzle(context.env.DB);
+		const database = await findProjectDatabase(db, { projectId, environment: "preview" });
+		if (!database) {
+			return context.json(projectDatabaseSchema.parse({ provisioned: false, databaseName: null, tables: [] }));
+		}
+		const credentials = requireCloudflareCredentials(context.env);
+		const tables = await listD1Tables(credentials, database.databaseId);
+		return context.json(
+			projectDatabaseSchema.parse({ provisioned: true, databaseName: database.databaseName, tables }),
+		);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.post(
+	"/api/projects/:projectId/database/provision",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Database provisioning is forbidden." }), 403);
+		}
+		try {
+			const db = drizzle(context.env.DB);
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const credentials = requireCloudflareCredentials(context.env);
+			const bundle = await exportProjectBundle(db, bucket, projectId);
+			const database = await ensureProjectDatabase(db, credentials, {
+				projectId,
+				projectSlug: access.project.slug,
+				environment: "preview",
+			});
+			await applyD1Migrations(credentials, database.databaseId, bundle.files);
+			const tables = await listD1Tables(credentials, database.databaseId);
+			return context.json(
+				projectDatabaseSchema.parse({ provisioned: true, databaseName: database.databaseName, tables }),
+			);
 		} catch (error) {
 			return handleSubsystemError(context, error);
 		}

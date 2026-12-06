@@ -4,12 +4,14 @@ import {
 	organizationResponseSchema,
 	projectAiBatchResultsResponseSchema,
 	projectDeploymentSchema,
+	projectDatabaseSchema,
 	projectFileMetaSchema,
 	projectResponseSchema,
 	projectVersionSchema,
 	stackSelectionSchema,
 	type AuthSessionResponse,
 	type OrganizationResponse,
+	type ProjectDatabase,
 	type ProjectDeployment,
 	type ProjectFileMeta,
 	type ProjectResponse,
@@ -157,6 +159,24 @@ export async function listProjectVersions(
 		currentVersionId: body.currentVersionId,
 		versions: projectVersionSchema.array().parse(body.versions),
 	};
+}
+
+export async function getProjectDatabase(projectId: string): Promise<ProjectDatabase> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database`,
+		{ method: "GET" },
+		"Could not load the project database.",
+	);
+	return projectDatabaseSchema.parse(body);
+}
+
+export async function provisionProjectDatabase(projectId: string): Promise<ProjectDatabase> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/provision`,
+		{ method: "POST" },
+		"Could not provision the project database.",
+	);
+	return projectDatabaseSchema.parse(body);
 }
 
 export async function getVersionFiles(

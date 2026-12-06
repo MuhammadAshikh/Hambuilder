@@ -235,6 +235,50 @@ export async function ensureProjectDatabase(
 	return { databaseId: created.uuid, databaseName: created.name };
 }
 
+// Read-only counterpart of ensureProjectDatabase: never creates a database.
+export async function findProjectDatabase(
+	db: Database,
+	input: { projectId: string; environment: DeploymentEnvironment },
+): Promise<{ databaseId: string; databaseName: string } | null> {
+	const [existing] = await db
+		.select()
+		.from(projectResource)
+		.where(
+			and(
+				eq(projectResource.projectId, input.projectId),
+				eq(projectResource.environment, input.environment),
+				eq(projectResource.resourceType, "d1"),
+			),
+		)
+		.limit(1);
+	if (!existing?.externalId) return null;
+	return { databaseId: existing.externalId, databaseName: existing.resourceName };
+}
+
+// Lists user tables with their row counts, hiding SQLite internals and the migration tracker.
+export async function listD1Tables(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+): Promise<{ name: string; rowCount: number }[]> {
+	const rows = await executeD1Statement(
+		credentials,
+		databaseId,
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ? ORDER BY name",
+		[MIGRATION_TRACKING_TABLE],
+	);
+	const tables: { name: string; rowCount: number }[] = [];
+	for (const row of rows) {
+		const name = String(row.name);
+		const [counted] = await executeD1Statement(
+			credentials,
+			databaseId,
+			`SELECT COUNT(*) AS count FROM "${name.replace(/"/g, '""')}"`,
+		);
+		tables.push({ name, rowCount: Number(counted?.count ?? 0) });
+	}
+	return tables;
+}
+
 // Applies migrations/*.sql in filename order. Each applied migration is recorded with its
 // SHA-256, so reruns are no-ops and an edited, already-applied migration is rejected.
 // D1's REST API has no transactional batch, so atomicity is provided by a Time Travel

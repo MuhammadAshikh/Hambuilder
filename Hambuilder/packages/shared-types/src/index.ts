@@ -254,6 +254,14 @@ export const databaseRestoreRequestSchema = z
 	})
 	.strict();
 
+export const projectDatabaseSchema = z.object({
+	provisioned: z.boolean(),
+	databaseName: z.string().nullable(),
+	tables: z.array(z.object({ name: z.string(), rowCount: z.number().int().nonnegative() })),
+});
+
+export type ProjectDatabase = z.infer<typeof projectDatabaseSchema>;
+
 export type DatabaseBackup = {
 	key: string;
 	environment: "preview" | "production";

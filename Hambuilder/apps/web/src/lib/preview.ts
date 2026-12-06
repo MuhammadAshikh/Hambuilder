@@ -153,7 +153,7 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 <script src="https://cdn.tailwindcss.com"></script>
 <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
 <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 <style>${cssContent}</style>
 <script>
 window.addEventListener("error", function (event) {
@@ -171,15 +171,28 @@ function showPreviewError(message) {
 </head>
 <body>
 <div id="root"></div>
-<script type="text/babel" data-presets="react,typescript">
-const { useState, useEffect, useMemo, useRef, useCallback } = React;
-${transformedSource}
-const RootComp = typeof __DefaultApp__ !== "undefined" ? __DefaultApp__ : (typeof App !== "undefined" ? App : null);
-if (RootComp) {
-  ReactDOM.createRoot(document.getElementById("root")).render(<RootComp />);
-} else {
-  showPreviewError("src/App.tsx must export a default component.");
-}
+<script>
+(function () {
+  var source = ${JSON.stringify(transformedSource).replace(/</g, "\\u003c")};
+  try {
+    var compiled = Babel.transform(source, { filename: "App.tsx", presets: ["react", "typescript"] }).code;
+    var factory = new Function(
+      "React",
+      "ReactDOM",
+      "var useState = React.useState, useEffect = React.useEffect, useMemo = React.useMemo, useRef = React.useRef, useCallback = React.useCallback;\\n" +
+        compiled +
+        "\\nreturn typeof __DefaultApp__ !== 'undefined' ? __DefaultApp__ : (typeof App !== 'undefined' ? App : null);",
+    );
+    var RootComp = factory(React, ReactDOM);
+    if (!RootComp) {
+      showPreviewError("src/App.tsx must export a default component.");
+      return;
+    }
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(RootComp));
+  } catch (error) {
+    showPreviewError(error && error.message ? error.message : String(error));
+  }
+})();
 </script>
 </body>
 </html>`;
