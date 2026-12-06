@@ -138,13 +138,6 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 		.map(([, c]) => c)
 		.join("\n");
 
-	// Strip ES imports/exports for in-browser Babel preview of App.tsx
-	const transformedSource = appTsx
-		.replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
-		.replace(/^import\s+["'][^"']+["'];?\s*$/gm, "")
-		.replace(/export\s+default\s+/g, "const __DefaultApp__ = ")
-		.replace(/export\s+(function|const|class)\s+/g, "$1 ");
-
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -173,9 +166,35 @@ function showPreviewError(message) {
 <div id="root"></div>
 <script>
 (function () {
-  var source = ${JSON.stringify(transformedSource).replace(/</g, "\\u003c")};
+  var source = ${JSON.stringify(appTsx).replace(/</g, "\\u003c")};
+  // Babel leaves module syntax in place, which a plain script cannot run. Imports are dropped
+  // (react, react-dom and the other packages are provided by the preview), and exports are unwrapped.
+  function stripModules(babel) {
+    var t = babel.types;
+    return {
+      visitor: {
+        ImportDeclaration: function (path) {
+          path.remove();
+        },
+        ExportNamedDeclaration: function (path) {
+          if (path.node.declaration) path.replaceWith(path.node.declaration);
+          else path.remove();
+        },
+        ExportDefaultDeclaration: function (path) {
+          var d = path.node.declaration;
+          var isDecl = d.type === "FunctionDeclaration" || d.type === "ClassDeclaration";
+          if (isDecl && d.id) {
+            path.replaceWith(d);
+            return;
+          }
+          var expr = isDecl ? t.toExpression(d) : d;
+          path.replaceWith(t.variableDeclaration("const", [t.variableDeclarator(t.identifier("__DefaultApp__"), expr)]));
+        },
+      },
+    };
+  }
   try {
-    var compiled = Babel.transform(source, { filename: "App.tsx", presets: ["react", "typescript"] }).code;
+    var compiled = Babel.transform(source, { filename: "App.tsx", plugins: [stripModules], presets: ["react", "typescript"] }).code;
     var factory = new Function(
       "React",
       "ReactDOM",
