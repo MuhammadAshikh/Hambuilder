@@ -1513,6 +1513,7 @@ app.onError((error, context) => {
 			requestId: context.get("requestId") ?? "unavailable",
 			path: new URL(context.req.url).pathname,
 			errorName: error.name,
+			errorMessage: error.message.slice(0, 300),
 		}),
 	);
 

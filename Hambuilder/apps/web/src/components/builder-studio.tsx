@@ -35,12 +35,6 @@ type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history";
 
-const STARTER_PROMPTS = [
-	"Build a modern SaaS analytics dashboard with React, Tailwind CSS, KPI cards, and interactive filters",
-	"Build a Pomodoro focus timer app with start, pause, reset, and session history",
-	"Build a personal expense tracker with category breakdown and add-expense form",
-];
-
 export function BuilderStudio({
 	projects,
 	projectId,
@@ -412,26 +406,6 @@ export function BuilderStudio({
 									</div>
 								)}
 
-								{filePaths.length === 0 && !generate.isPending && (
-									<div>
-										<div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-											Starter prompts
-										</div>
-										<div className="space-y-2">
-											{STARTER_PROMPTS.map((starter) => (
-												<button
-													key={starter}
-													type="button"
-													onClick={() => setInput(starter)}
-													className="block w-full rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-left text-xs leading-5 text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900 hover:text-white"
-												>
-													{starter}
-												</button>
-											))}
-										</div>
-									</div>
-								)}
-
 								{generate.isError && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 										{generate.error.message}
@@ -594,7 +568,9 @@ export function BuilderStudio({
 										) : (
 											<div className="max-w-sm text-center">
 												<p className="text-xs font-medium text-zinc-300">
-													No UI preview for this template
+													{filePaths.length === 0
+														? "Generate an app to see its live preview"
+														: "No UI preview for this project"}
 												</p>
 												<p className="mt-1 text-xs leading-5 text-zinc-500">
 													Inspect the generated files in the Code pane or deploy to Cloudflare Workers.

@@ -198,7 +198,28 @@ export async function generateStructuredAppChanges(
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
 	assertOk(response);
-	const { text } = toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
-	const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
-	return structuredGenerationOutputSchema.parse(JSON.parse(cleaned));
+	const { text, finishReason } = toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
+	if (finishReason === "max_tokens") {
+		throw new AiGenerationError("AI response was too long to finish. Try a smaller change.");
+	}
+	return parseStructuredOutput(text);
+}
+
+function parseStructuredOutput(text: string) {
+	const start = text.indexOf("{");
+	const end = text.lastIndexOf("}");
+	if (start === -1 || end <= start) {
+		throw new AiGenerationError("AI returned no JSON object. Try again.");
+	}
+	let json: unknown;
+	try {
+		json = JSON.parse(text.slice(start, end + 1));
+	} catch {
+		throw new AiGenerationError("AI returned invalid JSON. Try again.");
+	}
+	const result = structuredGenerationOutputSchema.safeParse(json);
+	if (!result.success) {
+		throw new AiGenerationError("AI returned an unexpected response shape. Try again.");
+	}
+	return result.data;
 }
