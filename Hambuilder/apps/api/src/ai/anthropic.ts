@@ -158,11 +158,16 @@ export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: strin
 }
 
 const structuredGenerationOutputSchema = z.object({
-	summary: z.string().min(1).max(240),
+	summary: z
+		.string()
+		.trim()
+		.min(1)
+		.transform((summary) => summary.slice(0, 240)),
 	upsertFiles: z
 		.array(z.object({ path: z.string().min(1).max(1024), content: z.string().max(512_000) }))
-		.max(40),
-	deletePaths: z.array(z.string().min(1).max(1024)).max(40).default([]),
+		.max(80)
+		.default([]),
+	deletePaths: z.array(z.string().min(1).max(1024)).max(80).default([]),
 });
 
 export async function generateStructuredAppChanges(
@@ -219,6 +224,15 @@ function parseStructuredOutput(text: string) {
 	}
 	const result = structuredGenerationOutputSchema.safeParse(json);
 	if (!result.success) {
+		console.error(
+			JSON.stringify({
+				event: "ai_output_shape_invalid",
+				issues: result.error.issues.slice(0, 5).map((issue) => ({
+					path: issue.path.join("."),
+					code: issue.code,
+				})),
+			}),
+		);
 		throw new AiGenerationError("AI returned an unexpected response shape. Try again.");
 	}
 	return result.data;
