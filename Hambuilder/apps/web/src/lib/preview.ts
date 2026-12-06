@@ -149,6 +149,26 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
 <style>${cssContent}</style>
 <script>
+// The sandboxed iframe has an opaque origin, so reading window.localStorage throws.
+// Replace the storage getters with an in-memory Storage shim so app code keeps working.
+function createMemoryStorage() {
+  var data = {};
+  return {
+    get length() { return Object.keys(data).length; },
+    key: function (i) { return Object.keys(data)[i] ?? null; },
+    getItem: function (k) { return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+    setItem: function (k, v) { data[k] = String(v); },
+    removeItem: function (k) { delete data[k]; },
+    clear: function () { data = {}; }
+  };
+}
+["localStorage", "sessionStorage"].forEach(function (name) {
+  try {
+    void window[name];
+  } catch (error) {
+    Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
+  }
+});
 window.addEventListener("error", function (event) {
   showPreviewError(event.message || "Unknown error");
 });
