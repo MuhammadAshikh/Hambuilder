@@ -124,6 +124,31 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
+	it("skips transaction control statements that D1's REST API rejects", async () => {
+		const credentials = { accountId: "acct", apiToken: "token" };
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+			const bookmark = String(url).includes("time_travel/bookmark");
+			const body = bookmark
+				? { bookmark: "bm" }
+				: [{ success: true, results: [] }];
+			return new Response(JSON.stringify({ success: true, result: body }), { status: 200 });
+		});
+
+		try {
+			await applyD1Migrations(credentials, "db-1", [
+				{ path: "migrations/0001_init.sql", content: "BEGIN TRANSACTION;\nCREATE TABLE a (x TEXT);\nCOMMIT;" },
+			]);
+
+			const sent = fetchMock.mock.calls
+				.filter(([url]) => String(url).includes("/query"))
+				.map(([, init]) => JSON.parse(String(init?.body)).sql as string);
+			expect(sent.some((sql) => /^\s*(BEGIN|COMMIT)\b/i.test(sql))).toBe(false);
+			expect(sent).toContain("CREATE TABLE a (x TEXT)");
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("selects minimal stack based on prompt requirements", () => {
 		const spa = selectStackForPrompt("Build a landing page with pricing table");
 		expect(spa.templateId).toBe("react-vite-tailwind");

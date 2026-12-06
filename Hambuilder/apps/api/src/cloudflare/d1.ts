@@ -62,6 +62,12 @@ export function buildD1DatabaseName(
 	return `hb-${safeSlug}-${projectId.slice(0, 8).toLowerCase()}-${environment}`;
 }
 
+const TRANSACTION_CONTROL_PATTERN = /^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+
+export function isTransactionControlStatement(statement: string): boolean {
+	return TRANSACTION_CONTROL_PATTERN.test(statement.replace(/--[^\n]*/g, "").trim());
+}
+
 // Splits migration SQL on statement-ending semicolons, ignoring semicolons inside
 // quoted strings, quoted identifiers, and line comments.
 export function splitSqlStatements(sql: string): string[] {
@@ -330,6 +336,8 @@ export async function applyD1Migrations(
 			}
 
 			for (const statement of splitSqlStatements(migration.content)) {
+				// D1's REST API rejects transaction control with SQLITE_AUTH; the bookmark restore provides atomicity.
+				if (isTransactionControlStatement(statement)) continue;
 				await executeD1Statement(credentials, databaseId, statement);
 			}
 			await executeD1Statement(
