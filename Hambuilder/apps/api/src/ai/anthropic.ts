@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
 const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
-const MAX_OUTPUT_TOKENS = 16000;
+const MAX_OUTPUT_TOKENS = 32000;
 
 const anthropicMessageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
