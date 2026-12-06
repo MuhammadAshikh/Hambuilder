@@ -269,7 +269,7 @@ export async function listD1Tables(
 	const rows = await executeD1Statement(
 		credentials,
 		databaseId,
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}' ORDER BY name`,
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}' ORDER BY name`,
 	);
 	const tables: { name: string; rowCount: number }[] = [];
 	for (const row of rows) {
