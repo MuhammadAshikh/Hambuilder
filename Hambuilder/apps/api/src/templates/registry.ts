@@ -92,7 +92,7 @@ export default App;`,
 	},
 	"fullstack-cloudflare": {
 		id: "fullstack-cloudflare",
-		version: "1.0.0",
+		version: "1.1.0",
 		name: "Full-Stack Cloudflare (React + Hono + D1 + Better Auth + R2)",
 		description: "Full-stack TypeScript app with React frontend, Hono Worker API, Drizzle D1, Better Auth, and Zod.",
 		files: [
@@ -148,9 +148,31 @@ export default App;`,
 			{
 				path: "src/worker.ts",
 				content: `import { Hono } from "hono";
-const app = new Hono();
-app.get("/api/health", (c) => c.json({ status: "ok" }));
+
+type Env = { DB: D1Database };
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-content-type-options", "nosniff");
+  c.header("referrer-policy", "strict-origin-when-cross-origin");
+});
+
+app.get("/api/health", async (c) => {
+  await c.env.DB.prepare("SELECT 1").first();
+  return c.json({ status: "ok" });
+});
+
 export default app;`,
+			},
+			{
+				path: "migrations/0001_init.sql",
+				content: `CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema', '0001');`,
 			},
 		],
 	},

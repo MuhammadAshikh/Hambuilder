@@ -107,13 +107,9 @@ function App() {
 
 	const quickStartProject = useMutation({
 		mutationFn: async (promptText: string) => {
-			const existing = projects.data?.[0];
-			if (existing) {
-				return { projectId: existing.id, promptText };
-			}
 			const created = await createProject({
 				organizationId,
-				name: "My AI Apps",
+				name: promptText.slice(0, 60).trim() || "New app",
 				description: "Created from Hambuilder prompt studio",
 			});
 			await queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -177,6 +173,7 @@ function App() {
 			: (projectList[0]?.id ?? studioProjectId);
 		return (
 			<BuilderStudio
+				key={validId}
 				projects={projectList}
 				projectId={validId}
 				initialPrompt={studioInitialPrompt}

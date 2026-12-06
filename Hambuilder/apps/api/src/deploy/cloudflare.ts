@@ -1,5 +1,13 @@
 import type { ProjectDeployment } from "@hambuilder/shared-types";
 import { and, desc, eq } from "drizzle-orm";
+import {
+	applyD1Migrations,
+	type CloudflareCredentials,
+	D1ProvisioningError,
+	ensureProjectDatabase,
+	getD1Bookmark,
+	restoreD1Bookmark,
+} from "../cloudflare/d1";
 import { projectDeployment, projectResource } from "../db/schema";
 import { exportProjectBundle } from "../vcs/service";
 
@@ -42,22 +50,27 @@ export function buildWorkerName(projectSlug: string, projectId: string, environm
 		: `hb-${safeSlug}-${suffix}`;
 }
 
-export function validateBundleForDeployment(files: { path: string; content: string }[]) {
+type DeploymentPlan =
+	| { kind: "static"; html: string }
+	| { kind: "worker"; script: string };
+
+// Only pre-built output is deployable. TypeScript sources cannot run as a Worker module,
+// so source-only projects are rejected before any deployment row is written.
+export function resolveDeploymentPlan(files: { path: string; content: string }[]): DeploymentPlan {
 	if (files.length === 0) {
 		throw new DeploymentConfigError("Cannot deploy an empty project.");
 	}
-	const hasEntry = files.some(
-		(f) =>
-			f.path === "index.html" ||
-			f.path === "src/worker.ts" ||
-			f.path === "src/index.ts" ||
-			f.path === "src/App.tsx",
-	);
-	if (!hasEntry) {
-		throw new DeploymentConfigError(
-			"Deployment validation failed: project must contain index.html, src/App.tsx, src/worker.ts, or src/index.ts.",
-		);
+	const workerBuild = files.find((f) => f.path === "dist/worker.js");
+	if (workerBuild) {
+		return { kind: "worker", script: workerBuild.content };
 	}
+	const indexHtml = files.find((f) => f.path === "index.html");
+	if (indexHtml) {
+		return { kind: "static", html: indexHtml.content };
+	}
+	throw new DeploymentConfigError(
+		"No deployable build output found. Provide dist/worker.js (Worker with D1 binding) or index.html (static site). Source-only projects need a build step, which is not available yet.",
+	);
 }
 
 async function uploadWorkerToCloudflare(input: {
@@ -65,12 +78,16 @@ async function uploadWorkerToCloudflare(input: {
 	apiToken: string;
 	workerName: string;
 	workerModuleContent: string;
+	d1DatabaseId?: string;
 }): Promise<{ id: string; url: string }> {
 	const form = new FormData();
 	const metadata = {
 		main_module: "worker.js",
 		compatibility_date: "2026-12-02",
 		compatibility_flags: ["nodejs_compat"],
+		bindings: input.d1DatabaseId
+			? [{ type: "d1", name: "DB", id: input.d1DatabaseId }]
+			: [],
 	};
 	form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
 	form.append(
@@ -112,11 +129,9 @@ async function uploadWorkerToCloudflare(input: {
 	};
 }
 
-function buildWorkerBundleScript(files: { path: string; content: string }[]): string {
-	const indexHtml = files.find((f) => f.path === "index.html")?.content;
-	if (indexHtml) {
-		const escaped = JSON.stringify(indexHtml);
-		return `export default {
+function buildStaticSiteScript(html: string): string {
+	const escaped = JSON.stringify(html);
+	return `export default {
   async fetch() {
     return new Response(${escaped}, {
       headers: {
@@ -127,12 +142,46 @@ function buildWorkerBundleScript(files: { path: string; content: string }[]): st
     });
   }
 };`;
-	}
+}
 
-	const workerSrc =
-		files.find((f) => f.path === "src/worker.ts" || f.path === "src/index.ts")?.content ??
-		`export default { fetch() { return new Response("OK"); } };`;
-	return workerSrc;
+type PreparedWorkerDatabase = {
+	// Database state after this deployment's migrations; stored for rollback.
+	bookmark: string;
+	// State to restore to if the Worker upload fails, so the live deployment keeps matching its database.
+	rollbackPoint: string;
+	changed: boolean;
+};
+
+// Restores the database to the target snapshot when requested, then applies migrations.
+// If anything fails here, the database is returned to its state before this call.
+async function prepareWorkerDatabase(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	files: { path: string; content: string }[],
+	restoreBookmark?: string,
+): Promise<PreparedWorkerDatabase> {
+	let preRestoreBookmark: string | null = null;
+	try {
+		if (restoreBookmark) {
+			preRestoreBookmark = await getD1Bookmark(credentials, databaseId);
+			await restoreD1Bookmark(credentials, databaseId, restoreBookmark);
+		}
+		const migrations = await applyD1Migrations(credentials, databaseId, files);
+		return {
+			bookmark: migrations.afterBookmark,
+			rollbackPoint: preRestoreBookmark ?? migrations.beforeBookmark,
+			changed: restoreBookmark !== undefined || migrations.applied.length > 0,
+		};
+	} catch (error) {
+		if (preRestoreBookmark) {
+			await restoreD1Bookmark(credentials, databaseId, preRestoreBookmark).catch(() => {
+				throw new D1ProvisioningError(
+					`Database restore failed and could not return to its previous state. Restore manually to bookmark ${preRestoreBookmark}.`,
+				);
+			});
+		}
+		throw error;
+	}
 }
 
 export async function deployProjectVersion(
@@ -146,6 +195,7 @@ export async function deployProjectVersion(
 		userId: string;
 		environment: "preview" | "production";
 		versionId?: string;
+		restoreDatabaseBookmark?: string;
 	},
 ): Promise<ProjectDeployment> {
 	if (!input.accountId || !input.apiToken) {
@@ -155,7 +205,7 @@ export async function deployProjectVersion(
 	}
 
 	const bundle = await exportProjectBundle(db, bucket, input.projectId, input.versionId);
-	validateBundleForDeployment(bundle.files);
+	const plan = resolveDeploymentPlan(bundle.files);
 
 	const workerName = buildWorkerName(input.projectSlug, input.projectId, input.environment);
 	const deploymentId = crypto.randomUUID();
@@ -176,14 +226,55 @@ export async function deployProjectVersion(
 		updatedAt: now,
 	});
 
+	const credentials: CloudflareCredentials = {
+		accountId: input.accountId,
+		apiToken: input.apiToken,
+	};
+
+	let dbBookmark: string | null = null;
 	try {
-		const script = buildWorkerBundleScript(bundle.files);
-		const result = await uploadWorkerToCloudflare({
-			accountId: input.accountId,
-			apiToken: input.apiToken,
-			workerName,
-			workerModuleContent: script,
-		});
+		let result: { id: string; url: string };
+		if (plan.kind === "static") {
+			result = await uploadWorkerToCloudflare({
+				...credentials,
+				workerName,
+				workerModuleContent: buildStaticSiteScript(plan.html),
+			});
+		} else {
+			// The database and migrations are prepared before the upload. If the upload fails, the
+			// database is restored so the currently live Worker keeps matching its schema.
+			const database = await ensureProjectDatabase(db, credentials, {
+				projectId: input.projectId,
+				projectSlug: input.projectSlug,
+				environment: input.environment,
+			});
+			const prepared = await prepareWorkerDatabase(
+				credentials,
+				database.databaseId,
+				bundle.files,
+				input.restoreDatabaseBookmark,
+			);
+			try {
+				result = await uploadWorkerToCloudflare({
+					...credentials,
+					workerName,
+					workerModuleContent: plan.script,
+					d1DatabaseId: database.databaseId,
+				});
+			} catch (uploadError) {
+				if (prepared.changed) {
+					await restoreD1Bookmark(credentials, database.databaseId, prepared.rollbackPoint).catch(
+						() => {
+							throw new DeploymentFailedError(
+								`Worker upload failed and the database could not be restored. Restore manually to bookmark ${prepared.rollbackPoint}.`,
+							);
+						},
+					);
+				}
+				throw uploadError;
+			}
+			dbBookmark = prepared.bookmark;
+		}
 
 		const updatedAt = new Date();
 		await db
@@ -192,6 +283,7 @@ export async function deployProjectVersion(
 				status: "live",
 				url: result.url,
 				cfDeploymentId: result.id,
+				dbBookmark,
 				updatedAt,
 			})
 			.where(eq(projectDeployment.id, deploymentId));
@@ -224,6 +316,9 @@ export async function deployProjectVersion(
 				updatedAt: new Date(),
 			})
 			.where(eq(projectDeployment.id, deploymentId));
+		if (error instanceof D1ProvisioningError) {
+			throw new DeploymentFailedError(message);
+		}
 		throw error;
 	}
 }
@@ -250,6 +345,7 @@ export async function rollbackDeployment(
 		projectSlug: string;
 		userId: string;
 		targetDeploymentId: string;
+		restoreDatabase?: boolean;
 	},
 ): Promise<ProjectDeployment> {
 	const [target] = await db
@@ -269,6 +365,11 @@ export async function rollbackDeployment(
 	if (target.status !== "live" && target.status !== "rolled_back") {
 		throw new DeploymentConfigError("Can only roll back to a previously live deployment.");
 	}
+	if (input.restoreDatabase && !target.dbBookmark) {
+		throw new DeploymentConfigError(
+			"This deployment has no database snapshot. Roll back without restoring the database.",
+		);
+	}
 
 	return deployProjectVersion(db, bucket, {
 		accountId: input.accountId,
@@ -278,5 +379,6 @@ export async function rollbackDeployment(
 		userId: input.userId,
 		environment: target.environment,
 		versionId: target.versionId,
+		restoreDatabaseBookmark: input.restoreDatabase ? (target.dbBookmark ?? undefined) : undefined,
 	});
 }

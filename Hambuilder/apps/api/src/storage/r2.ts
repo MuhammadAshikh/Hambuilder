@@ -32,8 +32,8 @@ export const r2Keys = {
 	buildArtifact(orgId: string, projectId: string, buildId: string, file: string) {
 		return `tenants/${orgId}/projects/${projectId}/builds/${buildId}/${file}`;
 	},
-	backup(orgId: string, projectId: string, timestamp: string) {
-		return `tenants/${orgId}/projects/${projectId}/backups/${timestamp}.json`;
+	backup(orgId: string, projectId: string, environment: string, timestamp: string) {
+		return `tenants/${orgId}/projects/${projectId}/backups/${environment}/${timestamp}.sql`;
 	},
 	templateFile(templateId: string, version: string, path: string) {
 		return `templates/${templateId}/${version}/${path}`;

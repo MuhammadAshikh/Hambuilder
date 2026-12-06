@@ -291,6 +291,8 @@ export const projectDeployment = sqliteTable(
 		cfDeploymentId: text("cf_deployment_id"),
 		workerName: text("worker_name").notNull(),
 		errorMessage: text("error_message"),
+		// D1 Time Travel bookmark of the database state after this deployment's migrations.
+		dbBookmark: text("db_bookmark"),
 		deployedBy: text("deployed_by")
 			.notNull()
 			.references(() => user.id, { onDelete: "restrict" }),

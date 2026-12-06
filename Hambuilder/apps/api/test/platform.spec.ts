@@ -2,6 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import app from "../src/index";
+import { applyD1Migrations, splitSqlStatements } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 
 const API_ORIGIN = "https://builder.test";
@@ -69,6 +70,47 @@ describe("Platform Subsystems", () => {
 		expect(() => assertSafeProjectFilePath(".git/config")).toThrow(InvalidProjectPathError);
 		expect(() => assertSafeProjectFilePath("../secret.ts")).toThrow(InvalidProjectPathError);
 		expect(assertSafeProjectFilePath("src/App.tsx")).toBe("src/App.tsx");
+	});
+
+	it("splits migration SQL without breaking on semicolons in strings or comments", () => {
+		const statements = splitSqlStatements(
+			"-- header; comment\nCREATE TABLE t (a TEXT DEFAULT 'x;y');\nINSERT INTO t (a) VALUES ('p;q'); -- trailing;\n",
+		);
+		expect(statements).toEqual([
+			"-- header; comment\nCREATE TABLE t (a TEXT DEFAULT 'x;y')",
+			"INSERT INTO t (a) VALUES ('p;q')",
+		]);
+	});
+
+	it("restores the database to its pre-migration bookmark when a migration statement fails", async () => {
+		const credentials = { accountId: "acct", apiToken: "token" };
+		const okResult = (result: unknown) =>
+			new Response(JSON.stringify({ success: true, result: [{ success: true, results: result }] }), {
+				status: 200,
+			});
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ success: true, result: { bookmark: "before-mig" } }), { status: 200 }),
+			)
+			.mockResolvedValueOnce(okResult([]))
+			.mockResolvedValueOnce(okResult([]))
+			.mockResolvedValueOnce(new Response("statement exploded", { status: 500 }))
+			.mockResolvedValueOnce(new Response(JSON.stringify({ success: true, result: {} }), { status: 200 }));
+
+		try {
+			await expect(
+				applyD1Migrations(credentials, "db-1", [
+					{ path: "migrations/0001_init.sql", content: "CREATE TABLE a (x TEXT);" },
+				]),
+			).rejects.toThrow(/restored to its pre-migration state/);
+
+			const restoreCall = fetchMock.mock.calls.at(-1);
+			expect(String(restoreCall?.[0])).toContain("/d1/database/db-1/time_travel/restore");
+			expect(JSON.parse(String(restoreCall?.[1]?.body))).toEqual({ bookmark: "before-mig" });
+		} finally {
+			fetchMock.mockRestore();
+		}
 	});
 
 	it("selects minimal stack based on prompt requirements", () => {

@@ -1,0 +1,317 @@
+import { sha256Hex } from "@hambuilder/virtual-fs";
+import { and, eq } from "drizzle-orm";
+import { projectResource } from "../db/schema";
+
+type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
+
+const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
+const CLOUDFLARE_REQUEST_TIMEOUT_MS = 30_000;
+const MIGRATIONS_PREFIX = "migrations/";
+const MIGRATION_TRACKING_TABLE = "hb_schema_migrations";
+
+export type CloudflareCredentials = { accountId: string; apiToken: string };
+
+export type DeploymentEnvironment = "preview" | "production";
+
+export class D1ProvisioningError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "D1ProvisioningError";
+	}
+}
+
+type CloudflareEnvelope<T> = {
+	success: boolean;
+	result: T;
+	errors?: { message: string }[];
+};
+
+async function cloudflareRequest<T>(
+	credentials: CloudflareCredentials,
+	path: string,
+	body?: unknown,
+	method: "GET" | "POST" = "POST",
+): Promise<T> {
+	const res = await fetch(
+		`${CLOUDFLARE_API_BASE}/accounts/${encodeURIComponent(credentials.accountId)}${path}`,
+		{
+			method,
+			headers: {
+				Authorization: `Bearer ${credentials.apiToken}`,
+				"content-type": "application/json",
+			},
+			body: body === undefined ? undefined : JSON.stringify(body),
+			signal: AbortSignal.timeout(CLOUDFLARE_REQUEST_TIMEOUT_MS),
+		},
+	);
+	const json = (await res.json().catch(() => null)) as CloudflareEnvelope<T> | null;
+	if (!res.ok || !json?.success) {
+		throw new D1ProvisioningError(
+			`Cloudflare D1 API returned HTTP ${res.status}: ${json?.errors?.[0]?.message ?? "request failed"}`,
+		);
+	}
+	return json.result;
+}
+
+export function buildD1DatabaseName(
+	projectSlug: string,
+	projectId: string,
+	environment: DeploymentEnvironment,
+) {
+	const safeSlug = projectSlug.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32);
+	return `hb-${safeSlug}-${projectId.slice(0, 8).toLowerCase()}-${environment}`;
+}
+
+// Splits migration SQL on statement-ending semicolons, ignoring semicolons inside
+// quoted strings, quoted identifiers, and line comments.
+export function splitSqlStatements(sql: string): string[] {
+	const statements: string[] = [];
+	let current = "";
+	let quote: string | null = null;
+
+	for (let i = 0; i < sql.length; i++) {
+		const ch = sql[i];
+		if (quote) {
+			current += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "-" && sql[i + 1] === "-") {
+			const newline = sql.indexOf("\n", i);
+			const end = newline === -1 ? sql.length : newline;
+			current += sql.slice(i, end);
+			i = end - 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === ";") {
+			statements.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	statements.push(current);
+
+	return statements
+		.map((statement) => statement.trim())
+		.filter((statement) => statement.replace(/--[^\n]*/g, "").trim() !== "");
+}
+
+type D1StatementResult = { success: boolean; results?: Record<string, unknown>[] };
+
+export async function executeD1Statement(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	sql: string,
+	params: unknown[] = [],
+): Promise<Record<string, unknown>[]> {
+	const [first] = await cloudflareRequest<D1StatementResult[]>(
+		credentials,
+		`/d1/database/${encodeURIComponent(databaseId)}/query`,
+		{ sql, params },
+	);
+	return first?.results ?? [];
+}
+
+export const MAX_D1_BACKUP_BYTES = 25 * 1024 * 1024;
+const EXPORT_POLL_ATTEMPTS = 60;
+const EXPORT_POLL_INTERVAL_MS = 1_000;
+
+// A Time Travel bookmark identifies the database state at a point in time. It can be
+// used later with restoreD1Bookmark within D1's retention window.
+export async function getD1Bookmark(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+): Promise<string> {
+	const result = await cloudflareRequest<{ bookmark: string }>(
+		credentials,
+		`/d1/database/${encodeURIComponent(databaseId)}/time_travel/bookmark`,
+		undefined,
+		"GET",
+	);
+	return result.bookmark;
+}
+
+export async function restoreD1Bookmark(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	bookmark: string,
+): Promise<void> {
+	await cloudflareRequest<unknown>(
+		credentials,
+		`/d1/database/${encodeURIComponent(databaseId)}/time_travel/restore`,
+		{ bookmark },
+	);
+}
+
+type D1ExportResult = {
+	status: string;
+	at_bookmark?: string;
+	signed_url?: string;
+	error?: string;
+};
+
+// Exports the database as SQL using D1's polling export. The export is resolved by polling
+// with the bookmark returned by the previous step until a signed download URL is available.
+export async function exportD1Database(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+): Promise<{ sql: string; bookmark: string }> {
+	const bookmark = await getD1Bookmark(credentials, databaseId);
+	const exportPath = `/d1/database/${encodeURIComponent(databaseId)}/export`;
+
+	let request: Record<string, unknown> = { output_format: "polling" };
+	for (let attempt = 0; attempt < EXPORT_POLL_ATTEMPTS; attempt++) {
+		const result = await cloudflareRequest<D1ExportResult>(credentials, exportPath, request);
+		if (result.status === "error") {
+			throw new D1ProvisioningError(`D1 export failed: ${result.error ?? "unknown error"}`);
+		}
+		if (result.status === "complete" && result.signed_url) {
+			const res = await fetch(result.signed_url, {
+				signal: AbortSignal.timeout(CLOUDFLARE_REQUEST_TIMEOUT_MS),
+			});
+			if (!res.ok) {
+				throw new D1ProvisioningError(`D1 export download failed with HTTP ${res.status}.`);
+			}
+			const sql = await res.text();
+			if (new TextEncoder().encode(sql).byteLength > MAX_D1_BACKUP_BYTES) {
+				throw new D1ProvisioningError("Database backup exceeds the 25 MB limit.");
+			}
+			return { sql, bookmark };
+		}
+		if (result.at_bookmark) {
+			request = { output_format: "polling", current_bookmark: result.at_bookmark };
+		}
+		await new Promise((resolve) => setTimeout(resolve, EXPORT_POLL_INTERVAL_MS));
+	}
+	throw new D1ProvisioningError("D1 export did not complete in time. Try again later.");
+}
+
+// Returns the D1 database for a project environment, creating it on first use so projects
+// that never deploy a worker do not consume database resources.
+export async function ensureProjectDatabase(
+	db: Database,
+	credentials: CloudflareCredentials,
+	input: { projectId: string; projectSlug: string; environment: DeploymentEnvironment },
+): Promise<{ databaseId: string; databaseName: string }> {
+	const [existing] = await db
+		.select()
+		.from(projectResource)
+		.where(
+			and(
+				eq(projectResource.projectId, input.projectId),
+				eq(projectResource.environment, input.environment),
+				eq(projectResource.resourceType, "d1"),
+			),
+		)
+		.limit(1);
+	if (existing?.externalId) {
+		return { databaseId: existing.externalId, databaseName: existing.resourceName };
+	}
+
+	const name = buildD1DatabaseName(input.projectSlug, input.projectId, input.environment);
+	const created = await cloudflareRequest<{ uuid: string; name: string }>(
+		credentials,
+		"/d1/database",
+		{ name },
+	);
+
+	await db.insert(projectResource).values({
+		id: crypto.randomUUID(),
+		projectId: input.projectId,
+		environment: input.environment,
+		resourceType: "d1",
+		resourceName: created.name,
+		externalId: created.uuid,
+		configJson: null,
+		createdAt: new Date(),
+	});
+
+	return { databaseId: created.uuid, databaseName: created.name };
+}
+
+// Applies migrations/*.sql in filename order. Each applied migration is recorded with its
+// SHA-256, so reruns are no-ops and an edited, already-applied migration is rejected.
+// D1's REST API has no transactional batch, so atomicity is provided by a Time Travel
+// bookmark taken before the first statement: if any statement fails, the database is
+// restored to that bookmark and the error is rethrown.
+export type D1MigrationResult = {
+	applied: string[];
+	beforeBookmark: string;
+	afterBookmark: string;
+};
+
+export async function applyD1Migrations(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	files: { path: string; content: string }[],
+): Promise<D1MigrationResult> {
+	const migrations = files
+		.filter((f) => f.path.startsWith(MIGRATIONS_PREFIX) && f.path.endsWith(".sql"))
+		.sort((a, b) => a.path.localeCompare(b.path));
+	const beforeBookmark = await getD1Bookmark(credentials, databaseId);
+	if (migrations.length === 0) {
+		return { applied: [], beforeBookmark, afterBookmark: beforeBookmark };
+	}
+
+	const applied: string[] = [];
+	try {
+		await executeD1Statement(
+			credentials,
+			databaseId,
+			`CREATE TABLE IF NOT EXISTS ${MIGRATION_TRACKING_TABLE} (name TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+		);
+		const rows = await executeD1Statement(
+			credentials,
+			databaseId,
+			`SELECT name, sha256 FROM ${MIGRATION_TRACKING_TABLE}`,
+		);
+		const appliedHashes = new Map(rows.map((row) => [String(row.name), String(row.sha256)]));
+
+		for (const migration of migrations) {
+			const sha256 = await sha256Hex(migration.content);
+			const previous = appliedHashes.get(migration.path);
+			if (previous) {
+				if (previous !== sha256) {
+					throw new D1ProvisioningError(
+						`Migration "${migration.path}" was edited after it was applied. Add a new migration instead.`,
+					);
+				}
+				continue;
+			}
+
+			for (const statement of splitSqlStatements(migration.content)) {
+				await executeD1Statement(credentials, databaseId, statement);
+			}
+			await executeD1Statement(
+				credentials,
+				databaseId,
+				`INSERT INTO ${MIGRATION_TRACKING_TABLE} (name, sha256) VALUES (?, ?)`,
+				[migration.path, sha256],
+			);
+			applied.push(migration.path);
+		}
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : "unknown error";
+		try {
+			await restoreD1Bookmark(credentials, databaseId, beforeBookmark);
+		} catch (restoreError) {
+			const restoreReason =
+				restoreError instanceof Error ? restoreError.message : "unknown error";
+			throw new D1ProvisioningError(
+				`Migration failed (${reason}) and automatic restore failed (${restoreReason}). Restore the database manually to bookmark ${beforeBookmark}.`,
+			);
+		}
+		throw new D1ProvisioningError(
+			`Migration failed and the database was restored to its pre-migration state: ${reason}`,
+		);
+	}
+
+	const afterBookmark = await getD1Bookmark(credentials, databaseId);
+	return { applied, beforeBookmark, afterBookmark };
+}

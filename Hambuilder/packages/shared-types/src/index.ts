@@ -221,6 +221,9 @@ export const deploymentCreateRequestSchema = z
 export const deploymentRollbackRequestSchema = z
 	.object({
 		targetDeploymentId: identifierSchema,
+		// Also restores the database to the snapshot taken after the target deployment's migrations.
+		// Data written after that point is discarded, so this is opt-in.
+		restoreDatabase: z.boolean().optional(),
 	})
 	.strict();
 
@@ -238,6 +241,25 @@ export const projectDeploymentSchema = z.object({
 });
 
 export type ProjectDeployment = z.infer<typeof projectDeploymentSchema>;
+
+export const databaseBackupRequestSchema = z
+	.object({
+		environment: deploymentEnvironmentSchema,
+	})
+	.strict();
+
+export const databaseRestoreRequestSchema = z
+	.object({
+		backupKey: z.string().min(1).max(512),
+	})
+	.strict();
+
+export type DatabaseBackup = {
+	key: string;
+	environment: "preview" | "production";
+	bytes: number;
+	createdAt: string;
+};
 
 export const sandboxBuildRequestSchema = z
 	.object({

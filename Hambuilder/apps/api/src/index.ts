@@ -20,6 +20,8 @@ import {
 	projectResponseSchema,
 	projectUpdateRequestSchema,
 	restoreVersionRequestSchema,
+	databaseBackupRequestSchema,
+	databaseRestoreRequestSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
 	type ProjectAiBatchItem,
@@ -43,6 +45,13 @@ import {
 	listDeployments,
 	rollbackDeployment,
 } from "./deploy/cloudflare";
+import {
+	DatabaseRecoveryError,
+	createDatabaseBackup,
+	listDatabaseBackups,
+	restoreDatabaseFromBackup,
+} from "./cloudflare/database-recovery";
+import { D1ProvisioningError } from "./cloudflare/d1";
 import {
 	BuildSandboxContainer,
 	SandboxUnavailableError,
@@ -853,8 +862,11 @@ function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) 
 	if (error instanceof VersionNotFoundError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 404);
 	}
-	if (error instanceof AiGenerationError || error instanceof DeploymentFailedError) {
+	if (error instanceof AiGenerationError || error instanceof DeploymentFailedError || error instanceof D1ProvisioningError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+	}
+	if (error instanceof DatabaseRecoveryError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 404);
 	}
 	throw error;
 }
@@ -1269,13 +1281,15 @@ app.post(
 		try {
 			const bucket = requireStorageBucket(context.env.STORAGE);
 			const db = drizzle(context.env.DB);
+			const body = context.req.valid("json");
 			const deployment = await rollbackDeployment(db, bucket, {
 				accountId: context.env.CLOUDFLARE_ACCOUNT_ID,
 				apiToken: context.env.CLOUDFLARE_API_TOKEN,
 				projectId,
 				projectSlug: access.project.slug,
 				userId: context.get("userId"),
-				targetDeploymentId: context.req.valid("json").targetDeploymentId,
+				targetDeploymentId: body.targetDeploymentId,
+				restoreDatabase: body.restoreDatabase,
 			});
 			await recordAuditLog(db, {
 				organizationId: access.project.organizationId,
@@ -1285,8 +1299,117 @@ app.post(
 				resourceType: "project_deployment",
 				resourceId: deployment.id,
 				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { restoreDatabase: body.restoreDatabase === true },
 			});
 			return context.json(deployment, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.get("/api/projects/:projectId/backups", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const bucket = requireStorageBucket(context.env.STORAGE);
+		const backups = await listDatabaseBackups(bucket, {
+			orgId: access.project.organizationId,
+			projectId,
+		});
+		return context.json({ backups });
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.post(
+	"/api/projects/:projectId/backups",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", databaseBackupRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Database backup is forbidden." }), 403);
+		}
+		const body = context.req.valid("json");
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const backup = await createDatabaseBackup(db, bucket, {
+				accountId: context.env.CLOUDFLARE_ACCOUNT_ID ?? "",
+				apiToken: context.env.CLOUDFLARE_API_TOKEN ?? "",
+			}, {
+				orgId: access.project.organizationId,
+				projectId,
+				environment: body.environment,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "database.backup",
+				resourceType: "project_database",
+				resourceId: backup.key,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { environment: body.environment },
+			});
+			return context.json(backup, 201);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.post(
+	"/api/projects/:projectId/backups/restore",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", databaseRestoreRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Database restore is forbidden." }), 403);
+		}
+		const body = context.req.valid("json");
+		try {
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const db = drizzle(context.env.DB);
+			const restored = await restoreDatabaseFromBackup(db, bucket, {
+				accountId: context.env.CLOUDFLARE_ACCOUNT_ID ?? "",
+				apiToken: context.env.CLOUDFLARE_API_TOKEN ?? "",
+			}, {
+				orgId: access.project.organizationId,
+				projectId,
+				backupKey: body.backupKey,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "database.restore",
+				resourceType: "project_database",
+				resourceId: body.backupKey,
+				ipAddress: context.req.header("cf-connecting-ip"),
+				metadata: { environment: restored.environment, previousBookmark: restored.previousBookmark },
+			});
+			return context.json(restored);
 		} catch (error) {
 			return handleSubsystemError(context, error);
 		}
