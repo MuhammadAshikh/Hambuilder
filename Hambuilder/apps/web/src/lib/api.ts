@@ -138,18 +138,60 @@ export async function generateProjectApp(
 	projectId: string,
 	prompt: string,
 	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
+	onFile?: (path: string) => void,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
-	const body = (await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/generate`,
-		{ method: "POST", body: JSON.stringify({ prompt, templateId }) },
-		"App generation failed.",
-	)) as { stack: unknown; version: unknown; summary: string };
+	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+		body: JSON.stringify({ prompt, templateId }),
+	});
+	if (!response.ok || !response.body) {
+		throw await readError(response, "App generation failed.");
+	}
+
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let result: { status: number; body: unknown } | null = null;
+	const handleFrame = (frame: string) => {
+		let event = "message";
+		const dataLines: string[] = [];
+		for (const line of frame.split("\n")) {
+			if (line.startsWith("event:")) event = line.slice(6).trim();
+			if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+		}
+		const data = JSON.parse(dataLines.join("\n") || "null") as { path?: string } & { status?: number; body?: unknown };
+		if (event === "file" && data.path) onFile?.(data.path);
+		if (event === "result") result = { status: data.status ?? 500, body: data.body };
+	};
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		buffer += decoder.decode(value, { stream: true });
+		let boundary = buffer.indexOf("\n\n");
+		while (boundary !== -1) {
+			handleFrame(buffer.slice(0, boundary));
+			buffer = buffer.slice(boundary + 2);
+			boundary = buffer.indexOf("\n\n");
+		}
+	}
+
+	const finished = result as { status: number; body: unknown } | null;
+	if (!finished) {
+		throw new Error("App generation ended before it finished. Try again.");
+	}
+	if (finished.status >= 400) {
+		const message = (finished.body as { error?: string } | null)?.error;
+		throw new Error(message ?? "App generation failed.");
+	}
+	const body = finished.body as { stack: unknown; version: unknown; summary: string };
 	return {
 		stack: stackSelectionSchema.parse(body.stack),
 		version: projectVersionSchema.parse(body.version),
 		summary: String(body.summary ?? ""),
 	};
 }
+
 
 export async function listProjectVersions(
 	projectId: string,

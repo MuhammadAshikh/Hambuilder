@@ -170,12 +170,84 @@ const structuredGenerationOutputSchema = z.object({
 	deletePaths: z.array(z.string().min(1).max(1024)).max(80).default([]),
 });
 
+const STREAMED_PATH_PATTERN = /"path"\s*:\s*"((?:[^"\\]|\\.){1,1024})"/g;
+const STREAMED_PATH_LOOKBEHIND = 1100;
+
+async function readStructuredStream(response: Response, onFile?: (path: string) => void) {
+	const reader = response.body?.getReader();
+	if (!reader) {
+		throw new AiGenerationError("AI returned an empty response. Try again.");
+	}
+	const decoder = new TextDecoder();
+	const seenPaths = new Set<string>();
+	let buffer = "";
+	let text = "";
+	let scannedUpTo = 0;
+	let finishReason: string | undefined;
+
+	const reportNewPaths = () => {
+		if (!onFile) return;
+		const from = Math.max(0, scannedUpTo - STREAMED_PATH_LOOKBEHIND);
+		for (const match of text.slice(from).matchAll(STREAMED_PATH_PATTERN)) {
+			const path = JSON.parse(`"${match[1]}"`) as string;
+			if (!seenPaths.has(path)) {
+				seenPaths.add(path);
+				onFile(path);
+			}
+		}
+		scannedUpTo = text.length;
+	};
+
+	const handleEvent = (event: {
+		type?: string;
+		delta?: { type?: string; text?: string; stop_reason?: string };
+		error?: { message?: string };
+	}) => {
+		if (event.type === "error") {
+			throw new AiGenerationError(event.error?.message ?? "AI generation failed. Try again.");
+		}
+		if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
+			text += event.delta.text ?? "";
+			reportNewPaths();
+		}
+		if (event.type === "message_delta" && event.delta?.stop_reason) {
+			finishReason = event.delta.stop_reason;
+		}
+	};
+
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		buffer += decoder.decode(value, { stream: true });
+		let boundary = buffer.indexOf("\n\n");
+		while (boundary !== -1) {
+			const frame = buffer.slice(0, boundary);
+			buffer = buffer.slice(boundary + 2);
+			const data = frame
+				.split("\n")
+				.filter((line) => line.startsWith("data:"))
+				.map((line) => line.slice(5).trim())
+				.join("");
+			if (data) {
+				handleEvent(JSON.parse(data));
+			}
+			boundary = buffer.indexOf("\n\n");
+		}
+	}
+
+	if (finishReason === "max_tokens") {
+		throw new AiGenerationError("AI response was too long to finish. Try a smaller change.");
+	}
+	return text;
+}
+
 export async function generateStructuredAppChanges(
 	apiKey: string,
 	input: {
 		prompt: string;
 		templateName: string;
 		existingPaths: string[];
+		onFile?: (path: string) => void;
 	},
 ) {
 	const systemPrompt = [
@@ -185,6 +257,8 @@ export async function generateStructuredAppChanges(
 			"Generate clean React + TypeScript (TSX) + Tailwind CSS components in src/App.tsx (and Hono TypeScript routes in src/worker.ts or src/index.ts when backend is needed).",
 		"Backend data uses the project's own D1 database, bound as c.env.DB in the Hono worker. Put schema changes in new migrations/NNNN_name.sql files and never edit an existing migration.",
 		"Use this REST convention for backend routes so the preview and the deployed app behave the same: GET /api/health returns {\"status\":\"ok\"}; each table <name> is served at GET and POST /api/<name> and at GET, PATCH and DELETE /api/<name>/:id, where :id is the table's primary key. Use the table name exactly as created in the migration. Row bodies and responses are JSON objects, and list responses are JSON arrays.",
+		"When the app shows data from its database, put seed INSERT statements in the first migration so the first build has rows to display.",
+		"Frontend lists must load from GET /api/<name> inside a useEffect on mount, never from hard-coded arrays. Include loading and error states. Do not put query strings in fetch URLs.",
 		"Never put secrets, API keys, or passwords in source files; read them from the Worker environment.",
 		"Do NOT replace index.html with a standalone HTML-only app when building a React/Vite template.",
 		"Apply targeted file modifications instead of regenerating unrelated files.",
@@ -200,14 +274,12 @@ export async function generateStructuredAppChanges(
 			max_tokens: MAX_OUTPUT_TOKENS,
 			system: systemPrompt,
 			messages: [{ role: "user", content: input.prompt }],
+			stream: true,
 		}),
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
 	assertOk(response);
-	const { text, finishReason } = toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
-	if (finishReason === "max_tokens") {
-		throw new AiGenerationError("AI response was too long to finish. Try a smaller change.");
-	}
+	const text = await readStructuredStream(response, input.onFile);
 	return parseStructuredOutput(text);
 }
 

@@ -134,6 +134,7 @@ export function BuilderStudio({
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
 	const [lastSummary, setLastSummary] = useState<string | null>(null);
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
+	const [streamedFiles, setStreamedFiles] = useState<string[]>([]);
 
 	const versionsQuery = useQuery({
 		queryKey: ["project-versions", projectId],
@@ -188,7 +189,12 @@ export function BuilderStudio({
 	}, [bundleQuery.data]);
 
 	const generate = useMutation({
-		mutationFn: (promptText: string) => generateProjectApp(projectId, promptText, "auto"),
+		mutationFn: (promptText: string) => {
+			setStreamedFiles([]);
+			return generateProjectApp(projectId, promptText, "auto", (path) =>
+				setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
+			);
+		},
 		onSuccess: async (result) => {
 			setLastSummary(`${result.summary} (${result.stack.templateId})`);
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
@@ -712,9 +718,19 @@ export function BuilderStudio({
 								Building your app…
 							</h2>
 							<p className="mt-1.5 max-w-sm text-xs leading-5 text-zinc-400">
-								Selecting stack, generating React/TypeScript/Hono files with Claude Haiku 5.5, and
-								saving a version checkpoint to R2 &amp; D1.
+								Generating React/TypeScript/Hono files with Claude Haiku 5.5, then saving a version
+								checkpoint to R2 &amp; D1.
 							</p>
+							{streamedFiles.length > 0 ? (
+								<ul className="mt-4 w-full max-w-sm space-y-1 text-left font-mono text-xs text-zinc-300">
+									{streamedFiles.map((path) => (
+										<li key={path} className="flex items-center gap-2 truncate">
+											<span className="text-emerald-400" aria-hidden="true">✓</span>
+											<span className="truncate">{path}</span>
+										</li>
+									))}
+								</ul>
+							) : null}
 						</div>
 					) : filePaths.length === 0 ? (
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">

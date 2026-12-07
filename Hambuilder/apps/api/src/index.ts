@@ -4,6 +4,8 @@ import { and, desc, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { createMiddleware } from "hono/factory";
+import { streamSSE } from "hono/streaming";
+import type { z } from "zod";
 import {
 	apiErrorResponseSchema,
 	commitRevisionRequestSchema,
@@ -1136,125 +1138,157 @@ app.get("/api/projects/:projectId/export", requireSession, async (context) => {
 	}
 });
 
+type ProjectGenerationRequest = z.infer<typeof structuredGenerateRequestSchema>;
+
+async function runProjectGeneration(
+	context: Context<AppEnvironment>,
+	projectId: string,
+	body: ProjectGenerationRequest,
+	onFile?: (path: string) => void,
+): Promise<Response> {
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (access.role !== "owner" && access.role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+	}
+	const apiKey = context.env.ANTHROPIC_API_KEY;
+	if (!apiKey) {
+		return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
+	}
+
+	const stack = selectStackForPrompt(body.prompt, body.templateId);
+	const template = STARTER_TEMPLATES[stack.templateId];
+
+	try {
+		const bucket = requireStorageBucket(context.env.STORAGE);
+		const db = drizzle(context.env.DB);
+		const head = await getCurrentHead(db, projectId);
+		const existingPaths = head
+			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
+			: template.files.map((f) => f.path);
+		const generationInput = { prompt: body.prompt, templateName: template.name, existingPaths, onFile };
+		let changes = await generateStructuredAppChanges(apiKey, generationInput);
+		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
+		if (syntaxErrors.length > 0) {
+			changes = await generateStructuredAppChanges(apiKey, {
+				...generationInput,
+				prompt: `${body.prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
+			});
+			syntaxErrors = findSyntaxErrors(changes.upsertFiles);
+			if (syntaxErrors.length > 0) {
+				return context.json(
+					apiErrorResponseSchema.parse({
+						error: `Generated code has syntax errors. ${syntaxErrors[0]}`,
+					}),
+					422,
+				);
+			}
+		}
+
+		// A project's first generation saves the starter template and AI changes as one revision.
+		const baseFiles = head ? [] : template.files.filter((f) => !changes.deletePaths.includes(f.path));
+		const upsertFiles = [
+			...new Map([...baseFiles, ...changes.upsertFiles].map((f) => [f.path, f])).values(),
+		];
+
+		const { version } = await commitRevision(db, bucket, {
+			orgId: access.project.organizationId,
+			projectId,
+			userId: context.get("userId"),
+			checkpointType: "post_ai",
+			message: changes.summary,
+			upsertFiles,
+			deletePaths: changes.deletePaths,
+		});
+
+		// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
+		const addsMigration = changes.upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
+		if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
+			try {
+				const credentials = requireCloudflareCredentials(context.env);
+				const bundle = await exportProjectBundle(db, bucket, projectId);
+				const database = await ensureProjectDatabase(db, credentials, {
+					projectId,
+					projectSlug: access.project.slug,
+					environment: "preview",
+				});
+				await applyD1Migrations(credentials, database.databaseId, bundle.files);
+			} catch (databaseError) {
+				console.error(
+					JSON.stringify({
+						event: "project_database_provision_failed",
+						projectId,
+						errorName: databaseError instanceof Error ? databaseError.name : "UnknownError",
+						errorMessage: (databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
+					}),
+				);
+			}
+		}
+
+		await recordAuditLog(db, {
+			organizationId: access.project.organizationId,
+			projectId,
+			userId: context.get("userId"),
+			action: "ai.generate",
+			resourceType: "project_version",
+			resourceId: version.id,
+			ipAddress: context.req.header("cf-connecting-ip"),
+			metadata: { stack, fileCount: version.fileCount },
+		});
+		await recordUsage(db, {
+			organizationId: access.project.organizationId,
+			projectId,
+			userId: context.get("userId"),
+			kind: "storage_bytes",
+			quantity: version.totalBytes,
+		});
+
+		return context.json({ stack, version, summary: changes.summary }, 201);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+}
+
+const generateRequestValidator = zValidator("json", structuredGenerateRequestSchema, (result, context) =>
+	result.success ? undefined : invalidBodyResponse(context),
+);
+
 app.post(
 	"/api/projects/:projectId/generate",
 	requireSession,
 	requireSameOrigin,
-	zValidator("json", structuredGenerateRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
-	),
-	async (context) => {
-		const projectId = context.req.param("projectId");
-		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
-		if (!access) {
-			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
-		}
-		if (access.role !== "owner" && access.role !== "editor") {
-			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
-		}
-		const apiKey = context.env.ANTHROPIC_API_KEY;
-		if (!apiKey) {
-			return context.json(
-				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
-				503,
+	generateRequestValidator,
+	(context) => runProjectGeneration(context, context.req.param("projectId"), context.req.valid("json")),
+);
+
+// Streams each generated file path as a "file" event, then one "result" event with the HTTP status and JSON body.
+app.post(
+	"/api/projects/:projectId/generate/stream",
+	requireSession,
+	requireSameOrigin,
+	generateRequestValidator,
+	(context) =>
+		streamSSE(context, async (stream) => {
+			let pendingWrites: Promise<void> = Promise.resolve();
+			const sendFile = (path: string) => {
+				pendingWrites = pendingWrites.then(() =>
+					stream.writeSSE({ event: "file", data: JSON.stringify({ path }) }),
+				);
+			};
+			const response = await runProjectGeneration(
+				context,
+				context.req.param("projectId"),
+				context.req.valid("json"),
+				sendFile,
 			);
-		}
-
-		const body = context.req.valid("json");
-		const stack = selectStackForPrompt(body.prompt, body.templateId);
-		const template = STARTER_TEMPLATES[stack.templateId];
-
-		try {
-			const bucket = requireStorageBucket(context.env.STORAGE);
-			const db = drizzle(context.env.DB);
-			const head = await getCurrentHead(db, projectId);
-			const existingPaths = head
-				? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
-				: template.files.map((f) => f.path);
-			const generationInput = { prompt: body.prompt, templateName: template.name, existingPaths };
-			let changes = await generateStructuredAppChanges(apiKey, generationInput);
-			let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
-			if (syntaxErrors.length > 0) {
-				changes = await generateStructuredAppChanges(apiKey, {
-					...generationInput,
-					prompt: `${body.prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
-				});
-				syntaxErrors = findSyntaxErrors(changes.upsertFiles);
-				if (syntaxErrors.length > 0) {
-					return context.json(
-						apiErrorResponseSchema.parse({
-							error: `Generated code has syntax errors. ${syntaxErrors[0]}`,
-						}),
-						422,
-					);
-				}
-			}
-
-			// A project's first generation saves the starter template and AI changes as one revision.
-			const baseFiles = head
-				? []
-				: template.files.filter((f) => !changes.deletePaths.includes(f.path));
-			const upsertFiles = [
-				...new Map([...baseFiles, ...changes.upsertFiles].map((f) => [f.path, f])).values(),
-			];
-
-			const { version } = await commitRevision(db, bucket, {
-				orgId: access.project.organizationId,
-				projectId,
-				userId: context.get("userId"),
-				checkpointType: "post_ai",
-				message: changes.summary,
-				upsertFiles,
-				deletePaths: changes.deletePaths,
+			await pendingWrites;
+			await stream.writeSSE({
+				event: "result",
+				data: JSON.stringify({ status: response.status, body: await response.json() }),
 			});
-
-			// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
-			const addsMigration = changes.upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
-			if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
-				try {
-					const credentials = requireCloudflareCredentials(context.env);
-					const bundle = await exportProjectBundle(db, bucket, projectId);
-					const database = await ensureProjectDatabase(db, credentials, {
-						projectId,
-						projectSlug: access.project.slug,
-						environment: "preview",
-					});
-					await applyD1Migrations(credentials, database.databaseId, bundle.files);
-				} catch (databaseError) {
-					console.error(
-						JSON.stringify({
-							event: "project_database_provision_failed",
-							projectId,
-							errorName: databaseError instanceof Error ? databaseError.name : "UnknownError",
-							errorMessage: (databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
-						}),
-					);
-				}
-			}
-
-			await recordAuditLog(db, {
-				organizationId: access.project.organizationId,
-				projectId,
-				userId: context.get("userId"),
-				action: "ai.generate",
-				resourceType: "project_version",
-				resourceId: version.id,
-				ipAddress: context.req.header("cf-connecting-ip"),
-				metadata: { stack, fileCount: version.fileCount },
-			});
-			await recordUsage(db, {
-				organizationId: access.project.organizationId,
-				projectId,
-				userId: context.get("userId"),
-				kind: "storage_bytes",
-				quantity: version.totalBytes,
-			});
-
-			return context.json({ stack, version, summary: changes.summary }, 201);
-		} catch (error) {
-			return handleSubsystemError(context, error);
-		}
-	},
+		}),
 );
 
 app.get("/api/projects/:projectId/deployments", requireSession, async (context) => {
