@@ -5,6 +5,7 @@ import {
 	projectAiBatchResultsResponseSchema,
 	projectDeploymentSchema,
 	projectDatabaseSchema,
+	projectDatabaseTableSchema,
 	projectFileMetaSchema,
 	projectResponseSchema,
 	projectVersionSchema,
@@ -12,6 +13,7 @@ import {
 	type AuthSessionResponse,
 	type OrganizationResponse,
 	type ProjectDatabase,
+	type ProjectDatabaseTable,
 	type ProjectDeployment,
 	type ProjectFileMeta,
 	type ProjectResponse,
@@ -177,6 +179,15 @@ export async function provisionProjectDatabase(projectId: string): Promise<Proje
 		"Could not provision the project database.",
 	);
 	return projectDatabaseSchema.parse(body);
+}
+
+export async function getProjectDatabaseTable(projectId: string, tableName: string): Promise<ProjectDatabaseTable> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}`,
+		{ method: "GET" },
+		"Could not load the table.",
+	);
+	return projectDatabaseTableSchema.parse(body);
 }
 
 export async function getVersionFiles(

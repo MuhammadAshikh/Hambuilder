@@ -2,7 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import app from "../src/index";
-import { applyD1Migrations, splitSqlStatements } from "../src/cloudflare/d1";
+import { applyD1Migrations, readD1TableRows, splitSqlStatements } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 
@@ -144,6 +144,24 @@ describe("Platform Subsystems", () => {
 				.map(([, init]) => JSON.parse(String(init?.body)).sql as string);
 			expect(sent.some((sql) => /^\s*(BEGIN|COMMIT)\b/i.test(sql))).toBe(false);
 			expect(sent).toContain("CREATE TABLE a (x TEXT)");
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
+	it("does not read D1 internal tables when browsing a project database", async () => {
+		const credentials = { accountId: "acct", apiToken: "token" };
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+			new Response(JSON.stringify({ success: true, result: [{ success: true, results: [] }] }), { status: 200 }),
+		);
+
+		try {
+			await expect(readD1TableRows(credentials, "db-1", "_cf_KV")).resolves.toBeNull();
+
+			const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).sql as string);
+			expect(sent).toHaveLength(1);
+			expect(sent[0]).toContain("sqlite_master");
+			expect(sent.some((sql) => sql.includes("_cf_KV") && !sql.includes("sqlite_master"))).toBe(false);
 		} finally {
 			fetchMock.mockRestore();
 		}

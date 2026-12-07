@@ -23,6 +23,7 @@ import {
 	databaseBackupRequestSchema,
 	databaseRestoreRequestSchema,
 	projectDatabaseSchema,
+	projectDatabaseTableSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
 	type ProjectAiBatchItem,
@@ -60,6 +61,7 @@ import {
 	ensureProjectDatabase,
 	findProjectDatabase,
 	listD1Tables,
+	readD1TableRows,
 } from "./cloudflare/d1";
 import {
 	BuildSandboxContainer,
@@ -1400,6 +1402,11 @@ app.post(
 			const bucket = requireStorageBucket(context.env.STORAGE);
 			const credentials = requireCloudflareCredentials(context.env);
 			const bundle = await exportProjectBundle(db, bucket, projectId);
+			const hasMigrations = bundle.files.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
+			const existing = await findProjectDatabase(db, { projectId, environment: "preview" });
+			if (!existing && !hasMigrations) {
+				return context.json(projectDatabaseSchema.parse({ provisioned: false, databaseName: null, tables: [] }));
+			}
 			const database = await ensureProjectDatabase(db, credentials, {
 				projectId,
 				projectSlug: access.project.slug,
@@ -1415,6 +1422,29 @@ app.post(
 		}
 	},
 );
+
+app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const db = drizzle(context.env.DB);
+		const database = await findProjectDatabase(db, { projectId, environment: "preview" });
+		if (!database) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Database not found." }), 404);
+		}
+		const credentials = requireCloudflareCredentials(context.env);
+		const table = await readD1TableRows(credentials, database.databaseId, context.req.param("tableName"));
+		if (!table) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Table not found." }), 404);
+		}
+		return context.json(projectDatabaseTableSchema.parse(table));
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
 
 app.get("/api/projects/:projectId/backups", requireSession, async (context) => {
 	const projectId = context.req.param("projectId");

@@ -262,6 +262,14 @@ export const projectDatabaseSchema = z.object({
 
 export type ProjectDatabase = z.infer<typeof projectDatabaseSchema>;
 
+export const projectDatabaseTableSchema = z.object({
+	name: z.string(),
+	columns: z.array(z.string()),
+	rows: z.array(z.record(z.string(), z.unknown())),
+});
+
+export type ProjectDatabaseTable = z.infer<typeof projectDatabaseTableSchema>;
+
 export type DatabaseBackup = {
 	key: string;
 	environment: "preview" | "production";

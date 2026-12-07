@@ -28,6 +28,7 @@ import {
 	exportProjectBundle,
 	generateProjectApp,
 	getProjectDatabase,
+	getProjectDatabaseTable,
 	listProjectVersions,
 	provisionProjectDatabase,
 	restoreProjectVersion,
@@ -37,6 +38,12 @@ import { buildMultiFilePreviewHtml, languageForPath } from "../lib/preview";
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
+
+function formatCell(value: unknown): string {
+	if (value === null || value === undefined) return "NULL";
+	if (typeof value === "object") return JSON.stringify(value);
+	return String(value);
+}
 
 export function BuilderStudio({
 	projects,
@@ -75,16 +82,26 @@ export function BuilderStudio({
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
 
 	const databaseQuery = useQuery({
-		queryKey: ["project-database", projectId],
+		queryKey: ["project-database", projectId, currentVersionId],
 		queryFn: () => getProjectDatabase(projectId),
 		enabled: Boolean(projectId) && leftTab === "database",
 	});
 
-	const provisionDatabase = useMutation({
-		mutationFn: () => provisionProjectDatabase(projectId),
-		onSuccess: (data) => {
-			queryClient.setQueryData(["project-database", projectId], data);
-		},
+	// Migrations are applied automatically while the Database tab is open on the current version.
+	const databaseSyncQuery = useQuery({
+		queryKey: ["project-database-sync", projectId, currentVersionId],
+		queryFn: () => provisionProjectDatabase(projectId),
+		enabled: Boolean(projectId && currentVersionId) && leftTab === "database",
+		retry: false,
+	});
+	const database = databaseSyncQuery.data ?? databaseQuery.data;
+	const databaseError = database ? null : (databaseSyncQuery.error ?? databaseQuery.error);
+
+	const [selectedTable, setSelectedTable] = useState<string | null>(null);
+	const tableQuery = useQuery({
+		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable],
+		queryFn: () => getProjectDatabaseTable(projectId, selectedTable ?? ""),
+		enabled: Boolean(selectedTable && database?.provisioned),
 	});
 
 	const bundleQuery = useQuery({
@@ -382,55 +399,94 @@ export function BuilderStudio({
 								<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
 									<div className="text-xs font-semibold text-zinc-200">Preview database (D1)</div>
 									<p className="mt-1 break-all text-xs text-zinc-400">
-										{databaseQuery.data?.provisioned
-											? databaseQuery.data.databaseName
+										{database?.provisioned
+											? database.databaseName
 											: "Not provisioned yet. Each project gets its own D1 database."}
 									</p>
 								</div>
 
-								{(databaseQuery.error || provisionDatabase.error) && (
+								{databaseError && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
-										{(provisionDatabase.error ?? databaseQuery.error)?.message}
+										{databaseError.message}
 									</div>
 								)}
 
-								<button
-									type="button"
-									disabled={provisionDatabase.isPending || !currentVersionId}
-									onClick={() => provisionDatabase.mutate()}
-									className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-								>
-									<RefreshCw size={12} aria-hidden="true" />
-									{provisionDatabase.isPending
-										? "Applying migrations…"
-										: databaseQuery.data?.provisioned
-											? "Apply migrations and refresh"
-											: "Provision database"}
-								</button>
 								{!currentVersionId && (
-									<p className="text-[11px] text-zinc-500">Generate the app first, then provision its database.</p>
+									<p className="text-[11px] text-zinc-500">Generate the app first. Its migrations/*.sql files create the database.</p>
+								)}
+								{currentVersionId && databaseSyncQuery.isFetching && (
+									<p className="text-[11px] text-zinc-500">Applying migrations…</p>
 								)}
 
-								{databaseQuery.data?.provisioned && (
+								{database?.provisioned && (
 									<div className="space-y-1.5">
 										<div className="text-xs font-semibold text-zinc-300">
-											Tables ({databaseQuery.data.tables.length})
+											Tables ({database.tables.length})
 										</div>
-										{databaseQuery.data.tables.length === 0 ? (
+										{database.tables.length === 0 ? (
 											<p className="text-xs text-zinc-500">
 												No tables yet. Tables are created from migrations/*.sql files in the project.
 											</p>
 										) : (
-											databaseQuery.data.tables.map((table) => (
-												<div
+											database.tables.map((table) => (
+												<button
 													key={table.name}
-													className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-xs"
+													type="button"
+													aria-pressed={selectedTable === table.name}
+													onClick={() => setSelectedTable(selectedTable === table.name ? null : table.name)}
+													className={`flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs hover:border-indigo-500/60 ${
+														selectedTable === table.name
+															? "border-indigo-500/60 bg-indigo-950/40"
+															: "border-zinc-800 bg-zinc-900/60"
+													}`}
 												>
 													<span className="font-mono text-zinc-200">{table.name}</span>
 													<span className="text-zinc-500">{table.rowCount} rows</span>
-												</div>
+												</button>
 											))
 										)}
+									</div>
+								)}
+
+								{selectedTable && database?.provisioned && (
+									<div className="space-y-1.5">
+										<div className="text-xs font-semibold text-zinc-300">{selectedTable}</div>
+										{tableQuery.error && (
+											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+												{tableQuery.error.message}
+											</div>
+										)}
+										{tableQuery.isPending && <p className="text-xs text-zinc-500">Loading rows…</p>}
+										{tableQuery.data && tableQuery.data.rows.length === 0 && (
+											<p className="text-xs text-zinc-500">No rows yet.</p>
+										)}
+										{tableQuery.data && tableQuery.data.rows.length > 0 && (
+											<div className="max-h-96 overflow-auto rounded-md border border-zinc-800">
+												<table className="min-w-full text-left text-[11px]">
+													<thead className="sticky top-0 bg-zinc-900 text-zinc-400">
+														<tr>
+															{tableQuery.data.columns.map((column) => (
+																<th key={column} className="whitespace-nowrap px-2 py-1 font-mono font-medium">
+																	{column}
+																</th>
+															))}
+														</tr>
+													</thead>
+													<tbody className="text-zinc-200">
+														{tableQuery.data.rows.map((row, rowIndex) => (
+															<tr key={rowIndex} className="border-t border-zinc-800">
+																{tableQuery.data.columns.map((column) => (
+																	<td key={column} className="max-w-48 truncate whitespace-nowrap px-2 py-1 font-mono">
+																		{formatCell(row[column])}
+																	</td>
+																))}
+															</tr>
+														))}
+													</tbody>
+												</table>
+											</div>
+										)}
+										<p className="text-[11px] text-zinc-500">Showing up to 100 rows.</p>
 									</div>
 								)}
 							</div>

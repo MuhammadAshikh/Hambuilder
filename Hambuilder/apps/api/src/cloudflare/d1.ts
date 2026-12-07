@@ -261,7 +261,11 @@ export async function findProjectDatabase(
 	return { databaseId: existing.externalId, databaseName: existing.resourceName };
 }
 
-// Lists user tables with their row counts, hiding SQLite internals and the migration tracker.
+// Hides SQLite internals, D1's reserved _cf_ tables, and the migration tracker.
+const USER_TABLE_FILTER = `type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}'`;
+const D1_TABLE_ROW_LIMIT = 100;
+
+// Lists user tables with their row counts.
 export async function listD1Tables(
 	credentials: CloudflareCredentials,
 	databaseId: string,
@@ -269,7 +273,7 @@ export async function listD1Tables(
 	const rows = await executeD1Statement(
 		credentials,
 		databaseId,
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}' ORDER BY name`,
+		`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} ORDER BY name`,
 	);
 	const tables: { name: string; rowCount: number }[] = [];
 	for (const row of rows) {
@@ -282,6 +286,27 @@ export async function listD1Tables(
 		tables.push({ name, rowCount: Number(counted?.count ?? 0) });
 	}
 	return tables;
+}
+
+// Returns the columns and first rows of a user table, or null when no such user table exists.
+export async function readD1TableRows(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+): Promise<{ name: string; columns: string[]; rows: Record<string, unknown>[] } | null> {
+	const escapedName = tableName.replace(/'/g, "''");
+	const [match] = await executeD1Statement(
+		credentials,
+		databaseId,
+		`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} AND name = '${escapedName}'`,
+	);
+	if (!match) return null;
+
+	const name = String(match.name);
+	const quoted = `"${name.replace(/"/g, '""')}"`;
+	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoted})`);
+	const rows = await executeD1Statement(credentials, databaseId, `SELECT * FROM ${quoted} LIMIT ${D1_TABLE_ROW_LIMIT}`);
+	return { name, columns: columnRows.map((row) => String(row.name)), rows };
 }
 
 // Applies migrations/*.sql in filename order. Each applied migration is recorded with its
