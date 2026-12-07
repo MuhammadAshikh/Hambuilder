@@ -293,7 +293,7 @@ export async function readD1TableRows(
 	credentials: CloudflareCredentials,
 	databaseId: string,
 	tableName: string,
-): Promise<{ name: string; columns: string[]; rows: Record<string, unknown>[] } | null> {
+): Promise<{ name: string; columns: string[]; primaryKey: string | null; rows: Record<string, unknown>[] } | null> {
 	const escapedName = tableName.replace(/'/g, "''");
 	const [match] = await executeD1Statement(
 		credentials,
@@ -306,7 +306,13 @@ export async function readD1TableRows(
 	const quoted = `"${name.replace(/"/g, '""')}"`;
 	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoted})`);
 	const rows = await executeD1Statement(credentials, databaseId, `SELECT * FROM ${quoted} LIMIT ${D1_TABLE_ROW_LIMIT}`);
-	return { name, columns: columnRows.map((row) => String(row.name)), rows };
+	const keyColumns = columnRows.filter((row) => Number(row.pk) > 0);
+	return {
+		name,
+		columns: columnRows.map((row) => String(row.name)),
+		primaryKey: keyColumns.length === 1 ? String(keyColumns[0].name) : null,
+		rows,
+	};
 }
 
 export class D1RowError extends Error {}

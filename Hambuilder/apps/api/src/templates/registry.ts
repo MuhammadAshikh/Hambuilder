@@ -92,7 +92,7 @@ export default App;`,
 	},
 	"fullstack-cloudflare": {
 		id: "fullstack-cloudflare",
-		version: "1.1.0",
+		version: "1.2.0",
 		name: "Full-Stack Cloudflare (React + Hono + D1 + Better Auth + R2)",
 		description: "Full-stack TypeScript app with React frontend, Hono Worker API, Drizzle D1, Better Auth, and Zod.",
 		files: [
@@ -164,6 +164,40 @@ app.get("/api/health", async (c) => {
   return c.json({ status: "ok" });
 });
 
+app.get("/api/items", async (c) => {
+  const { results } = await c.env.DB.prepare("SELECT * FROM items ORDER BY id DESC").all();
+  return c.json(results);
+});
+
+app.get("/api/items/:id", async (c) => {
+  const item = await c.env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(c.req.param("id")).first();
+  return item ? c.json(item) : c.json({ error: "Not found" }, 404);
+});
+
+app.post("/api/items", async (c) => {
+  const body = await c.req.json<{ name?: string; description?: string }>();
+  if (!body.name?.trim()) return c.json({ error: "name is required" }, 400);
+  const row = await c.env.DB.prepare("INSERT INTO items (name, description) VALUES (?, ?) RETURNING *")
+    .bind(body.name.trim(), body.description ?? "")
+    .first();
+  return c.json(row, 201);
+});
+
+app.patch("/api/items/:id", async (c) => {
+  const body = await c.req.json<{ name?: string; description?: string }>();
+  const row = await c.env.DB.prepare(
+    "UPDATE items SET name = COALESCE(?, name), description = COALESCE(?, description) WHERE id = ? RETURNING *",
+  )
+    .bind(body.name ?? null, body.description ?? null, c.req.param("id"))
+    .first();
+  return row ? c.json(row) : c.json({ error: "Not found" }, 404);
+});
+
+app.delete("/api/items/:id", async (c) => {
+  await c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(c.req.param("id")).run();
+  return c.json({ ok: true });
+});
+
 export default app;`,
 			},
 			{
@@ -172,7 +206,15 @@ export default app;`,
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema', '0001');`,
+INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema', '0001');
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO items (name, description)
+  SELECT 'Starter item', 'Replace with your own data.' WHERE NOT EXISTS (SELECT 1 FROM items);`,
 			},
 		],
 	},

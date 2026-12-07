@@ -539,6 +539,22 @@ export function BuilderStudio({
 								{selectedTable && database?.provisioned && (
 									<div className="space-y-1.5">
 										<div className="text-xs font-semibold text-zinc-300">{selectedTable}</div>
+										<div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-950/60 p-2.5 text-[11px] text-zinc-400">
+											<div className="font-semibold text-zinc-300">Connect to {selectedTable}</div>
+											<ul className="list-disc space-y-1 pl-4">
+												<li>
+													Backend: query it from src/worker.ts with <code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>.
+												</li>
+												<li>
+													Frontend: <code>GET /api/{selectedTable}</code> lists rows and <code>POST /api/{selectedTable}</code> creates one.
+												</li>
+												<li>
+													One row: <code>GET</code>, <code>PATCH</code>, or <code>DELETE /api/{selectedTable}/:id</code>, where :id is the
+													primary key{tableQuery.data?.primaryKey ? ` (${tableQuery.data.primaryKey})` : ""}.
+												</li>
+											</ul>
+											<p>Routes for a new table must be added to src/worker.ts. The starter items table already has them.</p>
+										</div>
 										{tableQuery.error && (
 											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 												{tableQuery.error.message}

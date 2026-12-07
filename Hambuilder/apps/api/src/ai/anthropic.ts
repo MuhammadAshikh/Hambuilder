@@ -255,7 +255,7 @@ export async function generateStructuredAppChanges(
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
 			"Generate clean React + TypeScript (TSX) + Tailwind CSS components in src/App.tsx (and Hono TypeScript routes in src/worker.ts or src/index.ts when backend is needed).",
-		"Backend data uses the project's own D1 database, bound as c.env.DB in the Hono worker. Put schema changes in new migrations/NNNN_name.sql files and never edit an existing migration.",
+		"Backend data uses the project's own D1 database, bound as c.env.DB in the Hono worker. Put schema changes in new migrations/NNNN_name.sql files and never edit an existing migration. The fullstack template already creates an items table with seed rows and CRUD routes at /api/items; extend items with new columns in a new migration and reuse its routes rather than recreating them.",
 		"Use this REST convention for backend routes so the preview and the deployed app behave the same: GET /api/health returns {\"status\":\"ok\"}; each table <name> is served at GET and POST /api/<name> and at GET, PATCH and DELETE /api/<name>/:id, where :id is the table's primary key. Use the table name exactly as created in the migration. Row bodies and responses are JSON objects, and list responses are JSON arrays.",
 		"When the app shows data from its database, put seed INSERT statements in the first migration so the first build has rows to display.",
 		"Frontend lists must load from GET /api/<name> inside a useEffect on mount, never from hard-coded arrays. Include loading and error states. Do not put query strings in fetch URLs.",

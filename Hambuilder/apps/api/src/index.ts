@@ -1204,7 +1204,8 @@ async function runProjectGeneration(
 		});
 
 		// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
-		const addsMigration = changes.upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
+		// Checks the saved file list so a template migration on the first build provisions the database too.
+		const addsMigration = upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
 		if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
 			try {
 				const credentials = requireCloudflareCredentials(context.env);
