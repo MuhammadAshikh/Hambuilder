@@ -181,6 +181,36 @@ export function BuilderStudio({
 		}
 	}, [autoRun, initialPrompt, projectId, generate]);
 
+	const previewFrameRef = useRef<HTMLIFrameElement>(null);
+	useEffect(() => {
+		async function handlePreviewApiRequest(event: MessageEvent) {
+			const frame = previewFrameRef.current;
+			const data = event.data as { type?: string; id?: number; method?: string; pathname?: string } | null;
+			if (!frame || event.source !== frame.contentWindow || data?.type !== "hambuilder-preview-api") return;
+
+			const reply = (status: number, body: unknown) =>
+				frame.contentWindow?.postMessage({ type: "hambuilder-preview-api-result", id: data.id, status, body }, "*");
+
+			if (data.method !== "GET") {
+				reply(405, { error: "The preview only supports GET requests for /api/<table>." });
+				return;
+			}
+			const resource = (data.pathname ?? "").replace(/^\/api\//, "");
+			if (!resource || resource.includes("/")) {
+				reply(404, { error: `No preview route for ${data.pathname}.` });
+				return;
+			}
+			try {
+				const table = await getProjectDatabaseTable(projectId, resource);
+				reply(200, table.rows);
+			} catch (error) {
+				reply(404, { error: error instanceof Error ? error.message : "Preview database request failed." });
+			}
+		}
+		window.addEventListener("message", handlePreviewApiRequest);
+		return () => window.removeEventListener("message", handlePreviewApiRequest);
+	}, [projectId]);
+
 	function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
 			event.preventDefault();
@@ -699,6 +729,7 @@ export function BuilderStudio({
 										{previewHtml ? (
 											<iframe
 												key={`${selectedPath}-${previewKey}`}
+												ref={previewFrameRef}
 												title="Generated app preview"
 												sandbox="allow-scripts"
 												srcDoc={previewHtml}

@@ -169,6 +169,41 @@ function createMemoryStorage() {
     Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
   }
 });
+// The sandboxed iframe cannot reach the API, so GET /api/<table> requests are forwarded to the
+// builder, which answers them from the project's preview database.
+(function () {
+  var nativeFetch = window.fetch.bind(window);
+  var nextId = 0;
+  var pending = {};
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "hambuilder-preview-api-result" || !pending[data.id]) return;
+    pending[data.id](data);
+    delete pending[data.id];
+  });
+  window.fetch = function (input, init) {
+    var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    var pathname = "";
+    try {
+      pathname = new URL(String(input && input.url ? input.url : input), document.baseURI).pathname;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (pathname.indexOf("/api/") !== 0) {
+      return nativeFetch.apply(window, arguments);
+    }
+    var id = ++nextId;
+    return new Promise(function (resolve) {
+      pending[id] = function (reply) {
+        resolve(new Response(JSON.stringify(reply.body), {
+          status: reply.status,
+          headers: { "Content-Type": "application/json" }
+        }));
+      };
+      window.parent.postMessage({ type: "hambuilder-preview-api", id: id, method: method, pathname: pathname }, "*");
+    });
+  };
+})();
 window.addEventListener("error", function (event) {
   showPreviewError(event.message || "Unknown error");
 });
