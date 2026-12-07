@@ -7,20 +7,22 @@ import {
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
 	projectDatabaseRowResponseSchema,
-	projectDatabaseQueryResultSchema,
+	projectBackendSchema,
 	projectFileMetaSchema,
 	projectResponseSchema,
+	projectSqlResultSchema,
 	projectVersionSchema,
 	stackSelectionSchema,
 	type AuthSessionResponse,
 	type OrganizationResponse,
+	type ProjectBackend,
 	type ProjectDatabase,
 	type ProjectDatabaseTable,
-	type ProjectDatabaseQueryResult,
 	type ProjectDatabaseRow,
 	type ProjectDeployment,
 	type ProjectFileMeta,
 	type ProjectResponse,
+	type ProjectSqlResult,
 	type ProjectVersion,
 	type StackSelection,
 } from "@hambuilder/shared-types";
@@ -236,18 +238,27 @@ export async function getProjectDatabaseTable(projectId: string, tableName: stri
 	return projectDatabaseTableSchema.parse(body);
 }
 
-function rowUrl(projectId: string, tableName: string, rowKey?: string): string {
-	const base = `/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}/rows`;
-	return rowKey === undefined ? base : `${base}/${encodeURIComponent(rowKey)}`;
+export async function getProjectBackend(projectId: string): Promise<ProjectBackend> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/backend`,
+		{ method: "GET" },
+		"Could not load the project backend.",
+	);
+	return projectBackendSchema.parse(body);
 }
 
-export async function runProjectDatabaseQuery(projectId: string, sql: string): Promise<ProjectDatabaseQueryResult> {
+export async function runProjectSql(projectId: string, sql: string): Promise<ProjectSqlResult> {
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/database/query`,
 		{ method: "POST", body: JSON.stringify({ sql }) },
-		"Could not run the query.",
+		"Could not run the SQL.",
 	);
-	return projectDatabaseQueryResultSchema.parse(body);
+	return projectSqlResultSchema.parse(body);
+}
+
+function rowUrl(projectId: string, tableName: string, rowKey?: string): string {
+	const base = `/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}/rows`;
+	return rowKey === undefined ? base : `${base}/${encodeURIComponent(rowKey)}`;
 }
 
 export async function getProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {

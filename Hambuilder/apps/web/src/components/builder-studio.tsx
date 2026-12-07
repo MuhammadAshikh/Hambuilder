@@ -29,20 +29,29 @@ import {
 	deployProject,
 	exportProjectBundle,
 	generateProjectApp,
+	getProjectBackend,
 	getProjectDatabase,
 	getProjectDatabaseRow,
 	getProjectDatabaseTable,
 	listProjectVersions,
 	provisionProjectDatabase,
 	restoreProjectVersion,
+	runProjectSql,
 	updateProjectDatabaseRow,
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
-import { DatabasePanel } from "./database-panel";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
+type DatabaseSection = "tables" | "sql" | "migrations" | "api";
+
+const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
+	{ id: "tables", label: "Tables" },
+	{ id: "sql", label: "SQL editor" },
+	{ id: "migrations", label: "Migrations" },
+	{ id: "api", label: "API" },
+];
 
 type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
 
@@ -102,6 +111,41 @@ async function answerPreviewApiRequest(
 	}
 }
 
+function formatCell(value: unknown): string {
+	if (value === null || value === undefined) return "NULL";
+	if (typeof value === "object") return JSON.stringify(value);
+	return String(value);
+}
+
+function DataGrid({ columns, rows }: { columns: string[]; rows: Record<string, unknown>[] }) {
+	return (
+		<div className="max-h-96 overflow-auto rounded-md border border-zinc-800">
+			<table className="min-w-full text-left text-[11px]">
+				<thead className="sticky top-0 bg-zinc-900 text-zinc-400">
+					<tr>
+						{columns.map((column) => (
+							<th key={column} className="whitespace-nowrap px-2 py-1 font-mono font-medium">
+								{column}
+							</th>
+						))}
+					</tr>
+				</thead>
+				<tbody className="text-zinc-200">
+					{rows.map((row, rowIndex) => (
+						<tr key={rowIndex} className="border-t border-zinc-800">
+							{columns.map((column) => (
+								<td key={column} className="max-w-48 truncate whitespace-nowrap px-2 py-1 font-mono">
+									{formatCell(row[column])}
+								</td>
+							))}
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+	);
+}
+
 export function BuilderStudio({
 	projects,
 	projectId,
@@ -154,6 +198,31 @@ export function BuilderStudio({
 	});
 	const database = databaseSyncQuery.data ?? databaseQuery.data;
 	const databaseError = database ? null : (databaseSyncQuery.error ?? databaseQuery.error);
+
+	// Static projects have no worker, so they get no Database tab.
+	const backendQuery = useQuery({
+		queryKey: ["project-backend", projectId, currentVersionId],
+		queryFn: () => getProjectBackend(projectId),
+		enabled: Boolean(projectId && currentVersionId),
+	});
+	const hasBackend = Boolean(backendQuery.data?.hasBackend);
+	const activeLeftTab = leftTab === "database" && !hasBackend ? "build" : leftTab;
+	const [databaseSection, setDatabaseSection] = useState<DatabaseSection>("tables");
+	const [sqlText, setSqlText] = useState("SELECT name FROM sqlite_master WHERE type = 'table';");
+	const sqlMutation = useMutation({
+		mutationFn: (sql: string) => runProjectSql(projectId, sql),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ["project-database"] });
+			void queryClient.invalidateQueries({ queryKey: ["project-database-table"] });
+		},
+	});
+
+	const [selectedTable, setSelectedTable] = useState<string | null>(null);
+	const tableQuery = useQuery({
+		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable],
+		queryFn: () => getProjectDatabaseTable(projectId, selectedTable ?? ""),
+		enabled: Boolean(selectedTable && database?.provisioned),
+	});
 
 	const bundleQuery = useQuery({
 		queryKey: ["project-bundle", projectId, currentVersionId],
@@ -455,34 +524,235 @@ export function BuilderStudio({
 							<History size={12} aria-hidden="true" />
 							Versions ({versionsQuery.data?.versions.length ?? 0})
 						</button>
-						<button
-							type="button"
-							onClick={() => setLeftTab("database")}
-							className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
-								leftTab === "database"
-									? "border-indigo-500 text-white"
-									: "border-transparent text-zinc-400 hover:text-zinc-200"
-							}`}
-						>
-							<Database size={12} aria-hidden="true" />
-							Database
-						</button>
+						{hasBackend && (
+							<button
+								type="button"
+								onClick={() => setLeftTab("database")}
+								className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
+									leftTab === "database"
+										? "border-indigo-500 text-white"
+										: "border-transparent text-zinc-400 hover:text-zinc-200"
+								}`}
+							>
+								<Database size={12} aria-hidden="true" />
+								Database
+							</button>
+						)}
 					</div>
 
 					<div className="min-h-0 flex-1 overflow-y-auto p-4">
-						{leftTab === "database" ? (
-							<DatabasePanel
-								projectId={projectId}
-								versionKey={currentVersionId}
-								database={database}
-								error={databaseError}
-								syncing={databaseSyncQuery.isFetching}
-								hasVersion={Boolean(currentVersionId)}
-								onAskAi={(prompt) => {
-									setInput(prompt);
-									setLeftTab("build");
-								}}
-							/>
+						{activeLeftTab === "database" ? (
+							<div className="space-y-3">
+								<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
+									<div className="text-xs font-semibold text-zinc-200">Preview database (D1)</div>
+									<p className="mt-1 break-all text-xs text-zinc-400">
+										{database?.provisioned
+											? database.databaseName
+											: "Not provisioned yet. Each project gets its own D1 database."}
+									</p>
+								</div>
+
+								{databaseError && (
+									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+										{databaseError.message}
+									</div>
+								)}
+
+								{!currentVersionId && (
+									<p className="text-[11px] text-zinc-500">Generate the app first. Its migrations/*.sql files create the database.</p>
+								)}
+								{currentVersionId && databaseSyncQuery.isFetching && (
+									<p className="text-[11px] text-zinc-500">Applying migrations…</p>
+								)}
+
+								<div role="tablist" aria-label="Database sections" className="flex flex-wrap gap-1 border-b border-zinc-800">
+									{DATABASE_SECTIONS.map((section) => (
+										<button
+											key={section.id}
+											type="button"
+											role="tab"
+											aria-selected={databaseSection === section.id}
+											onClick={() => setDatabaseSection(section.id)}
+											className={`border-b-2 px-2.5 py-1.5 text-[11px] font-medium ${
+												databaseSection === section.id
+													? "border-indigo-500 text-white"
+													: "border-transparent text-zinc-400 hover:text-zinc-200"
+											}`}
+										>
+											{section.label}
+										</button>
+									))}
+								</div>
+
+								{databaseSection === "sql" && (
+									<div className="space-y-2">
+										<textarea
+											value={sqlText}
+											onChange={(event) => setSqlText(event.target.value)}
+											spellCheck={false}
+											rows={6}
+											aria-label="SQL query"
+											className="w-full rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-200 focus:border-indigo-500 focus:outline-none"
+										/>
+										<div className="flex items-center justify-between gap-2">
+											<p className="text-[11px] text-zinc-500">
+												Runs on the preview database. Schema changes made here are not saved as migrations.
+											</p>
+											<button
+												type="button"
+												disabled={!sqlText.trim() || sqlMutation.isPending || !database?.provisioned}
+												onClick={() => sqlMutation.mutate(sqlText)}
+												className="shrink-0 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+											>
+												{sqlMutation.isPending ? "Running…" : "Run"}
+											</button>
+										</div>
+										{sqlMutation.error && (
+											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+												{sqlMutation.error.message}
+											</div>
+										)}
+										{sqlMutation.data && (
+											<div className="space-y-1.5">
+												<p className="text-[11px] text-zinc-500">
+													{sqlMutation.data.statements} statement(s) ran. Showing {sqlMutation.data.rows.length} row(s).
+												</p>
+												{sqlMutation.data.rows.length > 0 && (
+													<DataGrid columns={sqlMutation.data.columns} rows={sqlMutation.data.rows} />
+												)}
+											</div>
+										)}
+									</div>
+								)}
+
+								{databaseSection === "migrations" && (
+									<div className="space-y-2">
+										<p className="text-[11px] text-zinc-500">
+											Migrations run in order on the preview database. Add a new file instead of editing an applied one.
+										</p>
+										{backendQuery.data && backendQuery.data.migrations.length === 0 && (
+											<p className="text-xs text-zinc-500">No migrations yet. Ask the builder for data and it adds migrations/*.sql.</p>
+										)}
+										<ul className="space-y-1">
+											{backendQuery.data?.migrations.map((path) => (
+												<li key={path} className="rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200">
+													{path}
+												</li>
+											))}
+										</ul>
+									</div>
+								)}
+
+								{databaseSection === "api" && (
+									<div className="space-y-2">
+										<p className="text-[11px] text-zinc-500">
+											Routes declared in src/worker.ts. The frontend calls them with fetch(&quot;/api/…&quot;).
+										</p>
+										{backendQuery.data && backendQuery.data.routes.length === 0 && (
+											<p className="text-xs text-zinc-500">No routes yet.</p>
+										)}
+										<ul className="space-y-1">
+											{backendQuery.data?.routes.map((route) => (
+												<li
+													key={`${route.method} ${route.path}`}
+													className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-[11px]"
+												>
+													<span className="w-12 shrink-0 font-semibold text-emerald-300">{route.method}</span>
+													<span className="break-all text-zinc-200">{route.path}</span>
+												</li>
+											))}
+										</ul>
+									</div>
+								)}
+
+								{databaseSection === "tables" && database?.provisioned && (
+									<div className="space-y-1.5">
+										<div className="text-xs font-semibold text-zinc-300">
+											Tables ({database.tables.length})
+										</div>
+										{database.tables.length === 0 ? (
+											<p className="text-xs text-zinc-500">
+												No tables yet. Tables are created from migrations/*.sql files in the project.
+											</p>
+										) : (
+											database.tables.map((table) => (
+												<button
+													key={table.name}
+													type="button"
+													aria-pressed={selectedTable === table.name}
+													onClick={() => setSelectedTable(selectedTable === table.name ? null : table.name)}
+													className={`flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs hover:border-indigo-500/60 ${
+														selectedTable === table.name
+															? "border-indigo-500/60 bg-indigo-950/40"
+															: "border-zinc-800 bg-zinc-900/60"
+													}`}
+												>
+													<span className="font-mono text-zinc-200">{table.name}</span>
+													<span className="text-zinc-500">{table.rowCount} rows</span>
+												</button>
+											))
+										)}
+									</div>
+								)}
+
+								{selectedTable && database?.provisioned && (
+									<div className="space-y-1.5">
+										<div className="text-xs font-semibold text-zinc-300">{selectedTable}</div>
+										<div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-950/60 p-2.5 text-[11px] text-zinc-400">
+											<div className="font-semibold text-zinc-300">Connect to {selectedTable}</div>
+											<ul className="list-disc space-y-1 pl-4">
+												<li>
+													Backend: query it from src/worker.ts with <code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>.
+												</li>
+												<li>
+													Frontend: <code>GET /api/{selectedTable}</code> lists rows and <code>POST /api/{selectedTable}</code> creates one.
+												</li>
+												<li>
+													One row: <code>GET</code>, <code>PATCH</code>, or <code>DELETE /api/{selectedTable}/:id</code>, where :id is the
+													primary key{tableQuery.data?.primaryKey ? ` (${tableQuery.data.primaryKey})` : ""}.
+												</li>
+											</ul>
+											<p>Routes for a new table must be added to src/worker.ts. The starter items table already has them.</p>
+										</div>
+										{tableQuery.error && (
+											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+												{tableQuery.error.message}
+											</div>
+										)}
+										{tableQuery.isPending && <p className="text-xs text-zinc-500">Loading rows…</p>}
+										{tableQuery.data && tableQuery.data.rows.length === 0 && (
+											<p className="text-xs text-zinc-500">No rows yet.</p>
+										)}
+										{tableQuery.data && tableQuery.data.rows.length > 0 && (
+											<div className="max-h-96 overflow-auto rounded-md border border-zinc-800">
+												<table className="min-w-full text-left text-[11px]">
+													<thead className="sticky top-0 bg-zinc-900 text-zinc-400">
+														<tr>
+															{tableQuery.data.columns.map((column) => (
+																<th key={column} className="whitespace-nowrap px-2 py-1 font-mono font-medium">
+																	{column}
+																</th>
+															))}
+														</tr>
+													</thead>
+													<tbody className="text-zinc-200">
+														{tableQuery.data.rows.map((row, rowIndex) => (
+															<tr key={rowIndex} className="border-t border-zinc-800">
+																{tableQuery.data.columns.map((column) => (
+																	<td key={column} className="max-w-48 truncate whitespace-nowrap px-2 py-1 font-mono">
+																		{formatCell(row[column])}
+																	</td>
+																))}
+															</tr>
+														))}
+													</tbody>
+												</table>
+											</div>
+										)}
+										<p className="text-[11px] text-zinc-500">Showing up to 100 rows.</p>
+									</div>
+								)}
+							</div>
 						) : leftTab === "build" ? (
 							<div className="space-y-4">
 								{lastSummary && (

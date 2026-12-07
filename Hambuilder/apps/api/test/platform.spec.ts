@@ -2,14 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import app from "../src/index";
-import {
-	applyD1Migrations,
-	assertReadOnlySql,
-	D1QueryError,
-	insertD1Row,
-	readD1TableRows,
-	splitSqlStatements,
-} from "../src/cloudflare/d1";
+import { applyD1Migrations, insertD1Row, readD1TableRows, splitSqlStatements } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 
@@ -98,15 +91,6 @@ describe("Platform Subsystems", () => {
 			"-- header; comment\nCREATE TABLE t (a TEXT DEFAULT 'x;y')",
 			"INSERT INTO t (a) VALUES ('p;q')",
 		]);
-	});
-
-	it("only lets a single SELECT through the read-only SQL editor", () => {
-		expect(assertReadOnlySql("  SELECT * FROM items LIMIT 5;  ")).toBe("SELECT * FROM items LIMIT 5");
-		expect(assertReadOnlySql("-- recent\nWITH x AS (SELECT 1) SELECT * FROM x")).toContain("WITH x");
-		expect(() => assertReadOnlySql("DELETE FROM items")).toThrow(D1QueryError);
-		expect(() => assertReadOnlySql("DROP TABLE items")).toThrow(D1QueryError);
-		expect(() => assertReadOnlySql("SELECT 1; DROP TABLE items")).toThrow(D1QueryError);
-		expect(() => assertReadOnlySql("SELECT 1 /* ' */; DROP TABLE items; --'")).toThrow(D1QueryError);
 	});
 
 	it("restores the database to its pre-migration bookmark when a migration statement fails", async () => {

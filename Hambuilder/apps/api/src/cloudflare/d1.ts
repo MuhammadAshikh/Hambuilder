@@ -288,26 +288,17 @@ export async function listD1Tables(
 	return tables;
 }
 
-type D1TableView = {
-	name: string;
-	columns: string[];
-	columnDetails: { name: string; type: string; notNull: boolean; primaryKey: boolean; defaultValue: string | null }[];
-	primaryKey: string | null;
-	schemaSql: string | null;
-	rows: Record<string, unknown>[];
-};
-
 // Returns the columns and first rows of a user table, or null when no such user table exists.
 export async function readD1TableRows(
 	credentials: CloudflareCredentials,
 	databaseId: string,
 	tableName: string,
-): Promise<D1TableView | null> {
+): Promise<{ name: string; columns: string[]; primaryKey: string | null; rows: Record<string, unknown>[] } | null> {
 	const escapedName = tableName.replace(/'/g, "''");
 	const [match] = await executeD1Statement(
 		credentials,
 		databaseId,
-		`SELECT name, sql FROM sqlite_master WHERE ${USER_TABLE_FILTER} AND name = '${escapedName}'`,
+		`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} AND name = '${escapedName}'`,
 	);
 	if (!match) return null;
 
@@ -319,46 +310,9 @@ export async function readD1TableRows(
 	return {
 		name,
 		columns: columnRows.map((row) => String(row.name)),
-		columnDetails: columnRows.map((row) => ({
-			name: String(row.name),
-			type: String(row.type ?? "") || "ANY",
-			notNull: Number(row.notnull) === 1,
-			primaryKey: Number(row.pk) > 0,
-			defaultValue: row.dflt_value === null || row.dflt_value === undefined ? null : String(row.dflt_value),
-		})),
 		primaryKey: keyColumns.length === 1 ? String(keyColumns[0].name) : null,
-		schemaSql: typeof match.sql === "string" ? match.sql : null,
 		rows,
 	};
-}
-
-export const D1_QUERY_ROW_LIMIT = 200;
-const READ_ONLY_SQL_PATTERN = /^(?:\s|--[^\n]*(?:\n|$))*(?:select|with)\b/i;
-
-export class D1QueryError extends Error {}
-
-// The SQL editor is read-only. Because a semicolon can only end the statement, rejecting any
-// other semicolon means a single SELECT/WITH can never smuggle in a second, writing statement.
-export function assertReadOnlySql(sql: string): string {
-	const statement = sql.trim().replace(/;+\s*$/, "").trim();
-	if (statement.includes(";")) {
-		throw new D1QueryError("Run one statement at a time and remove extra semicolons.");
-	}
-	if (!READ_ONLY_SQL_PATTERN.test(statement)) {
-		throw new D1QueryError("Only SELECT queries can run here. Change data with a migration or the table editor.");
-	}
-	return statement;
-}
-
-export async function runD1ReadOnlyQuery(
-	credentials: CloudflareCredentials,
-	databaseId: string,
-	sql: string,
-): Promise<{ columns: string[]; rows: Record<string, unknown>[]; truncated: boolean }> {
-	const statement = assertReadOnlySql(sql);
-	const results = await executeD1Statement(credentials, databaseId, statement);
-	const rows = results.slice(0, D1_QUERY_ROW_LIMIT);
-	return { columns: rows.length > 0 ? Object.keys(rows[0]) : [], rows, truncated: results.length > rows.length };
 }
 
 export class D1RowError extends Error {}

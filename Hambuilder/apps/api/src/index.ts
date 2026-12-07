@@ -27,9 +27,10 @@ import {
 	projectDatabaseSchema,
 	projectDatabaseRowResponseSchema,
 	projectDatabaseRowSchema,
-	projectDatabaseQueryRequestSchema,
-	projectDatabaseQueryResultSchema,
 	projectDatabaseTableSchema,
+	projectBackendSchema,
+	projectSqlRequestSchema,
+	projectSqlResultSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
 	type ProjectAiBatchItem,
@@ -65,15 +66,16 @@ import {
 	D1ProvisioningError,
 	applyD1Migrations,
 	deleteD1Row,
-	D1QueryError,
 	D1RowError,
 	ensureProjectDatabase,
+	executeD1Statement,
 	findProjectDatabase,
 	insertD1Row,
+	isTransactionControlStatement,
 	listD1Tables,
 	readD1Row,
 	readD1TableRows,
-	runD1ReadOnlyQuery,
+	splitSqlStatements,
 	updateD1Row,
 } from "./cloudflare/d1";
 import {
@@ -1469,6 +1471,75 @@ app.post(
 	},
 );
 
+// Describes the head version's backend: its migrations and the REST routes declared in src/worker.ts.
+// Static projects have no worker, so the Database panel stays hidden for them.
+app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const bundle = await exportProjectBundle(
+			drizzle(context.env.DB),
+			requireStorageBucket(context.env.STORAGE),
+			projectId,
+		).catch((error: unknown) => {
+			if (error instanceof VersionNotFoundError) return null;
+			throw error;
+		});
+		const files = bundle?.files ?? [];
+		const worker = files.find((f) => f.path === "src/worker.ts");
+		const routes = worker
+			? [...worker.content.matchAll(/app\.(get|post|put|patch|delete)\(\s*"([^"]+)"/g)].map((match) => ({
+					method: match[1].toUpperCase(),
+					path: match[2],
+				}))
+			: [];
+		return context.json(
+			projectBackendSchema.parse({
+				hasBackend: Boolean(worker),
+				migrations: files
+					.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
+					.map((f) => f.path),
+				routes,
+			}),
+		);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Runs SQL from the SQL editor against the preview database. Statements run in order and
+// the last statement's rows are returned; a failure stops the run, leaving earlier statements applied.
+app.post("/api/projects/:projectId/database/query", requireSession, requireSameOrigin, async (context) => {
+	const parsed = projectSqlRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "SQL is required." }), 400);
+	}
+	const target = await resolvePreviewRowTarget(context, true);
+	if (target instanceof Response) return target;
+	const statements = splitSqlStatements(parsed.data.sql);
+	if (statements.some(isTransactionControlStatement)) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Transactions are not supported in the SQL editor." }), 400);
+	}
+	try {
+		let rows: Record<string, unknown>[] = [];
+		for (const statement of statements) {
+			rows = await executeD1Statement(target.credentials, target.databaseId, statement);
+		}
+		return context.json(
+			projectSqlResultSchema.parse({
+				statements: statements.length,
+				columns: rows[0] ? Object.keys(rows[0]) : [],
+				rows: rows.slice(0, 100),
+			}),
+		);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
 app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, async (context) => {
 	const projectId = context.req.param("projectId");
 	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
@@ -1493,25 +1564,6 @@ app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, a
 });
 
 type PreviewRowTarget = { credentials: CloudflareCredentials; databaseId: string };
-
-// SQL editor: runs a single read-only SELECT against the project's preview database.
-app.post("/api/projects/:projectId/database/query", requireSession, requireSameOrigin, async (context) => {
-	const parsed = projectDatabaseQueryRequestSchema.safeParse(await context.req.json().catch(() => null));
-	if (!parsed.success) {
-		return context.json(apiErrorResponseSchema.parse({ error: "Provide a SQL query up to 10,000 characters." }), 400);
-	}
-	const target = await resolvePreviewRowTarget(context, false);
-	if (target instanceof Response) return target;
-	try {
-		const result = await runD1ReadOnlyQuery(target.credentials, target.databaseId, parsed.data.sql);
-		return context.json(projectDatabaseQueryResultSchema.parse(result));
-	} catch (error) {
-		if (error instanceof D1QueryError) {
-			return context.json(apiErrorResponseSchema.parse({ error: error.message }), 400);
-		}
-		return handleSubsystemError(context, error);
-	}
-});
 
 // Resolves the caller's access and the project's preview database for the row routes.
 // Writes require an owner or editor, matching the provision route.
