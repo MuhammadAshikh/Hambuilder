@@ -262,14 +262,36 @@ export const projectDatabaseSchema = z.object({
 
 export type ProjectDatabase = z.infer<typeof projectDatabaseSchema>;
 
+export const projectDatabaseColumnSchema = z.object({
+	name: z.string(),
+	type: z.string(),
+	notNull: z.boolean(),
+	primaryKey: z.boolean(),
+	defaultValue: z.string().nullable(),
+});
+
+export type ProjectDatabaseColumn = z.infer<typeof projectDatabaseColumnSchema>;
+
 export const projectDatabaseTableSchema = z.object({
 	name: z.string(),
 	columns: z.array(z.string()),
+	columnDetails: z.array(projectDatabaseColumnSchema),
 	primaryKey: z.string().nullable(),
+	schemaSql: z.string().nullable(),
 	rows: z.array(z.record(z.string(), z.unknown())),
 });
 
 export type ProjectDatabaseTable = z.infer<typeof projectDatabaseTableSchema>;
+
+export const projectDatabaseQueryRequestSchema = z.object({ sql: z.string().trim().min(1).max(10_000) }).strict();
+
+export const projectDatabaseQueryResultSchema = z.object({
+	columns: z.array(z.string()),
+	rows: z.array(z.record(z.string(), z.unknown())),
+	truncated: z.boolean(),
+});
+
+export type ProjectDatabaseQueryResult = z.infer<typeof projectDatabaseQueryResultSchema>;
 
 export const projectDatabaseRowSchema = z.record(z.string(), z.unknown());
 

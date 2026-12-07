@@ -27,6 +27,8 @@ import {
 	projectDatabaseSchema,
 	projectDatabaseRowResponseSchema,
 	projectDatabaseRowSchema,
+	projectDatabaseQueryRequestSchema,
+	projectDatabaseQueryResultSchema,
 	projectDatabaseTableSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
@@ -63,6 +65,7 @@ import {
 	D1ProvisioningError,
 	applyD1Migrations,
 	deleteD1Row,
+	D1QueryError,
 	D1RowError,
 	ensureProjectDatabase,
 	findProjectDatabase,
@@ -70,6 +73,7 @@ import {
 	listD1Tables,
 	readD1Row,
 	readD1TableRows,
+	runD1ReadOnlyQuery,
 	updateD1Row,
 } from "./cloudflare/d1";
 import {
@@ -1489,6 +1493,25 @@ app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, a
 });
 
 type PreviewRowTarget = { credentials: CloudflareCredentials; databaseId: string };
+
+// SQL editor: runs a single read-only SELECT against the project's preview database.
+app.post("/api/projects/:projectId/database/query", requireSession, requireSameOrigin, async (context) => {
+	const parsed = projectDatabaseQueryRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Provide a SQL query up to 10,000 characters." }), 400);
+	}
+	const target = await resolvePreviewRowTarget(context, false);
+	if (target instanceof Response) return target;
+	try {
+		const result = await runD1ReadOnlyQuery(target.credentials, target.databaseId, parsed.data.sql);
+		return context.json(projectDatabaseQueryResultSchema.parse(result));
+	} catch (error) {
+		if (error instanceof D1QueryError) {
+			return context.json(apiErrorResponseSchema.parse({ error: error.message }), 400);
+		}
+		return handleSubsystemError(context, error);
+	}
+});
 
 // Resolves the caller's access and the project's preview database for the row routes.
 // Writes require an owner or editor, matching the provision route.

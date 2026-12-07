@@ -7,6 +7,7 @@ import {
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
 	projectDatabaseRowResponseSchema,
+	projectDatabaseQueryResultSchema,
 	projectFileMetaSchema,
 	projectResponseSchema,
 	projectVersionSchema,
@@ -15,6 +16,7 @@ import {
 	type OrganizationResponse,
 	type ProjectDatabase,
 	type ProjectDatabaseTable,
+	type ProjectDatabaseQueryResult,
 	type ProjectDatabaseRow,
 	type ProjectDeployment,
 	type ProjectFileMeta,
@@ -237,6 +239,15 @@ export async function getProjectDatabaseTable(projectId: string, tableName: stri
 function rowUrl(projectId: string, tableName: string, rowKey?: string): string {
 	const base = `/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}/rows`;
 	return rowKey === undefined ? base : `${base}/${encodeURIComponent(rowKey)}`;
+}
+
+export async function runProjectDatabaseQuery(projectId: string, sql: string): Promise<ProjectDatabaseQueryResult> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/query`,
+		{ method: "POST", body: JSON.stringify({ sql }) },
+		"Could not run the query.",
+	);
+	return projectDatabaseQueryResultSchema.parse(body);
 }
 
 export async function getProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {
