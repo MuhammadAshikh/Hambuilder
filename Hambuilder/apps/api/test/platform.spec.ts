@@ -2,7 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import app from "../src/index";
-import { applyD1Migrations, readD1TableRows, splitSqlStatements } from "../src/cloudflare/d1";
+import { applyD1Migrations, insertD1Row, readD1TableRows, splitSqlStatements } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 
@@ -162,6 +162,30 @@ describe("Platform Subsystems", () => {
 			expect(sent).toHaveLength(1);
 			expect(sent[0]).toContain("sqlite_master");
 			expect(sent.some((sql) => sql.includes("_cf_KV") && !sql.includes("sqlite_master"))).toBe(false);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
+	it("rejects row writes to unknown columns before sending any SQL write", async () => {
+		const credentials = { accountId: "acct", apiToken: "token" };
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const sql = JSON.parse(String(init?.body)).sql as string;
+			const results = sql.includes("sqlite_master")
+				? [{ name: "products" }]
+				: sql.startsWith("PRAGMA")
+					? [{ name: "id", pk: 1 }, { name: "title", pk: 0 }]
+					: [];
+			return new Response(JSON.stringify({ success: true, result: [{ success: true, results }] }), { status: 200 });
+		});
+
+		try {
+			await expect(
+				insertD1Row(credentials, "db-1", "products", { title: "Mug", price: 9 }),
+			).rejects.toThrow("Unknown column(s) for products: price.");
+
+			const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).sql as string);
+			expect(sent.some((sql) => /^\s*INSERT\b/i.test(sql))).toBe(false);
 		} finally {
 			fetchMock.mockRestore();
 		}

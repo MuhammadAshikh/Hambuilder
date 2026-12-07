@@ -23,6 +23,8 @@ import {
 	databaseBackupRequestSchema,
 	databaseRestoreRequestSchema,
 	projectDatabaseSchema,
+	projectDatabaseRowResponseSchema,
+	projectDatabaseRowSchema,
 	projectDatabaseTableSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
@@ -58,10 +60,15 @@ import {
 	type CloudflareCredentials,
 	D1ProvisioningError,
 	applyD1Migrations,
+	deleteD1Row,
+	D1RowError,
 	ensureProjectDatabase,
 	findProjectDatabase,
+	insertD1Row,
 	listD1Tables,
+	readD1Row,
 	readD1TableRows,
+	updateD1Row,
 } from "./cloudflare/d1";
 import {
 	BuildSandboxContainer,
@@ -1445,6 +1452,131 @@ app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, a
 		return handleSubsystemError(context, error);
 	}
 });
+
+type PreviewRowTarget = { credentials: CloudflareCredentials; databaseId: string };
+
+// Resolves the caller's access and the project's preview database for the row routes.
+// Writes require an owner or editor, matching the provision route.
+async function resolvePreviewRowTarget(
+	context: Context<AppEnvironment>,
+	write: boolean,
+): Promise<PreviewRowTarget | Response> {
+	const projectId = context.req.param("projectId") ?? "";
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (write && access.role !== "owner" && access.role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Database writes are forbidden." }), 403);
+	}
+	try {
+		const database = await findProjectDatabase(drizzle(context.env.DB), { projectId, environment: "preview" });
+		if (!database) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Database not found." }), 404);
+		}
+		return { credentials: requireCloudflareCredentials(context.env), databaseId: database.databaseId };
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+}
+
+async function readRowBody(context: Context<AppEnvironment>) {
+	const parsed = projectDatabaseRowSchema.safeParse(await context.req.json().catch(() => null));
+	return parsed.success ? parsed.data : null;
+}
+
+app.get(
+	"/api/projects/:projectId/database/tables/:tableName/rows/:rowKey",
+	requireSession,
+	async (context) => {
+		const target = await resolvePreviewRowTarget(context, false);
+		if (target instanceof Response) return target;
+		try {
+			const row = await readD1Row(
+				target.credentials,
+				target.databaseId,
+				context.req.param("tableName"),
+				context.req.param("rowKey"),
+			);
+			if (!row) return context.json(apiErrorResponseSchema.parse({ error: "Row not found." }), 404);
+			return context.json(projectDatabaseRowResponseSchema.parse({ row }));
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.post(
+	"/api/projects/:projectId/database/tables/:tableName/rows",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const target = await resolvePreviewRowTarget(context, true);
+		if (target instanceof Response) return target;
+		const values = await readRowBody(context);
+		if (!values) return context.json(apiErrorResponseSchema.parse({ error: "Row must be a JSON object." }), 400);
+		try {
+			const row = await insertD1Row(target.credentials, target.databaseId, context.req.param("tableName"), values);
+			if (!row) return context.json(apiErrorResponseSchema.parse({ error: "Table not found." }), 404);
+			return context.json(projectDatabaseRowResponseSchema.parse({ row }), 201);
+		} catch (error) {
+			if (error instanceof D1RowError) {
+				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 400);
+			}
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.patch(
+	"/api/projects/:projectId/database/tables/:tableName/rows/:rowKey",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const target = await resolvePreviewRowTarget(context, true);
+		if (target instanceof Response) return target;
+		const values = await readRowBody(context);
+		if (!values) return context.json(apiErrorResponseSchema.parse({ error: "Row must be a JSON object." }), 400);
+		try {
+			const row = await updateD1Row(
+				target.credentials,
+				target.databaseId,
+				context.req.param("tableName"),
+				context.req.param("rowKey"),
+				values,
+			);
+			if (!row) return context.json(apiErrorResponseSchema.parse({ error: "Row not found." }), 404);
+			return context.json(projectDatabaseRowResponseSchema.parse({ row }));
+		} catch (error) {
+			if (error instanceof D1RowError) {
+				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 400);
+			}
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.delete(
+	"/api/projects/:projectId/database/tables/:tableName/rows/:rowKey",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const target = await resolvePreviewRowTarget(context, true);
+		if (target instanceof Response) return target;
+		try {
+			const row = await deleteD1Row(
+				target.credentials,
+				target.databaseId,
+				context.req.param("tableName"),
+				context.req.param("rowKey"),
+			);
+			if (!row) return context.json(apiErrorResponseSchema.parse({ error: "Row not found." }), 404);
+			return context.json(projectDatabaseRowResponseSchema.parse({ row }));
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
 
 app.get("/api/projects/:projectId/backups", requireSession, async (context) => {
 	const projectId = context.req.param("projectId");

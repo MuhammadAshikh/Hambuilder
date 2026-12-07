@@ -121,6 +121,20 @@ export function languageForPath(
 	return "markdown";
 }
 
+// Maps a generated route name to a table, accepting the singular or plural form
+// (for example /api/product for a products table).
+export function resolvePreviewTableName(resource: string, tableNames: string[]): string | null {
+	const lower = resource.toLowerCase();
+	const singular = lower.endsWith("ies") ? `${resource.slice(0, -3)}y` : lower.endsWith("s") ? resource.slice(0, -1) : null;
+	const plural = lower.endsWith("y") ? `${resource.slice(0, -1)}ies` : `${resource}s`;
+	const candidates = [resource, singular, plural].filter((name): name is string => Boolean(name));
+	for (const candidate of candidates) {
+		const match = tableNames.find((name) => name.toLowerCase() === candidate.toLowerCase());
+		if (match) return match;
+	}
+	return null;
+}
+
 export function buildMultiFilePreviewHtml(files: Record<string, string>): string | null {
 	const indexHtml = files["index.html"];
 	const appTsx = files["src/App.tsx"] ?? files["src/app.tsx"];
@@ -200,7 +214,13 @@ function createMemoryStorage() {
           headers: { "Content-Type": "application/json" }
         }));
       };
-      window.parent.postMessage({ type: "hambuilder-preview-api", id: id, method: method, pathname: pathname }, "*");
+      window.parent.postMessage({
+        type: "hambuilder-preview-api",
+        id: id,
+        method: method,
+        pathname: pathname,
+        body: init && typeof init.body === "string" ? init.body : null
+      }, "*");
     });
   };
 })();

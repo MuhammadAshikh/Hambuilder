@@ -309,6 +309,139 @@ export async function readD1TableRows(
 	return { name, columns: columnRows.map((row) => String(row.name)), rows };
 }
 
+export class D1RowError extends Error {}
+
+function quoteIdentifier(name: string): string {
+	return `"${name.replace(/"/g, '""')}"`;
+}
+
+type UserTableInfo = { name: string; columns: string[]; primaryKey: string | null };
+
+async function loadUserTable(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+): Promise<UserTableInfo | null> {
+	const escapedName = tableName.replace(/'/g, "''");
+	const [match] = await executeD1Statement(
+		credentials,
+		databaseId,
+		`SELECT name FROM sqlite_master WHERE ${USER_TABLE_FILTER} AND name = '${escapedName}'`,
+	);
+	if (!match) return null;
+
+	const name = String(match.name);
+	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoteIdentifier(name)})`);
+	const keyColumns = columnRows.filter((row) => Number(row.pk) > 0);
+	return {
+		name,
+		columns: columnRows.map((row) => String(row.name)),
+		primaryKey: keyColumns.length === 1 ? String(keyColumns[0].name) : null,
+	};
+}
+
+// Row writes address rows by primary key, falling back to SQLite's rowid for tables without one.
+function rowKeyClause(table: UserTableInfo, rowKey: string): { sql: string; params: unknown[] } {
+	const column = table.primaryKey ? quoteIdentifier(table.primaryKey) : "rowid";
+	return { sql: `${column} = ?`, params: [rowKey] };
+}
+
+function toD1Value(value: unknown): string | number | null {
+	if (value === null || value === undefined) return null;
+	if (typeof value === "boolean") return value ? 1 : 0;
+	if (typeof value === "number" || typeof value === "string") return value;
+	return JSON.stringify(value);
+}
+
+// Column names come from the table's own schema and are checked before use, so values are the
+// only user-controlled input and are sent as bound parameters.
+function assertKnownColumns(table: UserTableInfo, values: Record<string, unknown>): string[] {
+	const keys = Object.keys(values);
+	const unknown = keys.filter((key) => !table.columns.includes(key));
+	if (unknown.length > 0) {
+		throw new D1RowError(`Unknown column(s) for ${table.name}: ${unknown.join(", ")}.`);
+	}
+	return keys;
+}
+
+export async function readD1Row(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+	rowKey: string,
+): Promise<Record<string, unknown> | null> {
+	const table = await loadUserTable(credentials, databaseId, tableName);
+	if (!table) return null;
+	const where = rowKeyClause(table, rowKey);
+	const [row] = await executeD1Statement(
+		credentials,
+		databaseId,
+		`SELECT * FROM ${quoteIdentifier(table.name)} WHERE ${where.sql} LIMIT 1`,
+		where.params,
+	);
+	return row ?? null;
+}
+
+// Returns null when the table does not exist. RETURNING gives back the stored row.
+export async function insertD1Row(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+	values: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+	const table = await loadUserTable(credentials, databaseId, tableName);
+	if (!table) return null;
+	const keys = assertKnownColumns(table, values);
+	const sql =
+		keys.length === 0
+			? `INSERT INTO ${quoteIdentifier(table.name)} DEFAULT VALUES RETURNING *`
+			: `INSERT INTO ${quoteIdentifier(table.name)} (${keys.map(quoteIdentifier).join(", ")}) VALUES (${keys.map(() => "?").join(", ")}) RETURNING *`;
+	const [row] = await executeD1Statement(credentials, databaseId, sql, keys.map((key) => toD1Value(values[key])));
+	return row ?? null;
+}
+
+// Returns null when the table or row does not exist.
+export async function updateD1Row(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+	rowKey: string,
+	values: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+	const table = await loadUserTable(credentials, databaseId, tableName);
+	if (!table) return null;
+	const keys = assertKnownColumns(table, values);
+	if (keys.length === 0) throw new D1RowError("No columns to update.");
+	const where = rowKeyClause(table, rowKey);
+	const assignments = keys.map((key) => `${quoteIdentifier(key)} = ?`).join(", ");
+	const [row] = await executeD1Statement(
+		credentials,
+		databaseId,
+		`UPDATE ${quoteIdentifier(table.name)} SET ${assignments} WHERE ${where.sql} RETURNING *`,
+		[...keys.map((key) => toD1Value(values[key])), ...where.params],
+	);
+	return row ?? null;
+}
+
+// Returns the deleted row, or null when the table or row does not exist.
+export async function deleteD1Row(
+	credentials: CloudflareCredentials,
+	databaseId: string,
+	tableName: string,
+	rowKey: string,
+): Promise<Record<string, unknown> | null> {
+	const table = await loadUserTable(credentials, databaseId, tableName);
+	if (!table) return null;
+	const where = rowKeyClause(table, rowKey);
+	const [row] = await executeD1Statement(
+		credentials,
+		databaseId,
+		`DELETE FROM ${quoteIdentifier(table.name)} WHERE ${where.sql} RETURNING *`,
+		where.params,
+	);
+	return row ?? null;
+}
+
 // Applies migrations/*.sql in filename order. Each applied migration is recorded with its
 // SHA-256, so reruns are no-ops and an edited, already-applied migration is rejected.
 // D1's REST API has no transactional batch, so atomicity is provided by a Time Travel

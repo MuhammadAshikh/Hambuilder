@@ -24,20 +24,82 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ProjectResponse } from "@hambuilder/shared-types";
 import {
 	commitProjectRevision,
+	createProjectDatabaseRow,
+	deleteProjectDatabaseRow,
 	deployProject,
 	exportProjectBundle,
 	generateProjectApp,
 	getProjectDatabase,
+	getProjectDatabaseRow,
 	getProjectDatabaseTable,
 	listProjectVersions,
 	provisionProjectDatabase,
 	restoreProjectVersion,
+	updateProjectDatabaseRow,
 } from "../lib/api";
-import { buildMultiFilePreviewHtml, languageForPath } from "../lib/preview";
+import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
+
+type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
+
+// Answers a request from the generated app's preview from the project's preview database.
+// /api/health is always ok; /api/<table>[/<rowKey>] maps to that table's rows.
+async function answerPreviewApiRequest(
+	projectId: string,
+	method: string,
+	pathname: string,
+	body: string | null,
+): Promise<{ status: number; body: unknown }> {
+	const segments = pathname.replace(/^\/api\//, "").split("/").filter(Boolean).map(decodeURIComponent);
+	if (segments.length === 1 && segments[0] === "health" && method === "GET") {
+		return { status: 200, body: { status: "ok" } };
+	}
+	if (segments.length === 0 || segments.length > 2) {
+		return { status: 404, body: { error: `No preview route for ${pathname}.` } };
+	}
+
+	const [resource, rowKey] = segments;
+	const database = await getProjectDatabase(projectId);
+	const tableName = database.provisioned
+		? resolvePreviewTableName(resource, database.tables.map((table) => table.name))
+		: null;
+	if (!tableName) {
+		return { status: 404, body: { error: `No preview table matches /api/${resource}.` } };
+	}
+
+	let values: Record<string, unknown> = {};
+	if (body) {
+		const parsed: unknown = JSON.parse(body);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return { status: 400, body: { error: "Request body must be a JSON object." } };
+		}
+		values = parsed as Record<string, unknown>;
+	}
+
+	const methodNotAllowed = { status: 405, body: { error: `${method} is not supported for ${pathname}.` } };
+	switch (method) {
+		case "GET":
+			if (rowKey === undefined) {
+				return { status: 200, body: (await getProjectDatabaseTable(projectId, tableName)).rows };
+			}
+			return { status: 200, body: await getProjectDatabaseRow(projectId, tableName, rowKey) };
+		case "POST":
+			if (rowKey !== undefined) return methodNotAllowed;
+			return { status: 201, body: await createProjectDatabaseRow(projectId, tableName, values) };
+		case "PATCH":
+		case "PUT":
+			if (rowKey === undefined) return methodNotAllowed;
+			return { status: 200, body: await updateProjectDatabaseRow(projectId, tableName, rowKey, values) };
+		case "DELETE":
+			if (rowKey === undefined) return methodNotAllowed;
+			return { status: 200, body: await deleteProjectDatabaseRow(projectId, tableName, rowKey) };
+		default:
+			return methodNotAllowed;
+	}
+}
 
 function formatCell(value: unknown): string {
 	if (value === null || value === undefined) return "NULL";
@@ -185,26 +247,16 @@ export function BuilderStudio({
 	useEffect(() => {
 		async function handlePreviewApiRequest(event: MessageEvent) {
 			const frame = previewFrameRef.current;
-			const data = event.data as { type?: string; id?: number; method?: string; pathname?: string } | null;
+			const data = event.data as PreviewApiRequest | null;
 			if (!frame || event.source !== frame.contentWindow || data?.type !== "hambuilder-preview-api") return;
 
 			const reply = (status: number, body: unknown) =>
 				frame.contentWindow?.postMessage({ type: "hambuilder-preview-api-result", id: data.id, status, body }, "*");
-
-			if (data.method !== "GET") {
-				reply(405, { error: "The preview only supports GET requests for /api/<table>." });
-				return;
-			}
-			const resource = (data.pathname ?? "").replace(/^\/api\//, "");
-			if (!resource || resource.includes("/")) {
-				reply(404, { error: `No preview route for ${data.pathname}.` });
-				return;
-			}
 			try {
-				const table = await getProjectDatabaseTable(projectId, resource);
-				reply(200, table.rows);
+				const result = await answerPreviewApiRequest(projectId, data.method, data.pathname, data.body);
+				reply(result.status, result.body);
 			} catch (error) {
-				reply(404, { error: error instanceof Error ? error.message : "Preview database request failed." });
+				reply(400, { error: error instanceof Error ? error.message : "Preview database request failed." });
 			}
 		}
 		window.addEventListener("message", handlePreviewApiRequest);

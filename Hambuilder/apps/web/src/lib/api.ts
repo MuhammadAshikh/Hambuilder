@@ -6,6 +6,7 @@ import {
 	projectDeploymentSchema,
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
+	projectDatabaseRowResponseSchema,
 	projectFileMetaSchema,
 	projectResponseSchema,
 	projectVersionSchema,
@@ -14,6 +15,7 @@ import {
 	type OrganizationResponse,
 	type ProjectDatabase,
 	type ProjectDatabaseTable,
+	type ProjectDatabaseRow,
 	type ProjectDeployment,
 	type ProjectFileMeta,
 	type ProjectResponse,
@@ -188,6 +190,48 @@ export async function getProjectDatabaseTable(projectId: string, tableName: stri
 		"Could not load the table.",
 	);
 	return projectDatabaseTableSchema.parse(body);
+}
+
+function rowUrl(projectId: string, tableName: string, rowKey?: string): string {
+	const base = `/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}/rows`;
+	return rowKey === undefined ? base : `${base}/${encodeURIComponent(rowKey)}`;
+}
+
+export async function getProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {
+	const body = await requestJson(rowUrl(projectId, tableName, rowKey), { method: "GET" }, "Could not load the row.");
+	return projectDatabaseRowResponseSchema.parse(body).row;
+}
+
+export async function createProjectDatabaseRow(
+	projectId: string,
+	tableName: string,
+	values: ProjectDatabaseRow,
+): Promise<ProjectDatabaseRow> {
+	const body = await requestJson(
+		rowUrl(projectId, tableName),
+		{ method: "POST", body: JSON.stringify(values) },
+		"Could not create the row.",
+	);
+	return projectDatabaseRowResponseSchema.parse(body).row;
+}
+
+export async function updateProjectDatabaseRow(
+	projectId: string,
+	tableName: string,
+	rowKey: string,
+	values: ProjectDatabaseRow,
+): Promise<ProjectDatabaseRow> {
+	const body = await requestJson(
+		rowUrl(projectId, tableName, rowKey),
+		{ method: "PATCH", body: JSON.stringify(values) },
+		"Could not update the row.",
+	);
+	return projectDatabaseRowResponseSchema.parse(body).row;
+}
+
+export async function deleteProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {
+	const body = await requestJson(rowUrl(projectId, tableName, rowKey), { method: "DELETE" }, "Could not delete the row.");
+	return projectDatabaseRowResponseSchema.parse(body).row;
 }
 
 export async function getVersionFiles(
