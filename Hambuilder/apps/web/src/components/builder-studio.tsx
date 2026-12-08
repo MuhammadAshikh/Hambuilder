@@ -45,13 +45,15 @@ import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } f
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
-type DatabaseSection = "overview" | "tables" | "sql" | "api";
+type DatabaseSection = "overview" | "tables" | "sql" | "api" | "auth" | "storage";
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "overview", label: "Overview" },
 	{ id: "tables", label: "Tables" },
 	{ id: "sql", label: "SQL editor" },
 	{ id: "api", label: "API" },
+	{ id: "auth", label: "Auth" },
+	{ id: "storage", label: "Storage" },
 ];
 
 type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
@@ -149,6 +151,59 @@ function DataGrid({ columns, rows }: { columns: string[]; rows: Record<string, u
 					))}
 				</tbody>
 			</table>
+		</div>
+	);
+}
+
+function FeatureStatusPanel({
+	title,
+	enabled,
+	description,
+	rowLabel,
+	rowCount,
+	routes,
+	snippet,
+	missingHint,
+}: {
+	title: string;
+	enabled: boolean;
+	description: string;
+	rowLabel: string;
+	rowCount: number | undefined;
+	routes: { method: string; path: string }[];
+	snippet: string;
+	missingHint: string;
+}) {
+	if (!enabled) {
+		return <p className="text-xs text-zinc-500">{missingHint}</p>;
+	}
+	return (
+		<div className="space-y-2">
+			<div className="grid grid-cols-2 gap-2">
+				<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+					<div className="text-[10px] uppercase text-zinc-500">{title}</div>
+					<div className="mt-0.5 text-xs text-emerald-300">Connected</div>
+				</div>
+				<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+					<div className="text-[10px] uppercase text-zinc-500">{rowLabel}</div>
+					<div className="mt-0.5 text-xs text-zinc-200">{rowCount ?? "Not created yet"}</div>
+				</div>
+			</div>
+			<p className="text-[11px] text-zinc-500">{description}</p>
+			<ul className="space-y-1">
+				{routes.map((route) => (
+					<li
+						key={`${route.method} ${route.path}`}
+						className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-[11px]"
+					>
+						<span className="w-12 shrink-0 font-semibold text-emerald-300">{route.method}</span>
+						<span className="break-all text-zinc-200">{route.path}</span>
+					</li>
+				))}
+			</ul>
+			<div className="text-xs font-semibold text-zinc-300">Connect from the frontend</div>
+			<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">{snippet}</pre>
+			<p className="text-[11px] text-zinc-500">The preview runs without a server session, so use the deployed app to test sign-in and uploads.</p>
 		</div>
 	);
 }
@@ -720,6 +775,32 @@ export function BuilderStudio({
 											))}
 										</ul>
 									</div>
+								)}
+
+								{databaseSection === "auth" && (
+									<FeatureStatusPanel
+										title="Auth"
+										enabled={Boolean(backendQuery.data?.features.auth)}
+										description="Email and password sign-up, sign-in, and sessions stored in the users and sessions tables. The generated App.tsx shows the sign-in screen automatically and calls /api/auth/me on load."
+										rowLabel="users"
+										rowCount={database?.tables.find((table) => table.name === "users")?.rowCount}
+										routes={(backendQuery.data?.routes ?? []).filter((route) => route.path.startsWith("/api/auth/"))}
+										snippet={`const res = await fetch("/api/auth/me");\nconst { user } = await res.json();`}
+										missingHint="Auth is not in this app yet. Ask the builder to add sign-up and sign-in, for example: add login."
+									/>
+								)}
+
+								{databaseSection === "storage" && (
+									<FeatureStatusPanel
+										title="Storage"
+										enabled={Boolean(backendQuery.data?.features.storage)}
+										description="File uploads go to R2 and are tracked in the files table. Only the owner can list, download, or delete a file, and downloads are served as attachments."
+										rowLabel="files"
+										rowCount={database?.tables.find((table) => table.name === "files")?.rowCount}
+										routes={(backendQuery.data?.routes ?? []).filter((route) => route.path.startsWith("/api/files"))}
+										snippet={`const form = new FormData();\nform.append("file", file);\nawait fetch("/api/files", { method: "POST", body: form });`}
+										missingHint="Storage is not in this app yet. Ask the builder to add file uploads, for example: add file storage."
+									/>
 								)}
 
 								{databaseSection === "tables" && database?.provisioned && (

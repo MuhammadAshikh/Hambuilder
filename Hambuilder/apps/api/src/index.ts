@@ -1502,9 +1502,14 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 					path: match[2],
 				}))
 			: [];
+		const hasRoute = (prefix: string) => routes.some((route) => route.path.startsWith(prefix));
 		return context.json(
 			projectBackendSchema.parse({
 				hasBackend: Boolean(worker),
+				features: {
+					auth: hasRoute("/api/auth/"),
+					storage: hasRoute("/api/files"),
+				},
 				migrations: files
 					.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
 					.map((f) => f.path),

@@ -277,6 +277,7 @@ export const projectDatabaseRowResponseSchema = z.object({ row: projectDatabaseR
 
 export const projectBackendSchema = z.object({
 	hasBackend: z.boolean(),
+	features: z.object({ auth: z.boolean(), storage: z.boolean() }),
 	migrations: z.array(z.string()),
 	routes: z.array(z.object({ method: z.string(), path: z.string() })),
 });
