@@ -3,10 +3,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	ArrowLeft,
 	Check,
+	Cloud,
 	Code2,
 	Columns2,
 	Copy,
-	Database,
 	Download,
 	Eye,
 	FileCode2,
@@ -44,9 +44,10 @@ import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } f
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
-type DatabaseSection = "tables" | "sql" | "migrations" | "api";
+type DatabaseSection = "overview" | "tables" | "sql" | "migrations" | "api";
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
+	{ id: "overview", label: "Overview" },
 	{ id: "tables", label: "Tables" },
 	{ id: "sql", label: "SQL editor" },
 	{ id: "migrations", label: "Migrations" },
@@ -205,9 +206,7 @@ export function BuilderStudio({
 		queryFn: () => getProjectBackend(projectId),
 		enabled: Boolean(projectId && currentVersionId),
 	});
-	const hasBackend = Boolean(backendQuery.data?.hasBackend);
-	const activeLeftTab = leftTab === "database" && !hasBackend ? "build" : leftTab;
-	const [databaseSection, setDatabaseSection] = useState<DatabaseSection>("tables");
+	const [databaseSection, setDatabaseSection] = useState<DatabaseSection>("overview");
 	const [sqlText, setSqlText] = useState("SELECT name FROM sqlite_master WHERE type = 'table';");
 	const sqlMutation = useMutation({
 		mutationFn: (sql: string) => runProjectSql(projectId, sql),
@@ -524,24 +523,22 @@ export function BuilderStudio({
 							<History size={12} aria-hidden="true" />
 							Versions ({versionsQuery.data?.versions.length ?? 0})
 						</button>
-						{hasBackend && (
-							<button
-								type="button"
-								onClick={() => setLeftTab("database")}
-								className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
-									leftTab === "database"
-										? "border-indigo-500 text-white"
-										: "border-transparent text-zinc-400 hover:text-zinc-200"
-								}`}
-							>
-								<Database size={12} aria-hidden="true" />
-								Database
-							</button>
-						)}
+						<button
+							type="button"
+							onClick={() => setLeftTab("database")}
+							className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
+								leftTab === "database"
+									? "border-indigo-500 text-white"
+									: "border-transparent text-zinc-400 hover:text-zinc-200"
+							}`}
+						>
+							<Cloud size={12} aria-hidden="true" />
+							Cloud
+						</button>
 					</div>
 
 					<div className="min-h-0 flex-1 overflow-y-auto p-4">
-						{activeLeftTab === "database" ? (
+						{leftTab === "database" ? (
 							<div className="space-y-3">
 								<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
 									<div className="text-xs font-semibold text-zinc-200">Preview database (D1)</div>
@@ -583,6 +580,40 @@ export function BuilderStudio({
 										</button>
 									))}
 								</div>
+
+								{databaseSection === "overview" && (
+									<div className="space-y-2">
+										<div className="grid grid-cols-3 gap-2">
+											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+												<div className="text-[10px] uppercase text-zinc-500">Database</div>
+												<div className="mt-0.5 text-xs text-zinc-200">{database?.provisioned ? "Ready" : "Not created"}</div>
+											</div>
+											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+												<div className="text-[10px] uppercase text-zinc-500">Tables</div>
+												<div className="mt-0.5 text-xs text-zinc-200">{database?.tables.length ?? 0}</div>
+											</div>
+											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+												<div className="text-[10px] uppercase text-zinc-500">API routes</div>
+												<div className="mt-0.5 text-xs text-zinc-200">{backendQuery.data?.routes.length ?? 0}</div>
+											</div>
+										</div>
+										{backendQuery.data && backendQuery.data.migrations.length === 0 ? (
+											<p className="text-xs text-zinc-500">
+												No database yet. Ask the builder for stored data (for example, &quot;save messages&quot;). It adds migrations/*.sql, and the database is created automatically.
+											</p>
+										) : (
+											<div className="space-y-1">
+												<div className="text-xs font-semibold text-zinc-300">Connect from the Worker</div>
+												<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
+													{`const { results } = await c.env.DB\n  .prepare("SELECT * FROM items WHERE id = ?")\n  .bind(id)\n  .all();`}
+												</pre>
+												<p className="text-[11px] text-zinc-500">
+													Bind parameters with .bind(). Frontend code calls /api/&lt;table&gt; and never touches D1 directly.
+												</p>
+											</div>
+										)}
+									</div>
+								)}
 
 								{databaseSection === "sql" && (
 									<div className="space-y-2">
