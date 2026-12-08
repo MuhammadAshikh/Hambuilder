@@ -284,6 +284,25 @@ export const projectBackendSchema = z.object({
 
 export type ProjectBackend = z.infer<typeof projectBackendSchema>;
 
+export const previewAuthRequestSchema = z
+	.object({
+		action: z.enum(["signup", "login", "logout", "me"]),
+		email: z.string().max(320).optional(),
+		password: z.string().max(200).optional(),
+		name: z.string().max(80).optional(),
+		token: z.string().max(200).optional(),
+	})
+	.strict();
+
+export type PreviewAuthRequest = z.infer<typeof previewAuthRequestSchema>;
+
+export const previewAuthResponseSchema = z.object({
+	user: z.object({ id: z.string(), email: z.string(), name: z.string() }).nullable(),
+	token: z.string().nullable(),
+});
+
+export type PreviewAuthResponse = z.infer<typeof previewAuthResponseSchema>;
+
 export const projectSqlRequestSchema = z.object({ sql: z.string().min(1).max(20000) }).strict();
 
 export const projectSqlResultSchema = z.object({

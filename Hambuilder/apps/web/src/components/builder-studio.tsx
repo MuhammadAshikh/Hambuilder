@@ -23,6 +23,7 @@ import {
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
 import {
+	ApiError,
 	commitProjectRevision,
 	createProjectDatabaseRow,
 	deleteProjectDatabaseRow,
@@ -37,6 +38,7 @@ import {
 	provisionProjectDatabase,
 	restoreProjectVersion,
 	askProjectDatabase,
+	runPreviewAuth,
 	runProjectSql,
 	updateProjectDatabaseRow,
 } from "../lib/api";
@@ -58,6 +60,43 @@ const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 
 type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
 
+// Sign-in tokens for each project's preview, held only in this tab. A reload signs the preview out.
+const previewAuthTokens = new Map<string, string>();
+
+function previewAuthAction(method: string, route: string | undefined): "signup" | "login" | "logout" | "me" | null {
+	if (method === "POST" && (route === "signup" || route === "login" || route === "logout")) return route;
+	if (method === "GET" && route === "me") return "me";
+	return null;
+}
+
+async function answerPreviewAuthRequest(
+	projectId: string,
+	method: string,
+	route: string | undefined,
+	body: string | null,
+): Promise<{ status: number; body: unknown }> {
+	const action = previewAuthAction(method, route);
+	if (!action) {
+		return { status: 404, body: { error: `No preview route for ${method} /api/auth/${route ?? ""}.` } };
+	}
+	const values = (body ? JSON.parse(body) : null) ?? {};
+	try {
+		const result = await runPreviewAuth(projectId, {
+			action,
+			email: typeof values.email === "string" ? values.email : undefined,
+			password: typeof values.password === "string" ? values.password : undefined,
+			name: typeof values.name === "string" ? values.name : undefined,
+			token: previewAuthTokens.get(projectId),
+		});
+		if (action === "logout") previewAuthTokens.delete(projectId);
+		else if (result.token) previewAuthTokens.set(projectId, result.token);
+		return { status: action === "signup" ? 201 : 200, body: { user: result.user } };
+	} catch (error) {
+		if (error instanceof ApiError) return { status: error.status, body: { error: error.message } };
+		throw error;
+	}
+}
+
 // Answers a request from the generated app's preview from the project's preview database.
 // /api/health is always ok; /api/<table>[/<rowKey>] maps to that table's rows.
 async function answerPreviewApiRequest(
@@ -75,10 +114,13 @@ async function answerPreviewApiRequest(
 	}
 
 	const [resource, rowKey] = segments;
-	if (resource === "auth" || resource === "files") {
+	if (resource === "auth") {
+		return answerPreviewAuthRequest(projectId, method, rowKey, body);
+	}
+	if (resource === "files") {
 		return {
 			status: 501,
-			body: { error: `/api/${resource} runs in the deployed app only. Deploy the project to test sign-in and file storage.` },
+			body: { error: "/api/files runs in the deployed app only. Deploy the project to test file storage." },
 		};
 	}
 	const database = await getProjectDatabase(projectId);
@@ -164,6 +206,7 @@ function FeatureStatusPanel({
 	routes,
 	snippet,
 	missingHint,
+	previewNote,
 }: {
 	title: string;
 	enabled: boolean;
@@ -173,6 +216,7 @@ function FeatureStatusPanel({
 	routes: { method: string; path: string }[];
 	snippet: string;
 	missingHint: string;
+	previewNote: string;
 }) {
 	if (!enabled) {
 		return <p className="text-xs text-zinc-500">{missingHint}</p>;
@@ -203,7 +247,7 @@ function FeatureStatusPanel({
 			</ul>
 			<div className="text-xs font-semibold text-zinc-300">Connect from the frontend</div>
 			<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">{snippet}</pre>
-			<p className="text-[11px] text-zinc-500">The preview runs without a server session, so use the deployed app to test sign-in and uploads.</p>
+			<p className="text-[11px] text-zinc-500">{previewNote}</p>
 		</div>
 	);
 }
@@ -787,6 +831,7 @@ export function BuilderStudio({
 										routes={(backendQuery.data?.routes ?? []).filter((route) => route.path.startsWith("/api/auth/"))}
 										snippet={`const res = await fetch("/api/auth/me");\nconst { user } = await res.json();`}
 										missingHint="Auth is not in this app yet. Ask the builder to add sign-up and sign-in, for example: add login."
+										previewNote="The preview signs users up and in against its own preview database. Deployed sign-ups are stored separately."
 									/>
 								)}
 
@@ -800,6 +845,7 @@ export function BuilderStudio({
 										routes={(backendQuery.data?.routes ?? []).filter((route) => route.path.startsWith("/api/files"))}
 										snippet={`const form = new FormData();\nform.append("file", file);\nawait fetch("/api/files", { method: "POST", body: form });`}
 										missingHint="Storage is not in this app yet. Ask the builder to add file uploads, for example: add file storage."
+										previewNote="File uploads run only in the deployed app. The preview answers /api/files with a notice."
 									/>
 								)}
 

@@ -9,6 +9,9 @@ import {
 	projectDatabaseTableSchema,
 	projectDatabaseRowResponseSchema,
 	projectBackendSchema,
+	previewAuthResponseSchema,
+	type PreviewAuthRequest,
+	type PreviewAuthResponse,
 	projectFileMetaSchema,
 	projectResponseSchema,
 	projectSqlResultSchema,
@@ -256,6 +259,15 @@ export async function runProjectSql(projectId: string, sql: string): Promise<Pro
 		"Could not run the SQL.",
 	);
 	return projectSqlResultSchema.parse(body);
+}
+
+export async function runPreviewAuth(projectId: string, request: PreviewAuthRequest): Promise<PreviewAuthResponse> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/auth`,
+		{ method: "POST", body: JSON.stringify(request) },
+		"Could not reach the preview auth.",
+	);
+	return previewAuthResponseSchema.parse(body);
 }
 
 export async function askProjectDatabase(projectId: string, question: string): Promise<ProjectDatabaseAskResult> {

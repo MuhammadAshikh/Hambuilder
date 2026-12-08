@@ -29,6 +29,8 @@ import {
 	projectDatabaseRowSchema,
 	projectDatabaseTableSchema,
 	projectBackendSchema,
+	previewAuthRequestSchema,
+	previewAuthResponseSchema,
 	projectDatabaseAskRequestSchema,
 	projectDatabaseAskResultSchema,
 	projectSqlRequestSchema,
@@ -65,6 +67,7 @@ import {
 	listDatabaseBackups,
 	restoreDatabaseFromBackup,
 } from "./cloudflare/database-recovery";
+import { PreviewAuthError, runPreviewAuth } from "./cloudflare/preview-auth";
 import {
 	type CloudflareCredentials,
 	D1ProvisioningError,
@@ -1517,6 +1520,26 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 			}),
 		);
 	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Signs users up, in, and out against the preview database, using the same rules as the deployed
+// worker. The preview bridge keeps the returned token and sends it back with each request.
+app.post("/api/projects/:projectId/database/auth", requireSession, requireSameOrigin, async (context) => {
+	const parsed = previewAuthRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Invalid auth request." }), 400);
+	}
+	const target = await resolvePreviewRowTarget(context, parsed.data.action !== "me");
+	if (target instanceof Response) return target;
+	try {
+		const result = await runPreviewAuth(target.credentials, target.databaseId, parsed.data);
+		return context.json(previewAuthResponseSchema.parse(result), parsed.data.action === "signup" ? 201 : 200);
+	} catch (error) {
+		if (error instanceof PreviewAuthError) {
+			return context.json(apiErrorResponseSchema.parse({ error: error.message }), error.status as 400 | 401 | 409);
+		}
 		return handleSubsystemError(context, error);
 	}
 });
