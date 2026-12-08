@@ -757,6 +757,10 @@ export function selectStackForPrompt(
 ): StackSelection {
 	const lower = prompt.toLowerCase();
 	const needsAuth = /\b(auth|login|sign ?in|sign ?up|account|user|session|role|rbac)\b/.test(lower);
+	const optsOutOfAuth =
+		/\b(no|without|skip|don'?t need|do not need)\s+(auth|authentication|login|log ?in|sign ?in|sign ?up|accounts?)\b|\b(public|anonymous|guest)\s+(only|access|app)\b/.test(
+			lower,
+		);
 	const needsDb =
 		needsAuth || /\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm)\b/.test(lower);
 	const needsPostgres = /\b(postgres|postgresql|hyperdrive)\b/.test(lower);
@@ -787,7 +791,7 @@ export function selectStackForPrompt(
 		frontend: templateId !== "hono-api",
 		backend: templateId !== "react-vite-tailwind",
 		database: needsPostgres ? "hyperdrive-postgres" : needsDb ? "d1" : "none",
-		auth: needsAuth,
+		auth: templateId === "fullstack-cloudflare" ? !optsOutOfAuth : needsAuth,
 		storage: needsStorage ? "r2" : "none",
 		optionalServices,
 	};

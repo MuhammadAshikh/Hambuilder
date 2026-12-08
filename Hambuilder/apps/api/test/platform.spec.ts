@@ -224,6 +224,12 @@ describe("Platform Subsystems", () => {
 		expect(full.storage).toBe("r2");
 	});
 
+	it("gives fullstack apps auth unless the prompt opts out", () => {
+		expect(selectStackForPrompt("Build a todo app with a database").auth).toBe(true);
+		expect(selectStackForPrompt("Build a todo app with no login").auth).toBe(false);
+		expect(selectStackForPrompt("Build a public guest app with a database").auth).toBe(false);
+	});
+
 	it("supports template init, targeted revisions, deduplication, diff, non-destructive restore, and export", async () => {
 		const { cookie, projectId } = await createUserWithProject();
 

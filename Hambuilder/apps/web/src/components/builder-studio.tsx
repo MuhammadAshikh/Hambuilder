@@ -298,6 +298,7 @@ export function BuilderStudio({
 	});
 
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
+	const hasAiBuild = versionsQuery.data?.versions.some((ver) => ver.checkpointType === "post_ai") ?? false;
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -321,6 +322,15 @@ export function BuilderStudio({
 		queryFn: () => getProjectBackend(projectId),
 		enabled: Boolean(projectId && currentVersionId),
 	});
+	// The sample uses the project's real table and GET route, falling back to generic text when none exist.
+	const connectTable = database?.tables[0]?.name ?? "your_table";
+	const apiRoute = backendQuery.data?.routes.find(
+		(route) =>
+			route.method === "GET" &&
+			route.path.startsWith("/api/") &&
+			!route.path.startsWith("/api/auth") &&
+			!route.path.includes(":"),
+	)?.path;
 	const [databaseSection, setDatabaseSection] = useState<DatabaseSection>("overview");
 	const [sqlText, setSqlText] = useState("SELECT name FROM sqlite_master WHERE type = 'table';");
 	const sqlMutation = useMutation({
@@ -468,9 +478,9 @@ export function BuilderStudio({
 		}
 	}
 
-	// A project with no versions yet gets a plan to review before its first build.
+	// A project's first AI build gets a plan to review. Starter or manual versions do not count.
 	function startBuild(promptText: string) {
-		if (currentVersionId) {
+		if (hasAiBuild) {
 			generate.mutate({ prompt: promptText });
 		} else {
 			planMutation.mutate(promptText);
@@ -772,10 +782,12 @@ export function BuilderStudio({
 											<div className="space-y-1">
 												<div className="text-xs font-semibold text-zinc-300">Connect from the backend</div>
 												<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
-													{`const { results } = await c.env.DB\n  .prepare("SELECT * FROM items WHERE id = ?")\n  .bind(id)\n  .all();`}
+													{`const { results } = await c.env.DB\n  .prepare("SELECT * FROM ${connectTable} WHERE id = ?")\n  .bind(id)\n  .all();`}
 												</pre>
 												<p className="text-[11px] text-zinc-500">
-													Bind parameters with .bind(). Frontend code calls /api/&lt;table&gt; and never touches D1 directly.
+													Bind parameters with .bind(). {apiRoute
+														? <>The frontend calls <code className="font-mono">{apiRoute}</code> instead of touching the database.</>
+														: "The frontend calls the backend's /api routes instead of touching the database."}
 												</p>
 											</div>
 										)}

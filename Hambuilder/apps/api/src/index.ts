@@ -1192,6 +1192,12 @@ async function runProjectGeneration(
 	const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
 	const stack = selectStackForPrompt(prompt, body.templateId);
 	const template = STARTER_TEMPLATES[stack.templateId];
+	const authNote =
+		stack.templateId !== "fullstack-cloudflare"
+			? ""
+			: stack.auth
+				? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
+				: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
 
 	try {
 		const bucket = requireStorageBucket(context.env.STORAGE);
@@ -1200,7 +1206,7 @@ async function runProjectGeneration(
 		const existingPaths = head
 			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
 			: template.files.map((f) => f.path);
-		const generationInput = { prompt, templateName: template.name, existingPaths, onFile };
+		const generationInput = { prompt: authNote ? `${prompt}\n\n${authNote}` : prompt, templateName: template.name, existingPaths, onFile };
 		let changes = await generateStructuredAppChanges(apiKey, generationInput);
 		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 		if (syntaxErrors.length > 0) {
