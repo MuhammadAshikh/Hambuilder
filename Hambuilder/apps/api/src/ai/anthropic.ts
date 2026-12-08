@@ -287,7 +287,11 @@ const structuredGenerationOutputSchema = z.object({
 const STREAMED_PATH_PATTERN = /"path"\s*:\s*"((?:[^"\\]|\\.){1,1024})"/g;
 const STREAMED_PATH_LOOKBEHIND = 1100;
 
-async function readStructuredStream(response: Response, onFile?: (path: string) => void) {
+async function readStructuredStream(
+	response: Response,
+	onFile?: (path: string) => void,
+	onFirstToken?: () => void,
+) {
 	const reader = response.body?.getReader();
 	if (!reader) {
 		throw new AiGenerationError("AI returned an empty response. Try again.");
@@ -321,6 +325,7 @@ async function readStructuredStream(response: Response, onFile?: (path: string) 
 			throw new AiGenerationError(event.error?.message ?? "AI generation failed. Try again.");
 		}
 		if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
+			onFirstToken?.();
 			text += event.delta.text ?? "";
 			reportNewPaths();
 		}
@@ -328,26 +333,28 @@ async function readStructuredStream(response: Response, onFile?: (path: string) 
 			finishReason = event.delta.stop_reason;
 		}
 	};
+	const handleFrame = (frame: string) => {
+		const data = frame
+			.split(/\r?\n/)
+			.filter((line) => line.startsWith("data:"))
+			.map((line) => line.slice(5).trim())
+			.join("");
+		if (data) handleEvent(JSON.parse(data));
+	};
 
 	for (;;) {
 		const { done, value } = await reader.read();
 		if (done) break;
 		buffer += decoder.decode(value, { stream: true });
-		let boundary = buffer.indexOf("\n\n");
-		while (boundary !== -1) {
-			const frame = buffer.slice(0, boundary);
-			buffer = buffer.slice(boundary + 2);
-			const data = frame
-				.split("\n")
-				.filter((line) => line.startsWith("data:"))
-				.map((line) => line.slice(5).trim())
-				.join("");
-			if (data) {
-				handleEvent(JSON.parse(data));
-			}
-			boundary = buffer.indexOf("\n\n");
+		let boundary = buffer.match(/\r?\n\r?\n/);
+		while (boundary?.index !== undefined) {
+			handleFrame(buffer.slice(0, boundary.index));
+			buffer = buffer.slice(boundary.index + boundary[0].length);
+			boundary = buffer.match(/\r?\n\r?\n/);
 		}
 	}
+	buffer += decoder.decode();
+	if (buffer.trim()) handleFrame(buffer);
 
 	if (finishReason === "max_tokens") {
 		throw new AiGenerationError("AI response was too long to finish. Try a smaller change.");
@@ -364,6 +371,8 @@ export async function generateStructuredAppChanges(
 		onFile?: (path: string) => void;
 	},
 ) {
+	const startedAt = Date.now();
+	let firstTokenMs: number | null = null;
 	const systemPrompt = [
 		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
@@ -385,21 +394,46 @@ export async function generateStructuredAppChanges(
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
 
-	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
-		method: "POST",
-		headers: anthropicHeaders(apiKey),
-		body: JSON.stringify({
-			model: ANTHROPIC_MODEL,
-			max_tokens: MAX_OUTPUT_TOKENS,
-			system: systemPrompt,
-			messages: [{ role: "user", content: input.prompt }],
-			stream: true,
-		}),
-		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-	});
-	assertOk(response);
-	const text = await readStructuredStream(response, input.onFile);
-	return parseStructuredOutput(text);
+	try {
+		const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+			method: "POST",
+			headers: anthropicHeaders(apiKey),
+			body: JSON.stringify({
+				model: ANTHROPIC_MODEL,
+				max_tokens: MAX_OUTPUT_TOKENS,
+				system: systemPrompt,
+				messages: [{ role: "user", content: input.prompt }],
+				stream: true,
+			}),
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		});
+		assertOk(response);
+		const text = await readStructuredStream(response, input.onFile, () => {
+			if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+		});
+		const result = parseStructuredOutput(text);
+		console.info(
+			JSON.stringify({
+				event: "ai_generation_completed",
+				model: ANTHROPIC_MODEL,
+				durationMs: Date.now() - startedAt,
+				firstTokenMs,
+				outputChars: text.length,
+			}),
+		);
+		return result;
+	} catch (error) {
+		console.error(
+			JSON.stringify({
+				event: "ai_generation_failed",
+				model: ANTHROPIC_MODEL,
+				durationMs: Date.now() - startedAt,
+				firstTokenMs,
+				errorName: error instanceof Error ? error.name : "UnknownError",
+			}),
+		);
+		throw error;
+	}
 }
 
 function parseStructuredOutput(text: string) {

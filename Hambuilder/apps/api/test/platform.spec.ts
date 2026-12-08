@@ -12,6 +12,7 @@ import {
 } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
+import { generateStructuredAppChanges } from "../src/ai/anthropic";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -228,6 +229,42 @@ describe("Platform Subsystems", () => {
 		expect(selectStackForPrompt("Build a todo app with a database").auth).toBe(true);
 		expect(selectStackForPrompt("Build a todo app with no login").auth).toBe(false);
 		expect(selectStackForPrompt("Build a public guest app with a database").auth).toBe(false);
+	});
+
+	it("parses streamed generation across CRLF and a final frame without a blank line", async () => {
+		const generated = {
+			summary: "Added the app screen",
+			upsertFiles: [{ path: "src/App.tsx", content: "export default function App() { return null; }" }],
+			deletePaths: [],
+		};
+		const text = JSON.stringify(generated);
+		const stream = [
+			`event: content_block_delta\r\ndata: ${JSON.stringify({
+				type: "content_block_delta",
+				delta: { type: "text_delta", text },
+			})}\r\n\r\n`,
+			`event: message_delta\r\ndata: ${JSON.stringify({
+				type: "message_delta",
+				delta: { stop_reason: "end_turn" },
+			})}`,
+		].join("");
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+		);
+		const paths: string[] = [];
+
+		try {
+			const result = await generateStructuredAppChanges("test-key", {
+				prompt: "Build a simple app",
+				templateName: "test",
+				existingPaths: [],
+				onFile: (path) => paths.push(path),
+			});
+			expect(result.summary).toBe(generated.summary);
+			expect(paths).toEqual(["src/App.tsx"]);
+		} finally {
+			fetchMock.mockRestore();
+		}
 	});
 
 	it("supports template init, targeted revisions, deduplication, diff, non-destructive restore, and export", async () => {

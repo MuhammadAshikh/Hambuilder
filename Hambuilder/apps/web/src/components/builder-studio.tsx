@@ -290,6 +290,7 @@ export function BuilderStudio({
 	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
 	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<string[]>([]);
+	const [generationProgress, setGenerationProgress] = useState<string | null>(null);
 
 	const versionsQuery = useQuery({
 		queryKey: ["project-versions", projectId],
@@ -406,20 +407,38 @@ export function BuilderStudio({
 	const generate = useMutation({
 		mutationFn: ({ prompt, plan }: { prompt: string; plan?: string }) => {
 			setStreamedFiles([]);
+			setGenerationProgress("Starting generation…");
 			return generateProjectApp(
 				projectId,
 				prompt,
 				"auto",
-				(path) => setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
+				(path) => {
+					setStreamedFiles((files) => {
+						return files.includes(path) ? files : [...files, path];
+					});
+					setGenerationProgress("Writing generated files…");
+				},
 				plan,
+				(stage) => {
+					const progressMessages: Record<string, string> = {
+						starting: "Starting generation…",
+						generating: "Generating your app…",
+						saving: "Saving generated files…",
+						database: "Setting up the database…",
+						finalizing: "Finishing up…",
+					};
+					setGenerationProgress(progressMessages[stage] ?? "Working…");
+				},
 			);
 		},
 		onSuccess: async (result) => {
+			setGenerationProgress(null);
 			setPendingPlan(null);
 			setLastSummary(`${result.summary} (${result.stack.templateId})`);
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
 		},
+		onError: () => setGenerationProgress(null),
 	});
 
 	const planMutation = useMutation({
@@ -1199,6 +1218,11 @@ export function BuilderStudio({
 					</div>
 
 					<div className="border-t border-zinc-800 bg-zinc-950 p-3">
+						{chatMode === "build" && generate.isPending && generationProgress && (
+							<p role="status" className="mb-2 text-[11px] text-zinc-400">
+								{generationProgress}
+							</p>
+						)}
 						<div role="group" aria-label="Chat mode" className="mb-2 inline-flex rounded-lg border border-zinc-800 p-0.5">
 							{(["build", "ask"] as const).map((mode) => (
 								<button

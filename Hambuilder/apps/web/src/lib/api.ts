@@ -154,6 +154,7 @@ export async function generateProjectApp(
 	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
 	onFile?: (path: string) => void,
 	plan?: string,
+	onProgress?: (stage: string) => void,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
@@ -171,29 +172,39 @@ export async function generateProjectApp(
 	const handleFrame = (frame: string) => {
 		let event = "message";
 		const dataLines: string[] = [];
-		for (const line of frame.split("\n")) {
+		for (const line of frame.split(/\r?\n/)) {
 			if (line.startsWith("event:")) event = line.slice(6).trim();
 			if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
 		}
-		const data = JSON.parse(dataLines.join("\n") || "null") as { path?: string } & { status?: number; body?: unknown };
+		const rawData = dataLines.join("\n");
+		if (!rawData) return;
+		const data = JSON.parse(rawData) as {
+			path?: string;
+			stage?: string;
+			status?: number;
+			body?: unknown;
+		};
 		if (event === "file" && data.path) onFile?.(data.path);
+		if (event === "progress" && data.stage) onProgress?.(data.stage);
 		if (event === "result") result = { status: data.status ?? 500, body: data.body };
 	};
 	for (;;) {
 		const { done, value } = await reader.read();
 		if (done) break;
 		buffer += decoder.decode(value, { stream: true });
-		let boundary = buffer.indexOf("\n\n");
-		while (boundary !== -1) {
-			handleFrame(buffer.slice(0, boundary));
-			buffer = buffer.slice(boundary + 2);
-			boundary = buffer.indexOf("\n\n");
+		let boundary = buffer.match(/\r?\n\r?\n/);
+		while (boundary?.index !== undefined) {
+			handleFrame(buffer.slice(0, boundary.index));
+			buffer = buffer.slice(boundary.index + boundary[0].length);
+			boundary = buffer.match(/\r?\n\r?\n/);
 		}
 	}
+	buffer += decoder.decode();
+	if (buffer.trim()) handleFrame(buffer);
 
 	const finished = result as { status: number; body: unknown } | null;
 	if (!finished) {
-		throw new Error("App generation ended before it finished. Try again.");
+		throw new Error("The connection closed before generation finished. Check your project versions before retrying.");
 	}
 	if (finished.status >= 400) {
 		const message = (finished.body as { error?: string } | null)?.error;

@@ -11,6 +11,7 @@ import {
 import { STARTER_TEMPLATES, type StarterTemplateId } from "../templates/registry";
 
 type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
+const BLOB_UPLOAD_CONCURRENCY = 8;
 
 export class VersionNotFoundError extends Error {
 	constructor(message = "Version not found.") {
@@ -163,25 +164,31 @@ export async function commitRevision(
 	}
 
 	let deduplicatedCount = 0;
-	for (const file of input.upsertFiles) {
-		const safePath = assertSafeProjectFilePath(file.path);
-		const sha256 = await sha256Hex(file.content);
-		const stored = await putDeduplicatedBlob(
-			bucket,
-			input.orgId,
-			input.projectId,
-			sha256,
-			file.content,
+	for (let offset = 0; offset < input.upsertFiles.length; offset += BLOB_UPLOAD_CONCURRENCY) {
+		const batch = input.upsertFiles.slice(offset, offset + BLOB_UPLOAD_CONCURRENCY);
+		const storedFiles = await Promise.all(
+			batch.map(async (file) => {
+				const safePath = assertSafeProjectFilePath(file.path);
+				const sha256 = await sha256Hex(file.content);
+				const stored = await putDeduplicatedBlob(
+					bucket,
+					input.orgId,
+					input.projectId,
+					sha256,
+					file.content,
+				);
+				return { safePath, sha256, stored };
+			}),
 		);
-		if (stored.deduplicated) {
-			deduplicatedCount++;
+		for (const { safePath, sha256, stored } of storedFiles) {
+			if (stored.deduplicated) deduplicatedCount++;
+			fileMap.set(safePath, {
+				path: safePath,
+				sha256,
+				sizeBytes: stored.sizeBytes,
+				blobR2Key: stored.key,
+			});
 		}
-		fileMap.set(safePath, {
-			path: safePath,
-			sha256,
-			sizeBytes: stored.sizeBytes,
-			blobR2Key: stored.key,
-		});
 	}
 
 	const entries = Array.from(fileMap.values()).sort((a, b) => a.path.localeCompare(b.path));

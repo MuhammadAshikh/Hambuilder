@@ -1176,6 +1176,7 @@ async function runProjectGeneration(
 	projectId: string,
 	body: ProjectGenerationRequest,
 	onFile?: (path: string) => void,
+	onProgress?: (stage: string) => void,
 ): Promise<Response> {
 	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
 	if (!access) {
@@ -1207,6 +1208,7 @@ async function runProjectGeneration(
 			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
 			: template.files.map((f) => f.path);
 		const generationInput = { prompt: authNote ? `${prompt}\n\n${authNote}` : prompt, templateName: template.name, existingPaths, onFile };
+		onProgress?.("generating");
 		let changes = await generateStructuredAppChanges(apiKey, generationInput);
 		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 		if (syntaxErrors.length > 0) {
@@ -1225,12 +1227,14 @@ async function runProjectGeneration(
 			}
 		}
 
+		onProgress?.("saving");
 		// A project's first generation saves the starter template and AI changes as one revision.
 		const baseFiles = head ? [] : template.files.filter((f) => !changes.deletePaths.includes(f.path));
 		const upsertFiles = [
 			...new Map([...baseFiles, ...changes.upsertFiles].map((f) => [f.path, f])).values(),
 		];
 
+		const saveStartedAt = Date.now();
 		const { version } = await commitRevision(db, bucket, {
 			orgId: access.project.organizationId,
 			projectId,
@@ -1240,11 +1244,22 @@ async function runProjectGeneration(
 			upsertFiles,
 			deletePaths: changes.deletePaths,
 		});
+		console.info(
+			JSON.stringify({
+				event: "project_generation_files_saved",
+				projectId,
+				durationMs: Date.now() - saveStartedAt,
+				fileCount: version.fileCount,
+				totalBytes: version.totalBytes,
+			}),
+		);
 
 		// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
 		// Checks the saved file list so a template migration on the first build provisions the database too.
 		const addsMigration = upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
 		if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
+			onProgress?.("database");
+			const databaseStartedAt = Date.now();
 			try {
 				const credentials = requireCloudflareCredentials(context.env);
 				const bundle = await exportProjectBundle(db, bucket, projectId);
@@ -1254,18 +1269,28 @@ async function runProjectGeneration(
 					environment: "preview",
 				});
 				await applyD1Migrations(credentials, database.databaseId, bundle.files);
+				console.info(
+					JSON.stringify({
+						event: "project_database_provisioned",
+						projectId,
+						durationMs: Date.now() - databaseStartedAt,
+					}),
+				);
 			} catch (databaseError) {
 				console.error(
 					JSON.stringify({
 						event: "project_database_provision_failed",
 						projectId,
+						durationMs: Date.now() - databaseStartedAt,
 						errorName: databaseError instanceof Error ? databaseError.name : "UnknownError",
-						errorMessage: (databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
+						errorMessage:
+							(databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
 					}),
 				);
 			}
 		}
 
+		onProgress?.("finalizing");
 		await recordAuditLog(db, {
 			organizationId: access.project.organizationId,
 			projectId,
@@ -1311,18 +1336,65 @@ app.post(
 	(context) =>
 		streamSSE(context, async (stream) => {
 			let pendingWrites: Promise<void> = Promise.resolve();
-			const sendFile = (path: string) => {
+			const write = (event: string, data: unknown) => {
 				pendingWrites = pendingWrites.then(() =>
-					stream.writeSSE({ event: "file", data: JSON.stringify({ path }) }),
+					stream.writeSSE({ event, data: JSON.stringify(data) }),
 				);
+				return pendingWrites;
 			};
-			const response = await runProjectGeneration(
+			await write("progress", { stage: "starting" });
+			let response: Response | undefined;
+			let generationError: unknown;
+			let settled = false;
+			let stage = "starting";
+			const generation = runProjectGeneration(
 				context,
 				context.req.param("projectId"),
 				context.req.valid("json"),
-				sendFile,
-			);
+				(path) => {
+					void write("file", { path });
+				},
+				(nextStage) => {
+					stage = nextStage;
+					void write("progress", { stage });
+				},
+			).then(
+				(result) => {
+					response = result;
+				},
+				(error: unknown) => {
+					generationError = error;
+				},
+			).finally(() => {
+				settled = true;
+			});
+			while (!settled) {
+				await Promise.race([
+					generation,
+					new Promise<void>((resolve) => setTimeout(resolve, 12_000)),
+				]);
+				if (!settled) await write("progress", { stage });
+			}
 			await pendingWrites;
+			if (generationError !== undefined || !response) {
+				console.error(
+					JSON.stringify({
+						event: "project_generation_stream_failed",
+						projectId: context.req.param("projectId"),
+						errorName: generationError instanceof Error ? generationError.name : "UnknownError",
+						errorMessage:
+							generationError instanceof Error ? generationError.message.slice(0, 300) : "No response returned.",
+					}),
+				);
+				await stream.writeSSE({
+					event: "result",
+					data: JSON.stringify({
+						status: 500,
+						body: { error: "App generation could not finish. Please retry." },
+					}),
+				});
+				return;
+			}
 			await stream.writeSSE({
 				event: "result",
 				data: JSON.stringify({ status: response.status, body: await response.json() }),
