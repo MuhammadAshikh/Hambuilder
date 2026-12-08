@@ -16,6 +16,7 @@ import {
 	type PreviewAuthRequest,
 	type PreviewAuthResponse,
 	projectFileMetaSchema,
+	projectPlanResponseSchema,
 	projectResponseSchema,
 	projectSqlResultSchema,
 	projectVersionSchema,
@@ -152,11 +153,12 @@ export async function generateProjectApp(
 	prompt: string,
 	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
 	onFile?: (path: string) => void,
+	plan?: string,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-		body: JSON.stringify({ prompt, templateId }),
+		body: JSON.stringify({ prompt, templateId, ...(plan ? { plan } : {}) }),
 	});
 	if (!response.ok || !response.body) {
 		throw await readError(response, "App generation failed.");
@@ -382,6 +384,20 @@ export async function getVersionFileContent(
 		{ method: "GET" },
 		"Could not load file content.",
 	)) as { path: string; sha256: string; sizeBytes: number; content: string };
+}
+
+export async function planProjectApp(projectId: string, prompt: string): Promise<string> {
+	const body = projectPlanResponseSchema.parse(
+		await requestJson(
+			`/api/projects/${encodeURIComponent(projectId)}/plan`,
+			{
+				method: "POST",
+				body: JSON.stringify({ prompt }),
+			},
+			"Plan generation failed.",
+		),
+	);
+	return body.plan;
 }
 
 export async function commitProjectRevision(

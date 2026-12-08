@@ -34,6 +34,7 @@ import {
 	getProjectDatabase,
 	getProjectDatabaseRow,
 	getProjectDatabaseTable,
+	planProjectApp,
 	listProjectVersions,
 	listProjectSecrets,
 	provisionProjectDatabase,
@@ -286,6 +287,8 @@ export function BuilderStudio({
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
 	const [lastSummary, setLastSummary] = useState<string | null>(null);
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
+	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
+	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<string[]>([]);
 
 	const versionsQuery = useQuery({
@@ -391,16 +394,33 @@ export function BuilderStudio({
 	}, [bundleQuery.data]);
 
 	const generate = useMutation({
-		mutationFn: (promptText: string) => {
+		mutationFn: ({ prompt, plan }: { prompt: string; plan?: string }) => {
 			setStreamedFiles([]);
-			return generateProjectApp(projectId, promptText, "auto", (path) =>
-				setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
+			return generateProjectApp(
+				projectId,
+				prompt,
+				"auto",
+				(path) => setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
+				plan,
 			);
 		},
 		onSuccess: async (result) => {
+			setPendingPlan(null);
 			setLastSummary(`${result.summary} (${result.stack.templateId})`);
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
+		},
+	});
+
+	const planMutation = useMutation({
+		mutationFn: async (promptText: string) => {
+			setPendingPlan(null);
+			const plan = await planProjectApp(projectId, promptText);
+			return { prompt: promptText, plan };
+		},
+		onSuccess: ({ prompt, plan }) => {
+			setPendingPlan({ prompt, plan });
+			setPlanDraft(plan);
 		},
 	});
 
@@ -443,8 +463,17 @@ export function BuilderStudio({
 			if (!askMutation.isPending) askMutation.mutate(trimmed);
 			return;
 		}
-		if (!generate.isPending) {
-			generate.mutate(trimmed);
+		if (!generate.isPending && !planMutation.isPending) {
+			startBuild(trimmed);
+		}
+	}
+
+	// A project with no versions yet gets a plan to review before its first build.
+	function startBuild(promptText: string) {
+		if (currentVersionId) {
+			generate.mutate({ prompt: promptText });
+		} else {
+			planMutation.mutate(promptText);
 		}
 	}
 
@@ -452,9 +481,9 @@ export function BuilderStudio({
 	useEffect(() => {
 		if (autoRun && !autoRanRef.current && projectId && initialPrompt?.trim()) {
 			autoRanRef.current = true;
-			generate.mutate(initialPrompt.trim());
+			planMutation.mutate(initialPrompt.trim());
 		}
-	}, [autoRun, initialPrompt, projectId, generate]);
+	}, [autoRun, initialPrompt, projectId, planMutation]);
 
 	const previewFrameRef = useRef<HTMLIFrameElement>(null);
 	useEffect(() => {
@@ -540,10 +569,6 @@ export function BuilderStudio({
 						))}
 					</select>
 
-					<span className="hidden items-center gap-1.5 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300 md:inline-flex">
-						<Sparkles size={11} aria-hidden="true" />
-						Claude Haiku 5.5
-					</span>
 				</div>
 
 				<div className="flex items-center gap-2">
@@ -745,7 +770,7 @@ export function BuilderStudio({
 											</p>
 										) : (
 											<div className="space-y-1">
-												<div className="text-xs font-semibold text-zinc-300">Connect from the Worker</div>
+												<div className="text-xs font-semibold text-zinc-300">Connect from the backend</div>
 												<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
 													{`const { results } = await c.env.DB\n  .prepare("SELECT * FROM items WHERE id = ?")\n  .bind(id)\n  .all();`}
 												</pre>
@@ -801,10 +826,10 @@ export function BuilderStudio({
 								{databaseSection === "secret" && (
 									<div className="space-y-2">
 										<p className="text-[11px] text-zinc-500">
-											Values are encrypted and bound to the Worker on each deploy. Read one in src/worker.ts as c.env.NAME. The preview cannot read secret values.
+											Values are encrypted and attached to the app on each deploy. Read one in the backend code as c.env.NAME. The preview cannot read secret values.
 										</p>
 										{backendQuery.data && !backendQuery.data.hasBackend && (
-											<p className="text-xs text-zinc-500">This is a static site with no Worker, so secrets are not used.</p>
+											<p className="text-xs text-zinc-500">This is a static site with no backend, so secrets are not used.</p>
 										)}
 										<form
 											className="space-y-1.5"
@@ -963,7 +988,7 @@ export function BuilderStudio({
 											<div className="font-semibold text-zinc-300">Connect to {selectedTable}</div>
 											<ul className="list-disc space-y-1 pl-4">
 												<li>
-													Backend: query it from src/worker.ts with <code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>.
+													Backend: query it from the backend code with <code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>.
 												</li>
 												<li>
 													Frontend: <code>GET /api/{selectedTable}</code> lists rows and <code>POST /api/{selectedTable}</code> creates one.
@@ -973,7 +998,7 @@ export function BuilderStudio({
 													primary key{tableQuery.data?.primaryKey ? ` (${tableQuery.data.primaryKey})` : ""}.
 												</li>
 											</ul>
-											<p>Routes for a new table must be added to src/worker.ts. The starter items table already has them.</p>
+											<p>Routes for a new table must be added to the backend code. The starter items table already has them.</p>
 										</div>
 										{tableQuery.error && (
 											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
@@ -1016,6 +1041,50 @@ export function BuilderStudio({
 							</div>
 						) : leftTab === "build" ? (
 							<div className="space-y-4">
+								{planMutation.isPending && (
+									<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400">
+										Planning your app…
+									</div>
+								)}
+
+								{planMutation.isError && (
+									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+										{planMutation.error.message}
+									</div>
+								)}
+
+								{pendingPlan && !generate.isPending && (
+									<div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3">
+										<div className="text-xs font-semibold text-indigo-200">Review the plan</div>
+										<textarea
+											aria-label="App plan"
+											value={planDraft}
+											onChange={(event) => setPlanDraft(event.target.value)}
+											rows={8}
+											className="w-full resize-y rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 text-xs leading-5 text-zinc-200 focus:border-indigo-500 focus:outline-none"
+										/>
+										<div className="flex items-center justify-end gap-2">
+											<button
+												type="button"
+												onClick={() => setPendingPlan(null)}
+												className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+											>
+												Discard
+											</button>
+											<button
+												type="button"
+												disabled={!planDraft.trim()}
+												onClick={() =>
+													generate.mutate({ prompt: pendingPlan.prompt, plan: planDraft.trim() })
+												}
+												className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+											>
+												Build this plan
+											</button>
+										</div>
+									</div>
+								)}
+
 								{lastSummary && (
 									<div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">
 										{lastSummary}
@@ -1175,7 +1244,10 @@ export function BuilderStudio({
 								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"}</span>
 								<button
 									type="button"
-									disabled={!input.trim() || (chatMode === "ask" ? askMutation.isPending : generate.isPending)}
+									disabled={
+										!input.trim() ||
+										(chatMode === "ask" ? askMutation.isPending : generate.isPending || planMutation.isPending)
+									}
 									onClick={run}
 									className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
 								>
@@ -1184,9 +1256,11 @@ export function BuilderStudio({
 										? askMutation.isPending
 											? "Asking…"
 											: "Ask"
-										: generate.isPending
-											? "Building…"
-											: "Generate"}
+										: planMutation.isPending
+											? "Planning…"
+											: generate.isPending
+												? "Building…"
+												: "Generate"}
 								</button>
 							</div>
 						</div>
@@ -1203,7 +1277,7 @@ export function BuilderStudio({
 								Building your app…
 							</h2>
 							<p className="mt-1.5 max-w-sm text-xs leading-5 text-zinc-400">
-								Generating React/TypeScript/Hono files with Claude Haiku 5.5, then saving a version
+								Generating app files, then saving a version
 								checkpoint to R2 &amp; D1.
 							</p>
 							{streamedFiles.length > 0 ? (
@@ -1298,7 +1372,7 @@ export function BuilderStudio({
 														: "No UI preview for this project"}
 												</p>
 												<p className="mt-1 text-xs leading-5 text-zinc-500">
-													Inspect the generated files in the Code pane or deploy to Cloudflare Workers.
+													Inspect the generated files in the Code pane or deploy it live.
 												</p>
 											</div>
 										)}

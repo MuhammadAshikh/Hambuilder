@@ -205,10 +205,6 @@ function App() {
 						<span className="hidden rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-400 sm:inline-block">
 							{organizations.data[0]?.name}
 						</span>
-						<span className="hidden items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-xs font-medium text-indigo-300 md:inline-flex">
-							<Sparkles size={11} aria-hidden="true" />
-							Claude Haiku 5.5
-						</span>
 					</div>
 
 					<div className="flex items-center gap-3">

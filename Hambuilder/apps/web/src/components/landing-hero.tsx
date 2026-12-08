@@ -4,7 +4,7 @@ const FEATURES: { icon: LucideIcon; title: string; body: string }[] = [
 	{
 		icon: Sparkles,
 		title: "Prompt to app code",
-		body: "Describe features in plain language and get structured, working code powered by Claude Haiku 5.5.",
+		body: "Describe features in plain language and get structured, working code you can run and edit.",
 	},
 	{
 		icon: Layers,
@@ -27,11 +27,6 @@ const SAMPLE_PROMPTS = [
 export function LandingHero() {
 	return (
 		<section aria-labelledby="landing-title" className="flex flex-col justify-center">
-			<div className="inline-flex w-fit items-center gap-2 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
-				<Sparkles size={13} aria-hidden="true" />
-				<span>Powered by Claude Haiku 5.5</span>
-			</div>
-
 			<h1
 				id="landing-title"
 				className="mt-5 text-4xl font-semibold tracking-tight text-white sm:text-5xl sm:leading-[1.1]"

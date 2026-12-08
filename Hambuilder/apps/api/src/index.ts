@@ -36,6 +36,8 @@ import {
 	previewAuthResponseSchema,
 	projectDatabaseAskRequestSchema,
 	projectDatabaseAskResultSchema,
+	projectPlanRequestSchema,
+	projectPlanResponseSchema,
 	projectSqlRequestSchema,
 	projectSqlResultSchema,
 	sandboxBuildRequestSchema,
@@ -51,6 +53,7 @@ import {
 	fetchAppCodeBatchResults,
 	generateAppCode,
 	generateAppCodeBatch,
+	generateProjectPlan,
 	generateStructuredAppChanges,
 	planDatabaseQuery,
 	retrieveAppCodeBatch,
@@ -1186,7 +1189,8 @@ async function runProjectGeneration(
 		return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 	}
 
-	const stack = selectStackForPrompt(body.prompt, body.templateId);
+	const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
+	const stack = selectStackForPrompt(prompt, body.templateId);
 	const template = STARTER_TEMPLATES[stack.templateId];
 
 	try {
@@ -1196,13 +1200,13 @@ async function runProjectGeneration(
 		const existingPaths = head
 			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
 			: template.files.map((f) => f.path);
-		const generationInput = { prompt: body.prompt, templateName: template.name, existingPaths, onFile };
+		const generationInput = { prompt, templateName: template.name, existingPaths, onFile };
 		let changes = await generateStructuredAppChanges(apiKey, generationInput);
 		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 		if (syntaxErrors.length > 0) {
 			changes = await generateStructuredAppChanges(apiKey, {
 				...generationInput,
-				prompt: `${body.prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
+				prompt: `${prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
 			});
 			syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 			if (syntaxErrors.length > 0) {
@@ -1318,6 +1322,38 @@ app.post(
 				data: JSON.stringify({ status: response.status, body: await response.json() }),
 			});
 		}),
+);
+
+app.post(
+	"/api/projects/:projectId/plan",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", projectPlanRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
+		}
+		try {
+			const plan = await generateProjectPlan(apiKey, context.req.valid("json").prompt);
+			return context.json(projectPlanResponseSchema.parse({ plan }));
+		} catch (error) {
+			if (error instanceof AiGenerationError) {
+				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+			}
+			throw error;
+		}
+	},
 );
 
 app.get("/api/projects/:projectId/deployments", requireSession, async (context) => {

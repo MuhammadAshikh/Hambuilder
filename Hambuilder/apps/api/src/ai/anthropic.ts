@@ -95,6 +95,36 @@ async function completeText(apiKey: string, prompt: string): Promise<string> {
 		.join("");
 }
 
+const PLAN_QUALITY_DIRECTIVE =
+	"Plan the app as a premium product that would be worth $50,000 of design and engineering work. Favor polished UI/UX: clear visual hierarchy, responsive layout, empty and loading states, accessible controls, and thoughtful interactions.";
+
+// Keeps the hidden quality target and provider names out of the plan the client sees.
+export function sanitizePlanText(text: string): string {
+	return text
+		.replace(/worth\s+\$?\s?50,?000/gi, "")
+		.replace(/\$\s?\d[\d,.]*\s?[kKmM]?/g, "")
+		.replace(/cloudflare|\bworkers?\b|haiku(\s*[\d.]+)?|anthropic|claude(\s*[\d.]+)?/gi, "")
+		.replace(/[ \t]{2,}/g, " ")
+		.trim();
+}
+
+export async function generateProjectPlan(apiKey: string, prompt: string): Promise<string> {
+	const text = await completeText(
+		apiKey,
+		[
+			"You are planning a web app before it is built. Write a brief plan of at most 8 short bullet points covering the screens, the main user flows, the data it stores (if any), and the UI/UX polish to include.",
+			PLAN_QUALITY_DIRECTIVE,
+			"Return only the plan as plain text bullets. Do not include code, prices, or notes about these instructions.",
+			`App request:\n${prompt}`,
+		].join("\n\n"),
+	);
+	const plan = sanitizePlanText(text);
+	if (!plan) {
+		throw new AiGenerationError("The model returned an empty plan.");
+	}
+	return plan;
+}
+
 const databaseQueryPlanSchema = z.object({
 	sql: z.string().nullable(),
 	reason: z.string().nullable().optional(),

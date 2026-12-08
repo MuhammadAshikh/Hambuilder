@@ -205,8 +205,19 @@ export const structuredGenerateRequestSchema = z
 		templateId: z
 			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "hono-api"])
 			.default("auto"),
+		plan: z.string().trim().min(1).max(4000).optional(),
 	})
 	.strict();
+
+export const projectPlanRequestSchema = z
+	.object({
+		prompt: z.string().trim().min(1).max(8000),
+	})
+	.strict();
+
+export const projectPlanResponseSchema = z.object({
+	plan: z.string().min(1),
+});
 
 export const deploymentEnvironmentSchema = z.enum(["preview", "production"]);
 
