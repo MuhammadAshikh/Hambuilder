@@ -2,7 +2,14 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { assertSafeProjectFilePath, InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import app from "../src/index";
-import { applyD1Migrations, insertD1Row, readD1TableRows, splitSqlStatements } from "../src/cloudflare/d1";
+import {
+	D1ReadOnlyError,
+	applyD1Migrations,
+	assertReadOnlySelect,
+	insertD1Row,
+	readD1TableRows,
+	splitSqlStatements,
+} from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 
@@ -91,6 +98,17 @@ describe("Platform Subsystems", () => {
 			"-- header; comment\nCREATE TABLE t (a TEXT DEFAULT 'x;y')",
 			"INSERT INTO t (a) VALUES ('p;q')",
 		]);
+	});
+
+	it("allows only a single read-only SELECT for the database assistant", () => {
+		expect(assertReadOnlySelect("SELECT * FROM tasks WHERE title = 'update me';")).toBe(
+			"SELECT * FROM tasks WHERE title = 'update me'",
+		);
+		expect(assertReadOnlySelect("WITH open AS (SELECT id FROM tasks) SELECT COUNT(*) FROM open")).toContain("WITH");
+		expect(() => assertReadOnlySelect("DELETE FROM tasks")).toThrow(D1ReadOnlyError);
+		expect(() => assertReadOnlySelect("SELECT 1; DROP TABLE tasks")).toThrow(D1ReadOnlyError);
+		expect(() => assertReadOnlySelect("WITH x AS (SELECT 1) DELETE FROM tasks")).toThrow(D1ReadOnlyError);
+		expect(() => assertReadOnlySelect("SELECT 1 -- ; \nPRAGMA table_info(tasks)")).toThrow(D1ReadOnlyError);
 	});
 
 	it("restores the database to its pre-migration bookmark when a migration statement fails", async () => {

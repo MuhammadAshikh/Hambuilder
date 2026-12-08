@@ -29,6 +29,8 @@ import {
 	projectDatabaseRowSchema,
 	projectDatabaseTableSchema,
 	projectBackendSchema,
+	projectDatabaseAskRequestSchema,
+	projectDatabaseAskResultSchema,
 	projectSqlRequestSchema,
 	projectSqlResultSchema,
 	sandboxBuildRequestSchema,
@@ -40,10 +42,12 @@ import { AuthConfigurationError, createAuth } from "./auth";
 import { aiBatchJob, auditLog, member, project, projectMember, usageRecord } from "./db/schema";
 import {
 	AiGenerationError,
+	answerDatabaseQuestion,
 	fetchAppCodeBatchResults,
 	generateAppCode,
 	generateAppCodeBatch,
 	generateStructuredAppChanges,
+	planDatabaseQuery,
 	retrieveAppCodeBatch,
 	submitAppCodeBatch,
 } from "./ai/anthropic";
@@ -65,7 +69,9 @@ import {
 	type CloudflareCredentials,
 	D1ProvisioningError,
 	applyD1Migrations,
+	assertReadOnlySelect,
 	deleteD1Row,
+	D1ReadOnlyError,
 	D1RowError,
 	ensureProjectDatabase,
 	executeD1Statement,
@@ -1536,6 +1542,62 @@ app.post("/api/projects/:projectId/database/query", requireSession, requireSameO
 			}),
 		);
 	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Answers a natural-language question from the preview database: Haiku plans one read-only SELECT
+// from the table schema, the query runs, and Haiku answers from the returned rows.
+app.post("/api/projects/:projectId/database/ask", requireSession, requireSameOrigin, async (context) => {
+	const parsed = projectDatabaseAskRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "A question is required." }), 400);
+	}
+	const apiKey = context.env.ANTHROPIC_API_KEY;
+	if (!apiKey) {
+		return context.json(apiErrorResponseSchema.parse({ error: "AI is not configured." }), 503);
+	}
+	const target = await resolvePreviewRowTarget(context, false);
+	if (target instanceof Response) return target;
+	try {
+		const tables = await listD1Tables(target.credentials, target.databaseId);
+		const schema = [];
+		for (const table of tables.slice(0, 20)) {
+			const detail = await readD1TableRows(target.credentials, target.databaseId, table.name);
+			if (detail) schema.push({ name: table.name, rowCount: table.rowCount, columns: detail.columns });
+		}
+		const plan = await planDatabaseQuery(apiKey, parsed.data.question, schema);
+		if (!plan.sql) {
+			return context.json(
+				projectDatabaseAskResultSchema.parse({
+					answer: plan.reason ?? "I could not find a query that answers this question.",
+					sql: null,
+					columns: [],
+					rows: [],
+				}),
+			);
+		}
+		let sql: string;
+		try {
+			sql = assertReadOnlySelect(plan.sql);
+		} catch (error) {
+			if (error instanceof D1ReadOnlyError) {
+				return context.json(
+					projectDatabaseAskResultSchema.parse({ answer: error.message, sql: null, columns: [], rows: [] }),
+				);
+			}
+			throw error;
+		}
+		const rows = await executeD1Statement(target.credentials, target.databaseId, sql);
+		const columns = rows[0] ? Object.keys(rows[0]) : [];
+		const answer = await answerDatabaseQuestion(apiKey, parsed.data.question, sql, columns, rows.slice(0, 50));
+		return context.json(
+			projectDatabaseAskResultSchema.parse({ answer, sql, columns, rows: rows.slice(0, 100) }),
+		);
+	} catch (error) {
+		if (error instanceof AiGenerationError) {
+			return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+		}
 		return handleSubsystemError(context, error);
 	}
 });

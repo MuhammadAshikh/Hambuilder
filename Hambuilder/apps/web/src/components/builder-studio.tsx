@@ -21,7 +21,7 @@ import {
 	Sparkles,
 } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { ProjectResponse } from "@hambuilder/shared-types";
+import type { ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
 import {
 	commitProjectRevision,
 	createProjectDatabaseRow,
@@ -36,6 +36,7 @@ import {
 	listProjectVersions,
 	provisionProjectDatabase,
 	restoreProjectVersion,
+	askProjectDatabase,
 	runProjectSql,
 	updateProjectDatabaseRow,
 } from "../lib/api";
@@ -216,6 +217,17 @@ export function BuilderStudio({
 		},
 	});
 
+	const [apiName, setApiName] = useState("");
+	const [chatMode, setChatMode] = useState<"build" | "ask">("build");
+	const [askAnswer, setAskAnswer] = useState<{ question: string; result: ProjectDatabaseAskResult } | null>(null);
+	const askMutation = useMutation({
+		mutationFn: (question: string) => askProjectDatabase(projectId, question),
+		onSuccess: (result, question) => {
+			setAskAnswer({ question, result });
+			setInput("");
+		},
+	});
+
 	const [selectedTable, setSelectedTable] = useState<string | null>(null);
 	const tableQuery = useQuery({
 		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable],
@@ -292,9 +304,23 @@ export function BuilderStudio({
 
 	function run() {
 		const trimmed = input.trim();
-		if (trimmed && !generate.isPending) {
+		if (!trimmed) return;
+		if (chatMode === "ask") {
+			if (!askMutation.isPending) askMutation.mutate(trimmed);
+			return;
+		}
+		if (!generate.isPending) {
 			generate.mutate(trimmed);
 		}
+	}
+
+	function addApi() {
+		const name = apiName.trim();
+		if (!name || generate.isPending) return;
+		generate.mutate(
+			`Add REST API routes in src/worker.ts for a "${name}" resource at /api/${name}: GET /api/${name}, POST /api/${name}, GET /api/${name}/:id, PATCH /api/${name}/:id, DELETE /api/${name}/:id, using c.env.DB. If no table for "${name}" exists yet, add migrations/NNNN_${name}.sql that creates it with an id primary key and sensible columns. Keep existing routes and UI working.`,
+		);
+		setApiName("");
 	}
 
 	const autoRanRef = useRef(false);
@@ -540,15 +566,6 @@ export function BuilderStudio({
 					<div className="min-h-0 flex-1 overflow-y-auto p-4">
 						{leftTab === "database" ? (
 							<div className="space-y-3">
-								<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3">
-									<div className="text-xs font-semibold text-zinc-200">Preview database (D1)</div>
-									<p className="mt-1 break-all text-xs text-zinc-400">
-										{database?.provisioned
-											? database.databaseName
-											: "Not provisioned yet. Each project gets its own D1 database."}
-									</p>
-								</div>
-
 								{databaseError && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 										{databaseError.message}
@@ -679,6 +696,28 @@ export function BuilderStudio({
 										<p className="text-[11px] text-zinc-500">
 											Routes declared in src/worker.ts. The frontend calls them with fetch(&quot;/api/…&quot;).
 										</p>
+										<form
+											className="flex gap-1.5"
+											onSubmit={(event) => {
+												event.preventDefault();
+												addApi();
+											}}
+										>
+											<input
+												aria-label="API resource name"
+												value={apiName}
+												onChange={(e) => setApiName(e.target.value)}
+												placeholder="resource name, e.g. tasks"
+												className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+											/>
+											<button
+												type="submit"
+												disabled={!apiName.trim() || generate.isPending || !currentVersionId}
+												className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+											>
+												Add API
+											</button>
+										</form>
 										{backendQuery.data && backendQuery.data.routes.length === 0 && (
 											<p className="text-xs text-zinc-500">No routes yet.</p>
 										)}
@@ -888,6 +927,45 @@ export function BuilderStudio({
 					</div>
 
 					<div className="border-t border-zinc-800 bg-zinc-950 p-3">
+						<div role="group" aria-label="Chat mode" className="mb-2 inline-flex rounded-lg border border-zinc-800 p-0.5">
+							{(["build", "ask"] as const).map((mode) => (
+								<button
+									key={mode}
+									type="button"
+									aria-pressed={chatMode === mode}
+									disabled={mode === "ask" && !database?.provisioned}
+									onClick={() => setChatMode(mode)}
+									title={mode === "ask" && !database?.provisioned ? "Provision the database first" : undefined}
+									className={`rounded-md px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 ${
+										chatMode === mode ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+									}`}
+								>
+									{mode === "build" ? "Build" : "Ask data"}
+								</button>
+							))}
+						</div>
+						{chatMode === "ask" && askMutation.isPending && (
+							<p className="mb-2 text-[11px] text-zinc-500">Querying the database…</p>
+						)}
+						{chatMode === "ask" && askMutation.error && (
+							<div role="alert" className="mb-2 rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+								{askMutation.error.message}
+							</div>
+						)}
+						{chatMode === "ask" && askAnswer && (
+							<div className="mb-2 max-h-72 space-y-2 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5">
+								<div className="text-[11px] text-zinc-500">Q: {askAnswer.question}</div>
+								<p className="whitespace-pre-wrap text-xs leading-5 text-zinc-100">{askAnswer.result.answer}</p>
+								{askAnswer.result.sql && (
+									<pre className="overflow-x-auto rounded-md bg-zinc-950 p-2 font-mono text-[10px] text-zinc-400">
+										{askAnswer.result.sql}
+									</pre>
+								)}
+								{askAnswer.result.rows.length > 0 && (
+									<DataGrid columns={askAnswer.result.columns} rows={askAnswer.result.rows} />
+								)}
+							</div>
+						)}
 						<div className="rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 focus-within:border-indigo-500">
 							<textarea
 								aria-label="App prompt"
@@ -895,19 +973,29 @@ export function BuilderStudio({
 								onChange={(e) => setInput(e.target.value)}
 								onKeyDown={handleKeyDown}
 								rows={3}
-								placeholder="Describe the app or feature change to generate (React, Tailwind, Hono, D1)…"
+								placeholder={
+									chatMode === "ask"
+										? "Ask about your data, e.g. how many tasks are done?"
+										: "Describe the app or feature change to generate (React, Tailwind, Hono, D1)…"
+								}
 								className="block w-full resize-none bg-transparent text-xs leading-5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
 							<div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
-								<span className="text-[11px] text-zinc-500">Ctrl+Enter to generate</span>
+								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"}</span>
 								<button
 									type="button"
-									disabled={!input.trim() || generate.isPending}
+									disabled={!input.trim() || (chatMode === "ask" ? askMutation.isPending : generate.isPending)}
 									onClick={run}
 									className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
 								>
 									<Send size={12} aria-hidden="true" />
-									{generate.isPending ? "Building…" : "Generate"}
+									{chatMode === "ask"
+										? askMutation.isPending
+											? "Asking…"
+											: "Ask"
+										: generate.isPending
+											? "Building…"
+											: "Generate"}
 								</button>
 							</div>
 						</div>

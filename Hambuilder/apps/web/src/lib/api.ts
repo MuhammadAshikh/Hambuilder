@@ -4,6 +4,7 @@ import {
 	organizationResponseSchema,
 	projectAiBatchResultsResponseSchema,
 	projectDeploymentSchema,
+	projectDatabaseAskResultSchema,
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
 	projectDatabaseRowResponseSchema,
@@ -17,6 +18,7 @@ import {
 	type OrganizationResponse,
 	type ProjectBackend,
 	type ProjectDatabase,
+	type ProjectDatabaseAskResult,
 	type ProjectDatabaseTable,
 	type ProjectDatabaseRow,
 	type ProjectDeployment,
@@ -254,6 +256,15 @@ export async function runProjectSql(projectId: string, sql: string): Promise<Pro
 		"Could not run the SQL.",
 	);
 	return projectSqlResultSchema.parse(body);
+}
+
+export async function askProjectDatabase(projectId: string, question: string): Promise<ProjectDatabaseAskResult> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/ask`,
+		{ method: "POST", body: JSON.stringify({ question }) },
+		"Could not answer from the database.",
+	);
+	return projectDatabaseAskResultSchema.parse(body);
 }
 
 function rowUrl(projectId: string, tableName: string, rowKey?: string): string {

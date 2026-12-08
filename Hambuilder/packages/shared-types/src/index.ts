@@ -293,6 +293,17 @@ export const projectSqlResultSchema = z.object({
 
 export type ProjectSqlResult = z.infer<typeof projectSqlResultSchema>;
 
+export const projectDatabaseAskRequestSchema = z.object({ question: z.string().trim().min(1).max(1000) }).strict();
+
+export const projectDatabaseAskResultSchema = z.object({
+	answer: z.string(),
+	sql: z.string().nullable(),
+	columns: z.array(z.string()),
+	rows: z.array(z.record(z.string(), z.unknown())),
+});
+
+export type ProjectDatabaseAskResult = z.infer<typeof projectDatabaseAskResultSchema>;
+
 export type ProjectDatabaseRow = z.infer<typeof projectDatabaseRowSchema>;
 
 export type DatabaseBackup = {

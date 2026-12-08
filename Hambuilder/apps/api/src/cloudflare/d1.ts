@@ -68,6 +68,28 @@ export function isTransactionControlStatement(statement: string): boolean {
 	return TRANSACTION_CONTROL_PATTERN.test(statement.replace(/--[^\n]*/g, "").trim());
 }
 
+export class D1ReadOnlyError extends Error {}
+
+const WRITE_KEYWORD_PATTERN = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|ANALYZE)\b|\bREPLACE\s+INTO\b/i;
+
+// Accepts exactly one SELECT (or WITH ... SELECT) statement. Keywords inside string literals are ignored.
+// This is a guard for model-written queries, not a full SQL parser.
+export function assertReadOnlySelect(sql: string): string {
+	const statements = splitSqlStatements(sql);
+	if (statements.length !== 1) {
+		throw new D1ReadOnlyError("Only a single SELECT statement is allowed.");
+	}
+	const scrubbed = statements[0]
+		.replace(/--[^\n]*/g, " ")
+		.replace(/'(?:[^']|'')*'/g, "''")
+		.replace(/"(?:[^"]|"")*"/g, '""')
+		.trim();
+	if (!/^(SELECT|WITH)\b/i.test(scrubbed) || WRITE_KEYWORD_PATTERN.test(scrubbed)) {
+		throw new D1ReadOnlyError("Only read-only SELECT queries are allowed.");
+	}
+	return statements[0];
+}
+
 // Splits migration SQL on statement-ending semicolons, ignoring semicolons inside
 // quoted strings, quoted identifiers, and line comments.
 export function splitSqlStatements(sql: string): string[] {

@@ -80,6 +80,90 @@ export async function generateAppCode(apiKey: string, prompt: string) {
 	return toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
 }
 
+async function completeText(apiKey: string, prompt: string): Promise<string> {
+	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+		method: "POST",
+		headers: anthropicHeaders(apiKey),
+		body: JSON.stringify(messageParams(prompt)),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+	});
+	assertOk(response);
+	const message = anthropicMessageSchema.parse(await response.json());
+	return message.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text ?? "")
+		.join("");
+}
+
+const databaseQueryPlanSchema = z.object({
+	sql: z.string().nullable(),
+	reason: z.string().nullable().optional(),
+});
+
+export type DatabaseSchemaSummary = { name: string; rowCount: number; columns: string[] };
+
+export function buildDatabaseQueryPrompt(question: string, tables: DatabaseSchemaSummary[]): string {
+	const schema = tables.length
+		? tables.map((table) => `- ${table.name} (${table.rowCount} rows): ${table.columns.join(", ")}`).join("\n")
+		: "(no tables)";
+	return [
+		"You translate a question about an SQLite database into one read-only query.",
+		"Tables:",
+		schema,
+		`Question: ${question}`,
+		'Reply with only a JSON object: {"sql": "<one SELECT or WITH statement, or null>", "reason": "<short reason when sql is null>"}.',
+		"Use only the tables and columns listed above. Never write INSERT, UPDATE, DELETE, or DDL. Limit results to 50 rows.",
+	].join("\n\n");
+}
+
+export function parseDatabaseQueryPlan(text: string): { sql: string | null; reason: string | null } {
+	const match = text.match(/\{[\s\S]*\}/);
+	if (!match) {
+		throw new AiGenerationError("The model did not return a query plan.");
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(match[0]);
+	} catch {
+		throw new AiGenerationError("The model returned an invalid query plan.");
+	}
+	const plan = databaseQueryPlanSchema.safeParse(parsed);
+	if (!plan.success) {
+		throw new AiGenerationError("The model returned an invalid query plan.");
+	}
+	return { sql: plan.data.sql, reason: plan.data.reason ?? null };
+}
+
+export function buildDatabaseAnswerPrompt(
+	question: string,
+	sql: string,
+	columns: string[],
+	rows: Record<string, unknown>[],
+): string {
+	return [
+		"Answer the user's question about their database using only the query result below.",
+		`Question: ${question}`,
+		`Query: ${sql}`,
+		`Columns: ${columns.join(", ") || "(none)"}`,
+		`Rows (JSON, ${rows.length} shown): ${JSON.stringify(rows)}`,
+		"Answer briefly in plain text. If the rows do not contain the answer, say so.",
+	].join("\n\n");
+}
+
+export async function planDatabaseQuery(apiKey: string, question: string, tables: DatabaseSchemaSummary[]) {
+	return parseDatabaseQueryPlan(await completeText(apiKey, buildDatabaseQueryPrompt(question, tables)));
+}
+
+export async function answerDatabaseQuestion(
+	apiKey: string,
+	question: string,
+	sql: string,
+	columns: string[],
+	rows: Record<string, unknown>[],
+): Promise<string> {
+	return (await completeText(apiKey, buildDatabaseAnswerPrompt(question, sql, columns, rows))).trim();
+}
+
 async function mapWithConcurrency<T, R>(
 	items: T[],
 	limit: number,
