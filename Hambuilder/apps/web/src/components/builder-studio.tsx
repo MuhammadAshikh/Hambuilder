@@ -45,13 +45,12 @@ import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } f
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
-type DatabaseSection = "overview" | "tables" | "sql" | "migrations" | "api";
+type DatabaseSection = "overview" | "tables" | "sql" | "api";
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "overview", label: "Overview" },
 	{ id: "tables", label: "Tables" },
 	{ id: "sql", label: "SQL editor" },
-	{ id: "migrations", label: "Migrations" },
 	{ id: "api", label: "API" },
 ];
 
@@ -74,6 +73,12 @@ async function answerPreviewApiRequest(
 	}
 
 	const [resource, rowKey] = segments;
+	if (resource === "auth" || resource === "files") {
+		return {
+			status: 501,
+			body: { error: `/api/${resource} runs in the deployed app only. Deploy the project to test sign-in and file storage.` },
+		};
+	}
 	const database = await getProjectDatabase(projectId);
 	const tableName = database.provisioned
 		? resolvePreviewTableName(resource, database.tables.map((table) => table.name))
@@ -670,24 +675,6 @@ export function BuilderStudio({
 												)}
 											</div>
 										)}
-									</div>
-								)}
-
-								{databaseSection === "migrations" && (
-									<div className="space-y-2">
-										<p className="text-[11px] text-zinc-500">
-											Migrations run in order on the preview database. Add a new file instead of editing an applied one.
-										</p>
-										{backendQuery.data && backendQuery.data.migrations.length === 0 && (
-											<p className="text-xs text-zinc-500">No migrations yet. Ask the builder for data and it adds migrations/*.sql.</p>
-										)}
-										<ul className="space-y-1">
-											{backendQuery.data?.migrations.map((path) => (
-												<li key={path} className="rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200">
-													{path}
-												</li>
-											))}
-										</ul>
 									</div>
 								)}
 
