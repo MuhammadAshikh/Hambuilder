@@ -26,7 +26,7 @@ type CloudflareEnvelope<T> = {
 	errors?: { message: string }[];
 };
 
-async function cloudflareRequest<T>(
+export async function cloudflareRequest<T>(
 	credentials: CloudflareCredentials,
 	path: string,
 	body?: unknown,

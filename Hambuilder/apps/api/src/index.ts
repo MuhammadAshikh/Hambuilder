@@ -29,6 +29,9 @@ import {
 	projectDatabaseRowSchema,
 	projectDatabaseTableSchema,
 	projectBackendSchema,
+	projectSecretListSchema,
+	projectSecretUpsertSchema,
+	projectStorageBucketSchema,
 	previewAuthRequestSchema,
 	previewAuthResponseSchema,
 	projectDatabaseAskRequestSchema,
@@ -68,6 +71,7 @@ import {
 	restoreDatabaseFromBackup,
 } from "./cloudflare/database-recovery";
 import { PreviewAuthError, runPreviewAuth } from "./cloudflare/preview-auth";
+import { ensureProjectBucket, findProjectBucket } from "./cloudflare/r2";
 import {
 	type CloudflareCredentials,
 	D1ProvisioningError,
@@ -93,6 +97,12 @@ import {
 	runSandboxBuild,
 } from "./sandbox/runner";
 import { recordAuditLog, recordUsage } from "./security/audit";
+import {
+	deleteProjectSecret,
+	listProjectSecrets,
+	saveProjectSecret,
+	SecretError,
+} from "./secrets/service";
 import {
 	StorageQuotaExceededError,
 	StorageUnavailableError,
@@ -910,6 +920,9 @@ function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) 
 	if (error instanceof AiGenerationError || error instanceof DeploymentFailedError || error instanceof D1ProvisioningError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
 	}
+	if (error instanceof SecretError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), error.status);
+	}
 	if (error instanceof DatabaseRecoveryError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 404);
 	}
@@ -1345,6 +1358,7 @@ app.post(
 				userId: context.get("userId"),
 				environment: body.environment,
 				versionId: body.versionId,
+				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
 			});
 			await recordUsage(db, {
 				organizationId: access.project.organizationId,
@@ -1399,6 +1413,7 @@ app.post(
 				userId: context.get("userId"),
 				targetDeploymentId: body.targetDeploymentId,
 				restoreDatabase: body.restoreDatabase,
+				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
 			});
 			await recordAuditLog(db, {
 				organizationId: access.project.organizationId,
@@ -1506,6 +1521,10 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 				}))
 			: [];
 		const hasRoute = (prefix: string) => routes.some((route) => route.path.startsWith(prefix));
+		const storageBucket = await findProjectBucket(drizzle(context.env.DB), {
+			projectId,
+			environment: "preview",
+		});
 		return context.json(
 			projectBackendSchema.parse({
 				hasBackend: Boolean(worker),
@@ -1513,6 +1532,7 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 					auth: hasRoute("/api/auth/"),
 					storage: hasRoute("/api/files"),
 				},
+				storageBucket,
 				migrations: files
 					.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
 					.map((f) => f.path),
@@ -1523,6 +1543,120 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 		return handleSubsystemError(context, error);
 	}
 });
+
+// Secret values are write-only: responses carry names and timestamps, never the stored value.
+app.get("/api/projects/:projectId/secrets", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const secrets = await listProjectSecrets(drizzle(context.env.DB), projectId);
+		return context.json(projectSecretListSchema.parse({ secrets }));
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.put(
+	"/api/projects/:projectId/secrets/:name",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", projectSecretUpsertSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Secret management is forbidden." }), 403);
+		}
+		const name = context.req.param("name");
+		const body = context.req.valid("json");
+		try {
+			const db = drizzle(context.env.DB);
+			const secret = await saveProjectSecret(db, context.env.SECRETS_ENCRYPTION_KEY, {
+				projectId,
+				name,
+				value: body.value,
+			});
+			await recordAuditLog(db, {
+				organizationId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				action: "secret.save",
+				resourceType: "project_secret",
+				resourceId: name,
+				ipAddress: context.req.header("cf-connecting-ip"),
+			});
+			return context.json(secret);
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
+
+app.delete("/api/projects/:projectId/secrets/:name", requireSession, requireSameOrigin, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (access.role !== "owner" && access.role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Secret management is forbidden." }), 403);
+	}
+	const name = context.req.param("name");
+	try {
+		const db = drizzle(context.env.DB);
+		const deleted = await deleteProjectSecret(db, projectId, name);
+		if (!deleted) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Secret not found." }), 404);
+		}
+		await recordAuditLog(db, {
+			organizationId: access.project.organizationId,
+			projectId,
+			userId: context.get("userId"),
+			action: "secret.delete",
+			resourceType: "project_secret",
+			resourceId: name,
+			ipAddress: context.req.header("cf-connecting-ip"),
+		});
+		return context.body(null, 204);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Creates the project's preview R2 bucket ahead of the first deploy. Deploys also create it on demand.
+app.post(
+	"/api/projects/:projectId/storage/provision",
+	requireSession,
+	requireSameOrigin,
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Storage provisioning is forbidden." }), 403);
+		}
+		try {
+			const bucketName = await ensureProjectBucket(drizzle(context.env.DB), requireCloudflareCredentials(context.env), {
+				projectId,
+				projectSlug: access.project.slug,
+				environment: "preview",
+			});
+			return context.json(projectStorageBucketSchema.parse({ bucketName }));
+		} catch (error) {
+			return handleSubsystemError(context, error);
+		}
+	},
+);
 
 // Signs users up, in, and out against the preview database, using the same rules as the deployed
 // worker. The preview bridge keeps the returned token and sends it back with each request.

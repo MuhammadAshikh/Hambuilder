@@ -20,7 +20,7 @@ import {
 	Smartphone,
 	Sparkles,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
 import {
 	ApiError,
@@ -35,11 +35,15 @@ import {
 	getProjectDatabaseRow,
 	getProjectDatabaseTable,
 	listProjectVersions,
+	listProjectSecrets,
 	provisionProjectDatabase,
+	provisionProjectStorage,
 	restoreProjectVersion,
 	askProjectDatabase,
+	deleteProjectSecret,
 	runPreviewAuth,
 	runProjectSql,
+	saveProjectSecret,
 	updateProjectDatabaseRow,
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
@@ -47,13 +51,13 @@ import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } f
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
-type DatabaseSection = "overview" | "tables" | "sql" | "api" | "auth" | "storage";
+type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "overview", label: "Overview" },
 	{ id: "tables", label: "Tables" },
 	{ id: "sql", label: "SQL editor" },
-	{ id: "api", label: "API" },
+	{ id: "secret", label: "Secret" },
 	{ id: "auth", label: "Auth" },
 	{ id: "storage", label: "Storage" },
 ];
@@ -207,6 +211,7 @@ function FeatureStatusPanel({
 	snippet,
 	missingHint,
 	previewNote,
+	footer,
 }: {
 	title: string;
 	enabled: boolean;
@@ -217,6 +222,7 @@ function FeatureStatusPanel({
 	snippet: string;
 	missingHint: string;
 	previewNote: string;
+	footer?: ReactNode;
 }) {
 	if (!enabled) {
 		return <p className="text-xs text-zinc-500">{missingHint}</p>;
@@ -247,6 +253,7 @@ function FeatureStatusPanel({
 			</ul>
 			<div className="text-xs font-semibold text-zinc-300">Connect from the frontend</div>
 			<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">{snippet}</pre>
+			{footer}
 			<p className="text-[11px] text-zinc-500">{previewNote}</p>
 		</div>
 	);
@@ -321,7 +328,30 @@ export function BuilderStudio({
 		},
 	});
 
-	const [apiName, setApiName] = useState("");
+	const [secretName, setSecretName] = useState("");
+	const [secretValue, setSecretValue] = useState("");
+	const secretsQuery = useQuery({
+		queryKey: ["project-secrets", projectId],
+		queryFn: () => listProjectSecrets(projectId),
+		enabled: Boolean(projectId),
+	});
+	const saveSecretMutation = useMutation({
+		mutationFn: () => saveProjectSecret(projectId, secretName.trim(), secretValue),
+		onSuccess: () => {
+			setSecretName("");
+			setSecretValue("");
+			void queryClient.invalidateQueries({ queryKey: ["project-secrets", projectId] });
+		},
+	});
+	const deleteSecretMutation = useMutation({
+		mutationFn: (name: string) => deleteProjectSecret(projectId, name),
+		onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["project-secrets", projectId] }),
+	});
+	const provisionStorageMutation = useMutation({
+		mutationFn: () => provisionProjectStorage(projectId),
+		onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["project-backend", projectId] }),
+	});
+
 	const [chatMode, setChatMode] = useState<"build" | "ask">("build");
 	const [askAnswer, setAskAnswer] = useState<{ question: string; result: ProjectDatabaseAskResult } | null>(null);
 	const askMutation = useMutation({
@@ -416,15 +446,6 @@ export function BuilderStudio({
 		if (!generate.isPending) {
 			generate.mutate(trimmed);
 		}
-	}
-
-	function addApi() {
-		const name = apiName.trim();
-		if (!name || generate.isPending) return;
-		generate.mutate(
-			`Add REST API routes in src/worker.ts for a "${name}" resource at /api/${name}: GET /api/${name}, POST /api/${name}, GET /api/${name}/:id, PATCH /api/${name}/:id, DELETE /api/${name}/:id, using c.env.DB. If no table for "${name}" exists yet, add migrations/NNNN_${name}.sql that creates it with an id primary key and sensible columns. Keep existing routes and UI working.`,
-		);
-		setApiName("");
 	}
 
 	const autoRanRef = useRef(false);
@@ -777,47 +798,81 @@ export function BuilderStudio({
 									</div>
 								)}
 
-								{databaseSection === "api" && (
+								{databaseSection === "secret" && (
 									<div className="space-y-2">
 										<p className="text-[11px] text-zinc-500">
-											Routes declared in src/worker.ts. The frontend calls them with fetch(&quot;/api/…&quot;).
+											Values are encrypted and bound to the Worker on each deploy. Read one in src/worker.ts as c.env.NAME. The preview cannot read secret values.
 										</p>
+										{backendQuery.data && !backendQuery.data.hasBackend && (
+											<p className="text-xs text-zinc-500">This is a static site with no Worker, so secrets are not used.</p>
+										)}
 										<form
-											className="flex gap-1.5"
+											className="space-y-1.5"
 											onSubmit={(event) => {
 												event.preventDefault();
-												addApi();
+												if (secretName.trim() && secretValue && !saveSecretMutation.isPending) {
+													saveSecretMutation.mutate();
+												}
 											}}
 										>
-											<input
-												aria-label="API resource name"
-												value={apiName}
-												onChange={(e) => setApiName(e.target.value)}
-												placeholder="resource name, e.g. tasks"
-												className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
-											/>
+											<div className="flex gap-1.5">
+												<input
+													aria-label="Secret name"
+													value={secretName}
+													onChange={(e) => setSecretName(e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_"))}
+													placeholder="NAME, e.g. STRIPE_SECRET_KEY"
+													className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+												/>
+												<input
+													aria-label="Secret value"
+													type="password"
+													autoComplete="new-password"
+													value={secretValue}
+													onChange={(e) => setSecretValue(e.target.value)}
+													placeholder="value"
+													className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+												/>
+											</div>
 											<button
 												type="submit"
-												disabled={!apiName.trim() || generate.isPending || !currentVersionId}
+												disabled={!secretName.trim() || !secretValue || saveSecretMutation.isPending}
 												className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
 											>
-												Add API
+												{saveSecretMutation.isPending ? "Saving…" : "Save secret"}
 											</button>
 										</form>
-										{backendQuery.data && backendQuery.data.routes.length === 0 && (
-											<p className="text-xs text-zinc-500">No routes yet.</p>
+										{saveSecretMutation.error && (
+											<p className="text-xs text-red-300">{saveSecretMutation.error.message}</p>
+										)}
+										{deleteSecretMutation.error && (
+											<p className="text-xs text-red-300">{deleteSecretMutation.error.message}</p>
+										)}
+										{secretsQuery.data && secretsQuery.data.length === 0 && (
+											<p className="text-xs text-zinc-500">No secrets yet. Saved values apply on the next deploy.</p>
 										)}
 										<ul className="space-y-1">
-											{backendQuery.data?.routes.map((route) => (
+											{secretsQuery.data?.map((secret) => (
 												<li
-													key={`${route.method} ${route.path}`}
-													className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-[11px]"
+													key={secret.name}
+													className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5"
 												>
-													<span className="w-12 shrink-0 font-semibold text-emerald-300">{route.method}</span>
-													<span className="break-all text-zinc-200">{route.path}</span>
+													<span className="min-w-0 flex-1 break-all font-mono text-[11px] text-zinc-200">{secret.name}</span>
+													<span className="shrink-0 text-[10px] text-zinc-500">
+														Updated {new Date(secret.updatedAt).toLocaleString()}
+													</span>
+													<button
+														type="button"
+														onClick={() => deleteSecretMutation.mutate(secret.name)}
+														disabled={deleteSecretMutation.isPending}
+														className="shrink-0 rounded-md border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-red-500 hover:text-red-300 disabled:opacity-40"
+													>
+														Delete
+													</button>
 												</li>
 											))}
 										</ul>
+										<div className="text-xs font-semibold text-zinc-300">Read it on the server</div>
+										<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">{`const key = c.env.STRIPE_SECRET_KEY;`}</pre>
 									</div>
 								)}
 
@@ -846,6 +901,28 @@ export function BuilderStudio({
 										snippet={`const form = new FormData();\nform.append("file", file);\nawait fetch("/api/files", { method: "POST", body: form });`}
 										missingHint="Storage is not in this app yet. Ask the builder to add file uploads, for example: add file storage."
 										previewNote="File uploads run only in the deployed app. The preview answers /api/files with a notice."
+										footer={
+											<div className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5">
+												<span className="text-[10px] uppercase text-zinc-500">Bucket</span>
+												{backendQuery.data?.storageBucket ? (
+													<span className="min-w-0 flex-1 break-all font-mono text-[11px] text-zinc-200">
+														{backendQuery.data.storageBucket}
+													</span>
+												) : (
+													<>
+														<span className="min-w-0 flex-1 text-xs text-zinc-500">Not created yet</span>
+														<button
+															type="button"
+															onClick={() => provisionStorageMutation.mutate()}
+															disabled={provisionStorageMutation.isPending}
+															className="shrink-0 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+														>
+															{provisionStorageMutation.isPending ? "Creating…" : "Create bucket"}
+														</button>
+													</>
+												)}
+											</div>
+										}
 									/>
 								)}
 

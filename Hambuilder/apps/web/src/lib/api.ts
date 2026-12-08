@@ -9,6 +9,9 @@ import {
 	projectDatabaseTableSchema,
 	projectDatabaseRowResponseSchema,
 	projectBackendSchema,
+	projectSecretListSchema,
+	projectSecretSchema,
+	projectStorageBucketSchema,
 	previewAuthResponseSchema,
 	type PreviewAuthRequest,
 	type PreviewAuthResponse,
@@ -27,6 +30,7 @@ import {
 	type ProjectDeployment,
 	type ProjectFileMeta,
 	type ProjectResponse,
+	type ProjectSecret,
 	type ProjectSqlResult,
 	type ProjectVersion,
 	type StackSelection,
@@ -250,6 +254,41 @@ export async function getProjectBackend(projectId: string): Promise<ProjectBacke
 		"Could not load the project backend.",
 	);
 	return projectBackendSchema.parse(body);
+}
+
+export async function listProjectSecrets(projectId: string): Promise<ProjectSecret[]> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/secrets`,
+		{ method: "GET" },
+		"Could not load the secrets.",
+	);
+	return projectSecretListSchema.parse(body).secrets;
+}
+
+export async function saveProjectSecret(projectId: string, name: string, value: string): Promise<ProjectSecret> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
+		{ method: "PUT", body: JSON.stringify({ value }) },
+		"Could not save the secret.",
+	);
+	return projectSecretSchema.parse(body);
+}
+
+export async function deleteProjectSecret(projectId: string, name: string): Promise<void> {
+	await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(name)}`,
+		{ method: "DELETE" },
+		"Could not delete the secret.",
+	);
+}
+
+export async function provisionProjectStorage(projectId: string): Promise<{ bucketName: string }> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/storage/provision`,
+		{ method: "POST" },
+		"Could not create the storage bucket.",
+	);
+	return projectStorageBucketSchema.parse(body);
 }
 
 export async function runProjectSql(projectId: string, sql: string): Promise<ProjectSqlResult> {

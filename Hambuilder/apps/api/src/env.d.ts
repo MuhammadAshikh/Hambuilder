@@ -9,4 +9,5 @@ interface Env {
 	SANDBOX?: DurableObjectNamespace;
 	CLOUDFLARE_API_TOKEN?: string;
 	CLOUDFLARE_ACCOUNT_ID?: string;
+	SECRETS_ENCRYPTION_KEY?: string;
 }

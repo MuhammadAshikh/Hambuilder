@@ -8,7 +8,9 @@ import {
 	getD1Bookmark,
 	restoreD1Bookmark,
 } from "../cloudflare/d1";
+import { ensureProjectBucket } from "../cloudflare/r2";
 import { projectDeployment, projectResource } from "../db/schema";
+import { loadSecretBindings } from "../secrets/service";
 import { exportProjectBundle } from "../vcs/service";
 
 type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
@@ -73,21 +75,25 @@ export function resolveDeploymentPlan(files: { path: string; content: string }[]
 	);
 }
 
+// Worker bindings replace the whole set on every upload, so callers must pass every binding.
+type WorkerBinding =
+	| { type: "d1"; name: string; id: string }
+	| { type: "r2_bucket"; name: string; bucket_name: string }
+	| { type: "secret_text"; name: string; text: string };
+
 async function uploadWorkerToCloudflare(input: {
 	accountId: string;
 	apiToken: string;
 	workerName: string;
 	workerModuleContent: string;
-	d1DatabaseId?: string;
+	bindings: WorkerBinding[];
 }): Promise<{ id: string; url: string }> {
 	const form = new FormData();
 	const metadata = {
 		main_module: "worker.js",
 		compatibility_date: "2026-12-02",
 		compatibility_flags: ["nodejs_compat"],
-		bindings: input.d1DatabaseId
-			? [{ type: "d1", name: "DB", id: input.d1DatabaseId }]
-			: [],
+		bindings: input.bindings,
 	};
 	form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
 	form.append(
@@ -196,6 +202,7 @@ export async function deployProjectVersion(
 		environment: "preview" | "production";
 		versionId?: string;
 		restoreDatabaseBookmark?: string;
+		secretsKey?: string;
 	},
 ): Promise<ProjectDeployment> {
 	if (!input.accountId || !input.apiToken) {
@@ -239,8 +246,11 @@ export async function deployProjectVersion(
 				...credentials,
 				workerName,
 				workerModuleContent: buildStaticSiteScript(plan.html),
+				bindings: [],
 			});
 		} else {
+			// Secrets are decrypted before any resource changes, so a missing or wrong key fails cleanly.
+			const secretBindings = await loadSecretBindings(db, input.secretsKey, input.projectId);
 			// The database and migrations are prepared before the upload. If the upload fails, the
 			// database is restored so the currently live Worker keeps matching its schema.
 			const database = await ensureProjectDatabase(db, credentials, {
@@ -248,6 +258,16 @@ export async function deployProjectVersion(
 				projectSlug: input.projectSlug,
 				environment: input.environment,
 			});
+			const bindings: WorkerBinding[] = [{ type: "d1", name: "DB", id: database.databaseId }];
+			if (/\benv\.STORAGE\b/.test(plan.script)) {
+				const bucketName = await ensureProjectBucket(db, credentials, {
+					projectId: input.projectId,
+					projectSlug: input.projectSlug,
+					environment: input.environment,
+				});
+				bindings.push({ type: "r2_bucket", name: "STORAGE", bucket_name: bucketName });
+			}
+			bindings.push(...secretBindings);
 			const prepared = await prepareWorkerDatabase(
 				credentials,
 				database.databaseId,
@@ -259,7 +279,7 @@ export async function deployProjectVersion(
 					...credentials,
 					workerName,
 					workerModuleContent: plan.script,
-					d1DatabaseId: database.databaseId,
+					bindings,
 				});
 			} catch (uploadError) {
 				if (prepared.changed) {
@@ -346,6 +366,7 @@ export async function rollbackDeployment(
 		userId: string;
 		targetDeploymentId: string;
 		restoreDatabase?: boolean;
+		secretsKey?: string;
 	},
 ): Promise<ProjectDeployment> {
 	const [target] = await db
@@ -380,5 +401,6 @@ export async function rollbackDeployment(
 		environment: target.environment,
 		versionId: target.versionId,
 		restoreDatabaseBookmark: input.restoreDatabase ? (target.dbBookmark ?? undefined) : undefined,
+		secretsKey: input.secretsKey,
 	});
 }

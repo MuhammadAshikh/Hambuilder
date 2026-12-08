@@ -5,3 +5,4 @@
 # ANTHROPIC_API_KEY enables app generation with claude-haiku-5-5. Keep it server-side only.
 EMAIL_FROM="no-reply@hamshake.com"
 # ANTHROPIC_API_KEY="your-anthropic-api-key"
+# SECRETS_ENCRYPTION_KEY encrypts project secrets at rest. Generate with: openssl rand -base64 32

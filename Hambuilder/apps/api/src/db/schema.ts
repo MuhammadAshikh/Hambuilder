@@ -323,6 +323,23 @@ export const projectResource = sqliteTable(
 	(table) => [index("project_resource_project_id_idx").on(table.projectId)],
 );
 
+// Values are AES-GCM encrypted; the key lives in the SECRETS_ENCRYPTION_KEY Worker secret.
+export const projectSecret = sqliteTable(
+	"project_secret",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		name: text("name").notNull(),
+		ciphertext: text("ciphertext").notNull(),
+		iv: text("iv").notNull(),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [uniqueIndex("project_secret_project_name_idx").on(table.projectId, table.name)],
+);
+
 export const usageRecord = sqliteTable(
 	"usage_record",
 	{

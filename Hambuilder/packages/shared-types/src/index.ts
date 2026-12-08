@@ -280,9 +280,27 @@ export const projectBackendSchema = z.object({
 	features: z.object({ auth: z.boolean(), storage: z.boolean() }),
 	migrations: z.array(z.string()),
 	routes: z.array(z.object({ method: z.string(), path: z.string() })),
+	storageBucket: z.string().nullable(),
 });
 
 export type ProjectBackend = z.infer<typeof projectBackendSchema>;
+
+export const projectSecretNamePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+export const projectSecretSchema = z.object({
+	name: z.string(),
+	updatedAt: z.string(),
+});
+
+export const projectSecretListSchema = z.object({ secrets: z.array(projectSecretSchema) });
+
+export const projectSecretUpsertSchema = z
+	.object({ value: z.string().min(1).max(4096) })
+	.strict();
+
+export type ProjectSecret = z.infer<typeof projectSecretSchema>;
+
+export const projectStorageBucketSchema = z.object({ bucketName: z.string() });
 
 export const previewAuthRequestSchema = z
 	.object({
