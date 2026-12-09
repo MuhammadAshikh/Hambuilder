@@ -4,6 +4,7 @@ import { z } from "zod";
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
 const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 const MAX_OUTPUT_TOKENS = 32000;
+const MAX_GENERATION_CONTINUATIONS = 2;
 
 const anthropicMessageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
@@ -357,10 +358,7 @@ async function readStructuredStream(
 	buffer += decoder.decode();
 	if (buffer.trim()) handleFrame(buffer);
 
-	if (finishReason === "max_tokens") {
-		throw new AiGenerationError("AI response was too long to finish. Try a smaller change.");
-	}
-	return text;
+	return { text, finishReason };
 }
 
 export async function generateStructuredAppChanges(
@@ -378,15 +376,17 @@ export async function generateStructuredAppChanges(
 		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
-			"Generate clean React + TypeScript (TSX) + Tailwind CSS components in src/App.tsx (and Hono TypeScript routes in src/worker.ts or src/index.ts when backend is needed).",
-			"Build complete, polished full-stack products by default, not basic demos. Use a clear information hierarchy, responsive layouts for mobile and desktop, consistent spacing and typography, visible focus and hover states, skeleton loaders while data loads, helpful empty states, and specific error messages. Use Tailwind utility classes only.",
-			"Authentication is email and password with HttpOnly session cookies. The fullstack template already provides POST /api/auth/signup, POST /api/auth/login, POST /api/auth/logout and GET /api/auth/me, plus users, sessions and files tables. Reuse them and never store tokens in localStorage or sessionStorage. Send credentials with the default fetch behavior.",
-			"File storage uses the Worker's R2 bucket, bound as c.env.STORAGE. Upload with POST /api/files as multipart form data in a field named file, list with GET /api/files, download with GET /api/files/:id, and delete with DELETE /api/files/:id. Keep the existing 5 MB limit and MIME allowlist, and serve downloads as attachments.",
-			"src/App.tsx must have a default export, must not contain import statements, and may use only the hooks useState, useEffect, useMemo, useRef and useCallback. The live preview runs it directly in the browser, so do not add other React APIs, npm packages or CSS imports to it.",
+		"Build a complete, polished product around the user's actual use case, not a generic dashboard or static mockup. Implement the main user journey end to end with working controls, realistic seeded content where appropriate, and useful loading, empty, success, and error states.",
+		"Use product-specific visual direction: a deliberate color palette, readable type hierarchy, consistent spacing, restrained shadows, clear navigation, and responsive layouts that feel designed for this product. Make primary actions obvious, provide hover/focus/disabled states, use accessible labels and semantic HTML, and avoid emoji as interface icons.",
+		"Keep implementation concise and cohesive. Reuse existing project patterns, avoid duplicate components and speculative features, and keep each output focused on files needed for this request. Do not omit functional details merely to save tokens.",
+		"Generate React + TypeScript (TSX) in src/App.tsx and backend routes in src/worker.ts or src/index.ts when needed.",
+		"src/App.tsx must have a default export, must not contain import statements, and may use only the hooks useState, useEffect, useMemo, useRef and useCallback. The live preview runs it directly in the browser; do not rely on imported components, npm packages, or CSS imports in that file.",
+		"Authentication is email and password with HttpOnly session cookies. The fullstack template provides POST /api/auth/signup, POST /api/auth/login, POST /api/auth/logout and GET /api/auth/me, plus users, sessions and files tables. Reuse these routes and never store tokens in localStorage or sessionStorage. Send credentials with default fetch behavior.",
+		"File storage uses the app's storage binding. Upload with POST /api/files as multipart form data in a field named file, list with GET /api/files, download with GET /api/files/:id, and delete with DELETE /api/files/:id. Keep the existing 5 MB limit and MIME allowlist, and serve downloads as attachments.",
 		"Backend data uses the project's own D1 database, bound as c.env.DB in the Hono worker. Put schema changes in new migrations/NNNN_name.sql files and never edit an existing migration. The fullstack template already creates an items table with seed rows and CRUD routes at /api/items; extend items with new columns in a new migration and reuse its routes rather than recreating them.",
 		"Use this REST convention for backend routes so the preview and the deployed app behave the same: GET /api/health returns {\"status\":\"ok\"}; each table <name> is served at GET and POST /api/<name> and at GET, PATCH and DELETE /api/<name>/:id, where :id is the table's primary key. Use the table name exactly as created in the migration. Row bodies and responses are JSON objects, and list responses are JSON arrays.",
 		"When the app shows data from its database, put seed INSERT statements in the first migration so the first build has rows to display.",
-		"Frontend lists must load from GET /api/<name> inside a useEffect on mount, never from hard-coded arrays. Include loading and error states. Do not put query strings in fetch URLs.",
+		"Frontend lists backed by a database must load from GET /api/<name> in useEffect, never from hard-coded arrays. Include loading and error states. Do not put query strings in fetch URLs.",
 		"When the user asks to connect, wire, or secure the database or an external service, do it server-side only: reach D1 through c.env.DB in src/worker.ts with .bind() parameters, validate request bodies with zod, require a signed-in user on writes and scope rows to their owner, and keep third-party keys out of frontend code, migrations, and source files. Finish the summary by telling the user to add each key in the Cloud Secret section, under the exact name the code reads.",
 		"Never put secrets, API keys, or passwords in source files. Read each one as c.env.NAME in src/worker.ts. The Cloud Secret section binds it to the Worker on the next deploy, so the preview cannot read it.",
 		"Do NOT replace index.html with a standalone HTML-only app when building a React/Vite template.",
@@ -396,30 +396,54 @@ export async function generateStructuredAppChanges(
 	].join("\n");
 
 	try {
-		const response = await fetch(ANTHROPIC_MESSAGES_URL, {
-			method: "POST",
-			headers: anthropicHeaders(apiKey),
-			body: JSON.stringify({
-				model: ANTHROPIC_MODEL,
-				max_tokens: MAX_OUTPUT_TOKENS,
-				system: systemPrompt,
-				messages: [{ role: "user", content: input.prompt }],
-				stream: true,
-			}),
-			signal: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
-		});
-		assertOk(response);
-		const text = await readStructuredStream(response, input.onFile, () => {
-			if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-		});
-		const result = parseStructuredOutput(text);
+		const messages: { role: "user" | "assistant"; content: string }[] = [
+			{ role: "user", content: input.prompt },
+		];
+		let output = "";
+		let continuationCount = 0;
+		for (;;) {
+			const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+				method: "POST",
+				headers: anthropicHeaders(apiKey),
+				body: JSON.stringify({
+					model: ANTHROPIC_MODEL,
+					max_tokens: MAX_OUTPUT_TOKENS,
+					system: systemPrompt,
+					messages,
+					stream: true,
+				}),
+				signal: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
+			});
+			assertOk(response);
+			const completion = await readStructuredStream(response, input.onFile, () => {
+				if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+			});
+			output += completion.text;
+			if (completion.finishReason !== "max_tokens") break;
+			if (continuationCount >= MAX_GENERATION_CONTINUATIONS) {
+				throw new AiGenerationError(
+					"Your app needs more output than can fit in one build. Build the core app first, then request the remaining features.",
+				);
+			}
+			messages.push(
+				{ role: "assistant", content: completion.text },
+				{
+					role: "user",
+					content:
+						"Continue the same JSON response exactly where it stopped. Do not repeat prior text, add markdown, or explain. Finish all remaining file contents and close the JSON object.",
+				},
+			);
+			continuationCount++;
+		}
+		const result = parseStructuredOutput(output);
 		console.info(
 			JSON.stringify({
 				event: "ai_generation_completed",
 				model: ANTHROPIC_MODEL,
 				durationMs: Date.now() - startedAt,
 				firstTokenMs,
-				outputChars: text.length,
+				outputChars: output.length,
+				continuations: continuationCount,
 			}),
 		);
 		return result;

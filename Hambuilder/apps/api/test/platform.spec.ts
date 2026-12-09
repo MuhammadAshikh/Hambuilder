@@ -267,6 +267,46 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
+	it("continues structured output when the model reaches its output-token limit", async () => {
+		const responseFor = (text: string, stopReason: string) =>
+			new Response(
+				[
+					`event: content_block_delta\ndata: ${JSON.stringify({
+						type: "content_block_delta",
+						delta: { type: "text_delta", text },
+					})}\n\n`,
+					`event: message_delta\ndata: ${JSON.stringify({
+						type: "message_delta",
+						delta: { stop_reason: stopReason },
+					})}\n\n`,
+				].join(""),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		const firstPart = '{"summary":"Finished app","upsertFiles":[],"deletePaths":[';
+		const secondPart = "]}";
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(responseFor(firstPart, "max_tokens"))
+			.mockResolvedValueOnce(responseFor(secondPart, "end_turn"));
+
+		try {
+			const result = await generateStructuredAppChanges("test-key", {
+				prompt: "Build a simple app",
+				templateName: "test",
+				existingPaths: [],
+			});
+			const continuationRequest = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as {
+				messages: { role: string; content: string }[];
+			};
+			expect(result.summary).toBe("Finished app");
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(continuationRequest.messages.at(-2)).toEqual({ role: "assistant", content: firstPart });
+			expect(continuationRequest.messages.at(-1)?.content).toContain("Continue the same JSON response");
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("turns model timeouts and connection failures into actionable generation errors", async () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch");
 		try {
