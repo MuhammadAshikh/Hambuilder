@@ -20,6 +20,7 @@ export class AiGenerationError extends Error {
 const ANTHROPIC_BATCHES_URL = "https://api.anthropic.com/v1/messages/batches";
 const SYNC_BATCH_CONCURRENCY = 3;
 const REQUEST_TIMEOUT_MS = 120_000;
+const APP_GENERATION_TIMEOUT_MS = 300_000;
 
 const anthropicBatchSchema = z.object({
 	id: z.string().min(1),
@@ -405,7 +406,7 @@ export async function generateStructuredAppChanges(
 				messages: [{ role: "user", content: input.prompt }],
 				stream: true,
 			}),
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			signal: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
 		});
 		assertOk(response);
 		const text = await readStructuredStream(response, input.onFile, () => {
@@ -423,6 +424,14 @@ export async function generateStructuredAppChanges(
 		);
 		return result;
 	} catch (error) {
+		const publicError =
+			error instanceof AiGenerationError
+				? error
+				: error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name)
+					? new AiGenerationError("The AI service timed out before it could finish. Try a shorter prompt and retry.")
+					: error instanceof TypeError
+						? new AiGenerationError("Could not connect to the AI service. Check the connection and try again.")
+						: new AiGenerationError("The AI service returned an unexpected response. Please retry.");
 		console.error(
 			JSON.stringify({
 				event: "ai_generation_failed",
@@ -430,9 +439,10 @@ export async function generateStructuredAppChanges(
 				durationMs: Date.now() - startedAt,
 				firstTokenMs,
 				errorName: error instanceof Error ? error.name : "UnknownError",
+				errorMessage: error instanceof Error ? error.message.slice(0, 300) : "Unknown error",
 			}),
 		);
-		throw error;
+		throw publicError;
 	}
 }
 

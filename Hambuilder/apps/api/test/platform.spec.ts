@@ -267,6 +267,31 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
+	it("turns model timeouts and connection failures into actionable generation errors", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch");
+		try {
+			fetchMock.mockRejectedValueOnce(new DOMException("Request timed out", "TimeoutError"));
+			await expect(
+				generateStructuredAppChanges("test-key", {
+					prompt: "Build a simple app",
+					templateName: "test",
+					existingPaths: [],
+				}),
+			).rejects.toThrow("AI service timed out");
+
+			fetchMock.mockRejectedValueOnce(new TypeError("fetch failed"));
+			await expect(
+				generateStructuredAppChanges("test-key", {
+					prompt: "Build a simple app",
+					templateName: "test",
+					existingPaths: [],
+				}),
+			).rejects.toThrow("Could not connect to the AI service");
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("supports template init, targeted revisions, deduplication, diff, non-destructive restore, and export", async () => {
 		const { cookie, projectId } = await createUserWithProject();
 

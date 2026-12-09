@@ -1178,29 +1178,31 @@ async function runProjectGeneration(
 	onFile?: (path: string) => void,
 	onProgress?: (stage: string) => void,
 ): Promise<Response> {
-	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
-	if (!access) {
-		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
-	}
-	if (access.role !== "owner" && access.role !== "editor") {
-		return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
-	}
-	const apiKey = context.env.ANTHROPIC_API_KEY;
-	if (!apiKey) {
-		return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
-	}
-
-	const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
-	const stack = selectStackForPrompt(prompt, body.templateId);
-	const template = STARTER_TEMPLATES[stack.templateId];
-	const authNote =
-		stack.templateId !== "fullstack-cloudflare"
-			? ""
-			: stack.auth
-				? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
-				: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
-
+	let stage = "checking project access";
 	try {
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+		const apiKey = context.env.ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
+		}
+
+		const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
+		const stack = selectStackForPrompt(prompt, body.templateId);
+		const template = STARTER_TEMPLATES[stack.templateId];
+		const authNote =
+			stack.templateId !== "fullstack-cloudflare"
+				? ""
+				: stack.auth
+					? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
+					: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
+
+	stage = "loading project files";
 		const bucket = requireStorageBucket(context.env.STORAGE);
 		const db = drizzle(context.env.DB);
 		const head = await getCurrentHead(db, projectId);
@@ -1208,10 +1210,12 @@ async function runProjectGeneration(
 			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
 			: template.files.map((f) => f.path);
 		const generationInput = { prompt: authNote ? `${prompt}\n\n${authNote}` : prompt, templateName: template.name, existingPaths, onFile };
+		stage = "generating app";
 		onProgress?.("generating");
 		let changes = await generateStructuredAppChanges(apiKey, generationInput);
 		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 		if (syntaxErrors.length > 0) {
+			stage = "repairing generated code";
 			changes = await generateStructuredAppChanges(apiKey, {
 				...generationInput,
 				prompt: `${prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
@@ -1227,6 +1231,7 @@ async function runProjectGeneration(
 			}
 		}
 
+		stage = "saving generated files";
 		onProgress?.("saving");
 		// A project's first generation saves the starter template and AI changes as one revision.
 		const baseFiles = head ? [] : template.files.filter((f) => !changes.deletePaths.includes(f.path));
@@ -1258,6 +1263,7 @@ async function runProjectGeneration(
 		// Checks the saved file list so a template migration on the first build provisions the database too.
 		const addsMigration = upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
 		if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
+			stage = "setting up the project database";
 			onProgress?.("database");
 			const databaseStartedAt = Date.now();
 			try {
@@ -1290,28 +1296,75 @@ async function runProjectGeneration(
 			}
 		}
 
+		stage = "finalizing generation";
 		onProgress?.("finalizing");
-		await recordAuditLog(db, {
-			organizationId: access.project.organizationId,
-			projectId,
-			userId: context.get("userId"),
-			action: "ai.generate",
-			resourceType: "project_version",
-			resourceId: version.id,
-			ipAddress: context.req.header("cf-connecting-ip"),
-			metadata: { stack, fileCount: version.fileCount },
-		});
-		await recordUsage(db, {
-			organizationId: access.project.organizationId,
-			projectId,
-			userId: context.get("userId"),
-			kind: "storage_bytes",
-			quantity: version.totalBytes,
-		});
+		const postSaveTasks = [
+			{
+				name: "audit_log",
+				run: () =>
+					recordAuditLog(db, {
+						organizationId: access.project.organizationId,
+						projectId,
+						userId: context.get("userId"),
+						action: "ai.generate",
+						resourceType: "project_version",
+						resourceId: version.id,
+						ipAddress: context.req.header("cf-connecting-ip"),
+						metadata: { stack, fileCount: version.fileCount },
+					}),
+			},
+			{
+				name: "usage_record",
+				run: () =>
+					recordUsage(db, {
+						organizationId: access.project.organizationId,
+						projectId,
+						userId: context.get("userId"),
+						kind: "storage_bytes",
+						quantity: version.totalBytes,
+					}),
+			},
+		];
+		for (const task of postSaveTasks) {
+			try {
+				await task.run();
+			} catch (error) {
+				console.error(
+					JSON.stringify({
+						event: "project_generation_post_save_task_failed",
+						projectId,
+						versionId: version.id,
+						task: task.name,
+						errorName: error instanceof Error ? error.name : "UnknownError",
+						errorMessage: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+					}),
+				);
+			}
+		}
 
 		return context.json({ stack, version, summary: changes.summary }, 201);
 	} catch (error) {
-		return handleSubsystemError(context, error);
+		try {
+			return handleSubsystemError(context, error);
+		} catch {
+			const reference = crypto.randomUUID().slice(0, 8);
+			console.error(
+				JSON.stringify({
+					event: "project_generation_unexpected_failure",
+					projectId,
+					reference,
+					stage,
+					errorName: error instanceof Error ? error.name : "UnknownError",
+					errorMessage: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
+				}),
+			);
+			return context.json(
+				apiErrorResponseSchema.parse({
+					error: `Generation failed while ${stage}. Please retry. Reference ${reference}.`,
+				}),
+				500,
+			);
+		}
 	}
 }
 
