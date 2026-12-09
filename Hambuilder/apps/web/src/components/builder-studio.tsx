@@ -53,6 +53,15 @@ type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
+type GenerationStage = "starting" | "generating" | "saving" | "database" | "finalizing";
+
+const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
+	{ id: "starting", label: "Preparing your project" },
+	{ id: "generating", label: "Building app files" },
+	{ id: "saving", label: "Saving your build" },
+	{ id: "database", label: "Setting up app data" },
+	{ id: "finalizing", label: "Finishing up" },
+];
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "overview", label: "Overview" },
@@ -290,7 +299,8 @@ export function BuilderStudio({
 	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
 	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<string[]>([]);
-	const [generationProgress, setGenerationProgress] = useState<string | null>(null);
+	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
+	const [databaseStageSeen, setDatabaseStageSeen] = useState(false);
 
 	const versionsQuery = useQuery({
 		queryKey: ["project-versions", projectId],
@@ -300,6 +310,7 @@ export function BuilderStudio({
 
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
 	const hasAiBuild = versionsQuery.data?.versions.some((ver) => ver.checkpointType === "post_ai") ?? false;
+	const generationStageIndex = GENERATION_STAGES.findIndex((stage) => stage.id === generationStage);
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -407,38 +418,27 @@ export function BuilderStudio({
 	const generate = useMutation({
 		mutationFn: ({ prompt, plan }: { prompt: string; plan?: string }) => {
 			setStreamedFiles([]);
-			setGenerationProgress("Starting generation…");
+			setGenerationStage("starting");
+			setDatabaseStageSeen(false);
 			return generateProjectApp(
 				projectId,
 				prompt,
 				"auto",
-				(path) => {
-					setStreamedFiles((files) => {
-						return files.includes(path) ? files : [...files, path];
-					});
-					setGenerationProgress("Writing generated files…");
-				},
+				(path) => setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
 				plan,
 				(stage) => {
-					const progressMessages: Record<string, string> = {
-						starting: "Starting generation…",
-						generating: "Generating your app…",
-						saving: "Saving generated files…",
-						database: "Setting up the database…",
-						finalizing: "Finishing up…",
-					};
-					setGenerationProgress(progressMessages[stage] ?? "Working…");
+					const knownStage = GENERATION_STAGES.find((item) => item.id === stage)?.id;
+					if (knownStage) setGenerationStage(knownStage);
+					if (stage === "database") setDatabaseStageSeen(true);
 				},
 			);
 		},
 		onSuccess: async (result) => {
-			setGenerationProgress(null);
 			setPendingPlan(null);
 			setLastSummary(`${result.summary} (${result.stack.templateId})`);
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
 		},
-		onError: () => setGenerationProgress(null),
 	});
 
 	const planMutation = useMutation({
@@ -1218,10 +1218,67 @@ export function BuilderStudio({
 					</div>
 
 					<div className="border-t border-zinc-800 bg-zinc-950 p-3">
-						{chatMode === "build" && generate.isPending && generationProgress && (
-							<p role="status" className="mb-2 text-[11px] text-zinc-400">
-								{generationProgress}
-							</p>
+						{chatMode === "build" && (generate.isPending || generate.isError) && (
+							<div
+								role="status"
+								aria-live="polite"
+								className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5"
+							>
+								<div className="mb-2 text-[11px] font-semibold text-zinc-300">Build progress</div>
+								<ol className="space-y-1.5">
+									{GENERATION_STAGES.map((stage, index) => {
+										const skippedDatabase =
+											stage.id === "database" &&
+											!databaseStageSeen &&
+											generationStageIndex > index;
+										const completed = index < generationStageIndex && !skippedDatabase;
+										const active = index === generationStageIndex && generate.isPending;
+										const failed = index === generationStageIndex && generate.isError;
+										const status = completed
+											? "Done"
+											: skippedDatabase
+												? "Not needed"
+												: active
+													? "In progress"
+													: failed
+														? "Stopped"
+														: "Waiting";
+										return (
+											<li key={stage.id} className="flex items-start gap-2 text-[11px]">
+												{completed ? (
+													<Check size={13} className="mt-0.5 shrink-0 text-emerald-400" aria-hidden="true" />
+												) : active ? (
+													<span
+														className="mt-1 size-2 shrink-0 animate-pulse rounded-full bg-indigo-400"
+														aria-hidden="true"
+													/>
+												) : failed ? (
+													<span className="mt-0.5 shrink-0 text-rose-300" aria-hidden="true">!</span>
+												) : (
+													<span className="mt-1 size-2 shrink-0 rounded-full border border-zinc-600" aria-hidden="true" />
+												)}
+												<div className="min-w-0 flex-1">
+													<div className="flex justify-between gap-2">
+														<span className={completed || active ? "text-zinc-200" : "text-zinc-500"}>
+															{stage.label}
+														</span>
+														<span className={failed ? "shrink-0 text-rose-300" : "shrink-0 text-zinc-500"}>
+															{skippedDatabase ? "Not needed" : status}
+														</span>
+													</div>
+													{stage.id === "generating" && streamedFiles.length > 0 && (
+														<ul className="mt-1 max-h-20 space-y-0.5 overflow-y-auto border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-400">
+															{streamedFiles.map((path) => (
+																<li key={path} className="truncate">{path}</li>
+															))}
+														</ul>
+													)}
+												</div>
+											</li>
+										);
+									})}
+								</ol>
+							</div>
 						)}
 						<div role="group" aria-label="Chat mode" className="mb-2 inline-flex rounded-lg border border-zinc-800 p-0.5">
 							{(["build", "ask"] as const).map((mode) => (
