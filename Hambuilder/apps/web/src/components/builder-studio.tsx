@@ -53,10 +53,12 @@ type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
-type GenerationStage = "starting" | "generating" | "saving" | "database" | "finalizing";
+type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "database" | "finalizing";
+type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
 
 const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
 	{ id: "starting", label: "Preparing your project" },
+	{ id: "reviewing", label: "Reviewing existing project files" },
 	{ id: "generating", label: "Building app files" },
 	{ id: "saving", label: "Saving your build" },
 	{ id: "database", label: "Setting up app data" },
@@ -298,7 +300,7 @@ export function BuilderStudio({
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
 	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
 	const [planDraft, setPlanDraft] = useState("");
-	const [streamedFiles, setStreamedFiles] = useState<string[]>([]);
+	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
 	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
 	const [databaseStageSeen, setDatabaseStageSeen] = useState(false);
 
@@ -310,7 +312,10 @@ export function BuilderStudio({
 
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
 	const hasAiBuild = versionsQuery.data?.versions.some((ver) => ver.checkpointType === "post_ai") ?? false;
-	const generationStageIndex = GENERATION_STAGES.findIndex((stage) => stage.id === generationStage);
+	const visibleGenerationStages = currentVersionId
+		? GENERATION_STAGES
+		: GENERATION_STAGES.filter((stage) => stage.id !== "reviewing");
+	const generationStageIndex = visibleGenerationStages.findIndex((stage) => stage.id === generationStage);
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -424,7 +429,18 @@ export function BuilderStudio({
 				projectId,
 				prompt,
 				"auto",
-				(path) => setStreamedFiles((files) => (files.includes(path) ? files : [...files, path])),
+				(path, action) =>
+					setStreamedFiles((files) =>
+						files.some((file) => file.path === path)
+							? files
+							: [
+									...files,
+									{
+										path,
+										action: action === "edit" ? "Editing" : "Adding",
+									},
+								],
+					),
 				plan,
 				(stage) => {
 					const knownStage = GENERATION_STAGES.find((item) => item.id === stage)?.id;
@@ -1226,7 +1242,7 @@ export function BuilderStudio({
 							>
 								<div className="mb-2 text-[11px] font-semibold text-zinc-300">Build progress</div>
 								<ol className="space-y-1.5">
-									{GENERATION_STAGES.map((stage, index) => {
+									{visibleGenerationStages.map((stage, index) => {
 										const skippedDatabase =
 											stage.id === "database" &&
 											!databaseStageSeen &&
@@ -1268,8 +1284,11 @@ export function BuilderStudio({
 													</div>
 													{stage.id === "generating" && streamedFiles.length > 0 && (
 														<ul className="mt-1 max-h-20 space-y-0.5 overflow-y-auto border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-400">
-															{streamedFiles.map((path) => (
-																<li key={path} className="truncate">{path}</li>
+															{streamedFiles.map(({ path, action }) => (
+																<li key={path} className="flex gap-1.5 truncate">
+																	<span className="shrink-0 text-zinc-500">{action}</span>
+																	<span className="truncate">{path}</span>
+																</li>
 															))}
 														</ul>
 													)}
@@ -1375,7 +1394,7 @@ export function BuilderStudio({
 							</p>
 							{streamedFiles.length > 0 ? (
 								<ul className="mt-4 w-full max-w-sm space-y-1 text-left font-mono text-xs text-zinc-300">
-									{streamedFiles.map((path) => (
+									{streamedFiles.map(({ path }) => (
 										<li key={path} className="flex items-center gap-2 truncate">
 											<span className="text-emerald-400" aria-hidden="true">✓</span>
 											<span className="truncate">{path}</span>

@@ -367,7 +367,7 @@ export async function generateStructuredAppChanges(
 		prompt: string;
 		templateName: string;
 		existingPaths: string[];
-		onFile?: (path: string) => void;
+		onFile?: (path: string, action: "edit" | "create") => void;
 	},
 ) {
 	const startedAt = Date.now();
@@ -415,9 +415,13 @@ export async function generateStructuredAppChanges(
 				signal: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
 			});
 			assertOk(response);
-			const completion = await readStructuredStream(response, input.onFile, () => {
+			const completion = await readStructuredStream(
+				response,
+				(path) => input.onFile?.(path, input.existingPaths.includes(path) ? "edit" : "create"),
+				() => {
 				if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-			});
+				},
+			);
 			output += completion.text;
 			if (completion.finishReason !== "max_tokens") break;
 			if (continuationCount >= MAX_GENERATION_CONTINUATIONS) {

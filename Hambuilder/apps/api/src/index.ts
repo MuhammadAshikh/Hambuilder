@@ -1175,7 +1175,7 @@ async function runProjectGeneration(
 	context: Context<AppEnvironment>,
 	projectId: string,
 	body: ProjectGenerationRequest,
-	onFile?: (path: string) => void,
+	onFile?: (path: string, action: "edit" | "create") => void,
 	onProgress?: (stage: string) => void,
 ): Promise<Response> {
 	let stage = "checking project access";
@@ -1206,9 +1206,14 @@ async function runProjectGeneration(
 		const bucket = requireStorageBucket(context.env.STORAGE);
 		const db = drizzle(context.env.DB);
 		const head = await getCurrentHead(db, projectId);
-		const existingPaths = head
-			? (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path)
-			: template.files.map((f) => f.path);
+	let existingPaths: string[];
+	if (head) {
+		stage = "reviewing existing project files";
+		onProgress?.("reviewing");
+		existingPaths = (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path);
+	} else {
+		existingPaths = template.files.map((f) => f.path);
+	}
 		const generationInput = { prompt: authNote ? `${prompt}\n\n${authNote}` : prompt, templateName: template.name, existingPaths, onFile };
 		stage = "generating app";
 		onProgress?.("generating");
@@ -1404,8 +1409,8 @@ app.post(
 				context,
 				context.req.param("projectId"),
 				context.req.valid("json"),
-				(path) => {
-					void write("file", { path });
+				(path, action) => {
+					void write("file", { path, action });
 				},
 				(nextStage) => {
 					stage = nextStage;

@@ -234,7 +234,10 @@ describe("Platform Subsystems", () => {
 	it("parses streamed generation across CRLF and a final frame without a blank line", async () => {
 		const generated = {
 			summary: "Added the app screen",
-			upsertFiles: [{ path: "src/App.tsx", content: "export default function App() { return null; }" }],
+			upsertFiles: [
+				{ path: "src/App.tsx", content: "export default function App() { return null; }" },
+				{ path: "src/NewPanel.tsx", content: "export function NewPanel() { return null; }" },
+			],
 			deletePaths: [],
 		};
 		const text = JSON.stringify(generated);
@@ -251,17 +254,20 @@ describe("Platform Subsystems", () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
 			new Response(stream, { headers: { "content-type": "text/event-stream" } }),
 		);
-		const paths: string[] = [];
+		const activities: { path: string; action: "edit" | "create" }[] = [];
 
 		try {
 			const result = await generateStructuredAppChanges("test-key", {
 				prompt: "Build a simple app",
 				templateName: "test",
-				existingPaths: [],
-				onFile: (path) => paths.push(path),
+				existingPaths: ["src/App.tsx"],
+				onFile: (path, action) => activities.push({ path, action }),
 			});
 			expect(result.summary).toBe(generated.summary);
-			expect(paths).toEqual(["src/App.tsx"]);
+			expect(activities).toEqual([
+				{ path: "src/App.tsx", action: "edit" },
+				{ path: "src/NewPanel.tsx", action: "create" },
+			]);
 		} finally {
 			fetchMock.mockRestore();
 		}

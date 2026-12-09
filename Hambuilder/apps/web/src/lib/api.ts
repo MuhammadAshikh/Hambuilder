@@ -152,7 +152,7 @@ export async function generateProjectApp(
 	projectId: string,
 	prompt: string,
 	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
-	onFile?: (path: string) => void,
+	onFile?: (path: string, action: "edit" | "create") => void,
 	plan?: string,
 	onProgress?: (stage: string) => void,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
@@ -180,11 +180,12 @@ export async function generateProjectApp(
 		if (!rawData) return;
 		const data = JSON.parse(rawData) as {
 			path?: string;
+			action?: "edit" | "create";
 			stage?: string;
 			status?: number;
 			body?: unknown;
 		};
-		if (event === "file" && data.path) onFile?.(data.path);
+		if (event === "file" && data.path) onFile?.(data.path, data.action === "edit" ? "edit" : "create");
 		if (event === "progress" && data.stage) onProgress?.(data.stage);
 		if (event === "result") result = { status: data.status ?? 500, body: data.body };
 	};
