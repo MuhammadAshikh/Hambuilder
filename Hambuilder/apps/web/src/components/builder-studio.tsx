@@ -36,7 +36,6 @@ import {
 	getProjectDatabase,
 	getProjectDatabaseRow,
 	getProjectDatabaseTable,
-	planProjectApp,
 	listProjectVersions,
 	listProjectSecrets,
 	provisionProjectDatabase,
@@ -317,8 +316,6 @@ export function BuilderStudio({
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
 	const [lastSummary, setLastSummary] = useState<string | null>(null);
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
-	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
-	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
 	const [activityLog, setActivityLog] = useState<{ id: number; text: string }[]>([]);
 	const activityCounterRef = useRef(0);
@@ -338,7 +335,6 @@ export function BuilderStudio({
 	});
 
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
-	const hasAiBuild = versionsQuery.data?.versions.some((ver) => ver.checkpointType === "post_ai") ?? false;
 	const visibleGenerationStages = currentVersionId
 		? GENERATION_STAGES
 		: GENERATION_STAGES.filter((stage) => stage.id !== "reviewing");
@@ -478,7 +474,6 @@ export function BuilderStudio({
 			);
 		},
 		onSuccess: async (result) => {
-			setPendingPlan(null);
 			setLastSummary(`${result.summary} (${result.stack.templateId})`);
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
@@ -490,22 +485,6 @@ export function BuilderStudio({
 		},
 	});
 
-	const planMutation = useMutation({
-		mutationFn: async ({ prompt, controller }: { prompt: string; controller: AbortController }) => {
-			setPendingPlan(null);
-			const plan = await planProjectApp(projectId, prompt, controller.signal);
-			return { prompt, plan };
-		},
-		onSuccess: ({ prompt, plan }) => {
-			setPendingPlan({ prompt, plan });
-			setPlanDraft(plan);
-		},
-		onSettled: (_data, _error, variables) => {
-			if (buildAbortControllerRef.current === variables.controller) {
-				buildAbortControllerRef.current = null;
-			}
-		},
-	});
 
 	const saveEdits = useMutation({
 		mutationFn: () => {
@@ -546,27 +525,15 @@ export function BuilderStudio({
 			if (!askMutation.isPending) askMutation.mutate(trimmed);
 			return;
 		}
-		if (!generate.isPending && !planMutation.isPending) {
+		if (!generate.isPending) {
 			const controller = new AbortController();
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = trimmed;
 			setInput("");
-			if (hasAiBuild) {
-				generate.mutate({ prompt: trimmed, controller });
-			} else {
-				planMutation.mutate({ prompt: trimmed, controller });
-			}
+			generate.mutate({ prompt: trimmed, controller });
 		}
 	}
 
-	function approvePlan() {
-		if (!pendingPlan || !planDraft.trim()) return;
-		const controller = new AbortController();
-		buildAbortControllerRef.current = controller;
-		activeBuildPromptRef.current = pendingPlan.prompt;
-		setInput("");
-		generate.mutate({ prompt: pendingPlan.prompt, plan: planDraft.trim(), controller });
-	}
 
 	function stopBuild() {
 		buildAbortControllerRef.current?.abort();
@@ -582,9 +549,9 @@ export function BuilderStudio({
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = prompt;
 			setInput("");
-			planMutation.mutate({ prompt, controller });
+			generate.mutate({ prompt, controller });
 		}
-	}, [autoRun, initialPrompt, projectId, planMutation]);
+	}, [autoRun, initialPrompt, projectId, generate]);
 
 	const previewFrameRef = useRef<HTMLIFrameElement>(null);
 	useEffect(() => {
@@ -1144,47 +1111,8 @@ export function BuilderStudio({
 							</div>
 						) : leftTab === "build" ? (
 							<div className="space-y-4">
-								{planMutation.isPending && (
-									<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-400">
-										Planning your app…
-									</div>
-								)}
 
-								{planMutation.isError && planMutation.error.name !== "AbortError" && (
-									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
-										{planMutation.error.message}
-									</div>
-								)}
 
-								{pendingPlan && !generate.isPending && (
-									<div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-3">
-										<div className="text-xs font-semibold text-indigo-200">Review the plan</div>
-										<textarea
-											aria-label="App plan"
-											value={planDraft}
-											onChange={(event) => setPlanDraft(event.target.value)}
-											rows={8}
-											className="w-full resize-y rounded-lg border border-zinc-800 bg-zinc-950 p-2.5 text-xs leading-5 text-zinc-200 focus:border-indigo-500 focus:outline-none"
-										/>
-										<div className="flex items-center justify-end gap-2">
-											<button
-												type="button"
-												onClick={() => setPendingPlan(null)}
-												className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
-											>
-												Discard
-											</button>
-											<button
-												type="button"
-												disabled={!planDraft.trim()}
-												onClick={approvePlan}
-												className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-											>
-												Build this plan
-											</button>
-										</div>
-									</div>
-								)}
 
 								{lastSummary && (
 									<div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">
@@ -1346,11 +1274,11 @@ export function BuilderStudio({
 								</ol>
 							</div>
 						)}
-						{generate.isPending || planMutation.isPending ? (
+						{generate.isPending ? (
 							<div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-3">
 								<div className="min-w-0">
 									<p className="text-xs font-medium text-zinc-200">
-										{planMutation.isPending ? "Planning your app…" : "Building your app…"}
+										Building your app…
 									</p>
 									<p className="mt-1 text-[11px] text-zinc-500">You can stop this build at any time.</p>
 								</div>
@@ -1425,7 +1353,7 @@ export function BuilderStudio({
 									type="button"
 									disabled={
 										!input.trim() ||
-										(chatMode === "ask" ? askMutation.isPending : generate.isPending || planMutation.isPending)
+										(chatMode === "ask" ? askMutation.isPending : generate.isPending)
 									}
 									onClick={run}
 									className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
@@ -1435,8 +1363,6 @@ export function BuilderStudio({
 										? askMutation.isPending
 											? "Asking…"
 											: "Ask"
-										: planMutation.isPending
-											? "Planning…"
 											: generate.isPending
 												? "Building…"
 												: "Generate"}
