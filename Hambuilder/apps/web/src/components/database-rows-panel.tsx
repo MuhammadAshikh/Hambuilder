@@ -1,7 +1,7 @@
 import type { ProjectDatabaseTable } from "@hambuilder/shared-types";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
 	createProjectDatabaseRow,
 	deleteProjectDatabaseRow,
@@ -15,6 +15,11 @@ type Props = {
 	table: ProjectDatabaseTable;
 	offset: number;
 	onPageChange: (offset: number) => void;
+	search: string;
+	sort: string | null;
+	direction: "asc" | "desc";
+	onSearchChange: (text: string) => void;
+	onSortChange: (column: string) => void;
 };
 
 type Draft = Record<string, string>;
@@ -40,11 +45,29 @@ function toValues(draft: Draft, columns: string[], primaryKey: string | null, mo
 	return values;
 }
 
-export function DatabaseRowsPanel({ projectId, table, offset, onPageChange }: Props) {
+export function DatabaseRowsPanel({
+	projectId,
+	table,
+	offset,
+	onPageChange,
+	search,
+	sort,
+	direction,
+	onSearchChange,
+	onSortChange,
+}: Props) {
 	const queryClient = useQueryClient();
 	const [adding, setAdding] = useState(false);
 	const [editingKey, setEditingKey] = useState<string | null>(null);
 	const [draft, setDraft] = useState<Draft>({});
+	const [searchText, setSearchText] = useState(search);
+
+	// Waits for a pause in typing before querying, so each keystroke does not hit the database.
+	useEffect(() => {
+		if (searchText === search) return;
+		const timer = window.setTimeout(() => onSearchChange(searchText), 300);
+		return () => window.clearTimeout(timer);
+	}, [searchText, search, onSearchChange]);
 
 	const canWrite = table.primaryKey !== null;
 	const start = table.totalRows === 0 ? 0 : offset + 1;
@@ -145,6 +168,15 @@ export function DatabaseRowsPanel({ projectId, table, offset, onPageChange }: Pr
 				</div>
 			</div>
 
+			<input
+				type="search"
+				aria-label="Search rows"
+				placeholder="Search all columns"
+				value={searchText}
+				onChange={(event) => setSearchText(event.target.value)}
+				className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+			/>
+
 			{!canWrite && (
 				<p className="rounded-md bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-400">
 					This table has no single primary key, so rows cannot be edited or deleted here. Add an INTEGER PRIMARY KEY
@@ -165,7 +197,7 @@ export function DatabaseRowsPanel({ projectId, table, offset, onPageChange }: Pr
 							<tr>
 								{table.columns.map((column) => (
 									<th key={column} className="whitespace-nowrap px-2 py-1 font-mono font-medium">
-										{column}
+										<button type="button" onClick={() => onSortChange(column)} className="font-mono font-medium hover:text-zinc-100">{column}{sort === column ? (direction === "desc" ? " ↓" : " ↑") : ""}</button>
 										{column === table.primaryKey && <span className="ml-1 text-zinc-600">PK</span>}
 									</th>
 								))}

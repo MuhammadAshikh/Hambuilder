@@ -431,10 +431,19 @@ export function BuilderStudio({
 
 	const [selectedTable, setSelectedTable] = useState<string | null>(null);
 	const [tableOffset, setTableOffset] = useState(0);
+	const [tableSearch, setTableSearch] = useState("");
+	const [tableSort, setTableSort] = useState<string | null>(null);
+	const [tableDirection, setTableDirection] = useState<"asc" | "desc">("asc");
 	const tableQuery = useQuery({
-		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable, tableOffset],
+		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable, tableOffset, tableSearch, tableSort, tableDirection],
 		queryFn: () =>
-			getProjectDatabaseTable(projectId, selectedTable ?? "", { limit: TABLE_PAGE_SIZE, offset: tableOffset }),
+			getProjectDatabaseTable(projectId, selectedTable ?? "", {
+				limit: TABLE_PAGE_SIZE,
+				offset: tableOffset,
+				search: tableSearch || undefined,
+				sort: tableSort ?? undefined,
+				direction: tableDirection,
+			}),
 		enabled: Boolean(selectedTable && database?.provisioned),
 	});
 
@@ -1118,6 +1127,9 @@ export function BuilderStudio({
 													aria-pressed={selectedTable === table.name}
 													onClick={() => {
 														setTableOffset(0);
+														setTableSearch("");
+														setTableSort(null);
+														setTableDirection("asc");
 														setSelectedTable(selectedTable === table.name ? null : table.name);
 													}}
 													className={`flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs hover:border-indigo-500/60 ${
@@ -1162,7 +1174,24 @@ export function BuilderStudio({
 										{tableQuery.data && tableQuery.data.rows.length === 0 && (
 											<p className="text-xs text-zinc-500">No rows yet.</p>
 										)}
-										{tableQuery.data && <DatabaseRowsPanel projectId={projectId} table={tableQuery.data} offset={tableOffset} onPageChange={setTableOffset} />}
+										{tableQuery.data && <DatabaseRowsPanel key={selectedTable ?? ""} projectId={projectId} table={tableQuery.data} offset={tableOffset} onPageChange={setTableOffset}
+										search={tableSearch}
+										sort={tableSort}
+										direction={tableDirection}
+										onSearchChange={(text) => {
+											setTableSearch(text);
+											setTableOffset(0);
+										}}
+										onSortChange={(column) => {
+											if (tableSort === column) {
+												setTableDirection(tableDirection === "asc" ? "desc" : "asc");
+											} else {
+												setTableSort(column);
+												setTableDirection("asc");
+											}
+											setTableOffset(0);
+										}}
+									/>}
 									</div>
 								)}
 							</div>

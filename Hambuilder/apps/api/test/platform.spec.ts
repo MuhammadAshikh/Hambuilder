@@ -8,6 +8,7 @@ import {
 	assertReadOnlySelect,
 	insertD1Row,
 	readD1TableRows,
+	buildTableRowsQuery,
 	splitSqlStatements,
 } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
@@ -94,7 +95,7 @@ describe("Platform Subsystems", () => {
 				offset: 50,
 			});
 			expect(table).toMatchObject({ primaryKey: "id", totalRows: 120, rows: [{ id: 51, name: "Row 51" }] });
-			expect(statements).toContain(`SELECT * FROM "items" ORDER BY "id" LIMIT 100 OFFSET 50`);
+			expect(statements).toContain(`SELECT * FROM "items" ORDER BY "id" ASC LIMIT 100 OFFSET 50`);
 		} finally {
 			fetchMock.mockRestore();
 		}
@@ -136,6 +137,36 @@ describe("Platform Subsystems", () => {
 		expect(problems[2]).toContain('cannot find module "../nowhere"');
 		// Without a package.json, package imports are not checked.
 		expect(findImportProblems({ path: "src/App.tsx", content: 'import axios from "axios";' }, known, null)).toEqual([]);
+	});
+
+	it("builds safe table search and sort queries", () => {
+		const search = buildTableRowsQuery({
+			table: "items",
+			columns: ["id", "name"],
+			primaryKey: "id",
+			limit: 50,
+			offset: 0,
+			search: "50%_off",
+			sort: "name",
+			direction: "desc",
+		});
+		expect(search.sql).toBe(
+			`SELECT * FROM "items" WHERE CAST("id" AS TEXT) LIKE ? ESCAPE '\\' OR CAST("name" AS TEXT) LIKE ? ESCAPE '\\' ORDER BY "name" DESC LIMIT 50 OFFSET 0`,
+		);
+		expect(search.params).toEqual(["%50\\%\\_off%", "%50\\%\\_off%"]);
+		expect(search.countSql).toContain("SELECT COUNT(*) AS count FROM \"items\" WHERE");
+
+		// Unknown sort columns are ignored, so user input never reaches ORDER BY unchecked.
+		const unknownSort = buildTableRowsQuery({
+			table: "items",
+			columns: ["id", "name"],
+			primaryKey: "id",
+			limit: 10,
+			offset: 20,
+			sort: "name; DROP TABLE items",
+		});
+		expect(unknownSort.sql).toBe(`SELECT * FROM "items" ORDER BY "id" ASC LIMIT 10 OFFSET 20`);
+		expect(unknownSort.params).toEqual([]);
 	});
 
 	it("numbers new migrations after the highest existing one", () => {

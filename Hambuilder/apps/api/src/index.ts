@@ -2029,9 +2029,15 @@ app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, a
 		const credentials = requireCloudflareCredentials(context.env);
 		const limit = Number(context.req.query("limit") ?? "");
 		const offset = Number(context.req.query("offset") ?? "");
+		const direction = context.req.query("dir") === "desc" ? "desc" : "asc";
+		const search = (context.req.query("q") ?? "").slice(0, 200);
+		const sort = (context.req.query("sort") ?? "").slice(0, 128) || undefined;
 		const table = await readD1TableRows(credentials, database.databaseId, context.req.param("tableName"), {
 			limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
 			offset: Number.isFinite(offset) && offset > 0 ? offset : undefined,
+			search: search || undefined,
+			sort,
+			direction,
 		});
 		if (!table) {
 			return context.json(apiErrorResponseSchema.parse({ error: "Table not found." }), 404);

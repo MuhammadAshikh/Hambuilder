@@ -323,8 +323,7 @@ async function repairImportProblems(
 			return { path: file.path, content };
 		}),
 	);
-	const knownAfter = new Set([...knownPaths]);
-	const remaining = repaired.flatMap((file) => findImportProblems(file, knownAfter, declared));
+	const remaining = repaired.flatMap((file) => findImportProblems(file, knownPaths, declared));
 	if (remaining.length > 0) {
 		console.warn(JSON.stringify({ event: "app_import_problems_remaining", count: remaining.length, first: remaining[0] }));
 	}

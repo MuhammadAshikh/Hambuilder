@@ -310,13 +310,53 @@ export async function listD1Tables(
 	return tables;
 }
 
+export type TableRowsOptions = {
+	limit?: number;
+	offset?: number;
+	search?: string;
+	sort?: string;
+	direction?: "asc" | "desc";
+};
+
+// Builds the page and count queries for a table. Search matches any column as text. Sort only accepts real
+// column names; otherwise rows are ordered by primary key so pages are stable. Values are always bound, never
+// interpolated, and LIKE wildcards in the search text are escaped.
+export function buildTableRowsQuery(input: {
+	table: string;
+	columns: string[];
+	primaryKey: string | null;
+	limit: number;
+	offset: number;
+	search?: string;
+	sort?: string;
+	direction?: "asc" | "desc";
+}): { sql: string; params: unknown[]; countSql: string } {
+	const quoted = quoteIdentifier(input.table);
+	const term = input.search?.trim() ?? "";
+	const params: unknown[] = [];
+	let where = "";
+	if (term && input.columns.length > 0) {
+		const escaped = term.replace(/[\\%_]/g, (character) => `\\${character}`);
+		where = ` WHERE ${input.columns.map((column) => `CAST(${quoteIdentifier(column)} AS TEXT) LIKE ? ESCAPE '\\'`).join(" OR ")}`;
+		for (let index = 0; index < input.columns.length; index++) params.push(`%${escaped}%`);
+	}
+	const sortColumn = input.sort && input.columns.includes(input.sort) ? input.sort : input.primaryKey;
+	const order = sortColumn
+		? ` ORDER BY ${quoteIdentifier(sortColumn)} ${input.direction === "desc" ? "DESC" : "ASC"}`
+		: "";
+	return {
+		sql: `SELECT * FROM ${quoted}${where}${order} LIMIT ${input.limit} OFFSET ${input.offset}`,
+		params,
+		countSql: `SELECT COUNT(*) AS count FROM ${quoted}${where}`,
+	};
+}
+
 // Returns the columns and one page of rows of a user table, or null when no such user table exists.
-// Rows are ordered by primary key when the table has a single one, so pages are stable.
 export async function readD1TableRows(
 	credentials: CloudflareCredentials,
 	databaseId: string,
 	tableName: string,
-	page: { limit?: number; offset?: number } = {},
+	options: TableRowsOptions = {},
 ): Promise<{
 	name: string;
 	columns: string[];
@@ -324,8 +364,8 @@ export async function readD1TableRows(
 	rows: Record<string, unknown>[];
 	totalRows: number;
 } | null> {
-	const limit = Math.min(Math.max(Math.floor(page.limit ?? D1_TABLE_ROW_LIMIT), 1), D1_TABLE_ROW_LIMIT);
-	const offset = Math.max(Math.floor(page.offset ?? 0), 0);
+	const limit = Math.min(Math.max(Math.floor(options.limit ?? D1_TABLE_ROW_LIMIT), 1), D1_TABLE_ROW_LIMIT);
+	const offset = Math.max(Math.floor(options.offset ?? 0), 0);
 	const escapedName = tableName.replace(/'/g, "''");
 	const [match] = await executeD1Statement(
 		credentials,
@@ -335,20 +375,25 @@ export async function readD1TableRows(
 	if (!match) return null;
 
 	const name = String(match.name);
-	const quoted = `"${name.replace(/"/g, '""')}"`;
-	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoted})`);
+	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoteIdentifier(name)})`);
 	const keyColumns = columnRows.filter((row) => Number(row.pk) > 0);
+	const columns = columnRows.map((row) => String(row.name));
 	const primaryKey = keyColumns.length === 1 ? String(keyColumns[0].name) : null;
-	const order = primaryKey ? ` ORDER BY ${quoteIdentifier(primaryKey)}` : "";
-	const [counted] = await executeD1Statement(credentials, databaseId, `SELECT COUNT(*) AS count FROM ${quoted}`);
-	const rows = await executeD1Statement(
-		credentials,
-		databaseId,
-		`SELECT * FROM ${quoted}${order} LIMIT ${limit} OFFSET ${offset}`,
-	);
+	const query = buildTableRowsQuery({
+		table: name,
+		columns,
+		primaryKey,
+		limit,
+		offset,
+		search: options.search,
+		sort: options.sort,
+		direction: options.direction,
+	});
+	const [counted] = await executeD1Statement(credentials, databaseId, query.countSql, query.params);
+	const rows = await executeD1Statement(credentials, databaseId, query.sql, query.params);
 	return {
 		name,
-		columns: columnRows.map((row) => String(row.name)),
+		columns,
 		primaryKey,
 		totalRows: Number(counted?.count ?? 0),
 		rows,
