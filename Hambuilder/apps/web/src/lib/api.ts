@@ -4,6 +4,10 @@ import {
 	organizationResponseSchema,
 	projectAiBatchResultsResponseSchema,
 	projectDeploymentSchema,
+	projectDeploymentListSchema,
+	databaseBackupSchema,
+	databaseBackupListSchema,
+	type DatabaseBackup,
 	projectDatabaseAskResultSchema,
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
@@ -501,4 +505,52 @@ export async function deployProject(
 		"Deployment failed.",
 	);
 	return projectDeploymentSchema.parse(body);
+}
+
+export async function listProjectDeployments(projectId: string): Promise<ProjectDeployment[]> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/deployments`,
+		{ method: "GET" },
+		"Could not load deployments.",
+	);
+	return projectDeploymentListSchema.parse(body).deployments;
+}
+
+export async function rollbackProjectDeployment(
+	projectId: string,
+	targetDeploymentId: string,
+	restoreDatabase: boolean,
+): Promise<ProjectDeployment> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/deployments/rollback`,
+		{ method: "POST", body: JSON.stringify({ targetDeploymentId, restoreDatabase }) },
+		"Rollback failed.",
+	);
+	return projectDeploymentSchema.parse(body);
+}
+
+export async function listProjectBackups(projectId: string): Promise<DatabaseBackup[]> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/backups`,
+		{ method: "GET" },
+		"Could not load backups.",
+	);
+	return databaseBackupListSchema.parse(body).backups;
+}
+
+export async function createProjectBackup(projectId: string, environment: "preview" | "production"): Promise<DatabaseBackup> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/backups`,
+		{ method: "POST", body: JSON.stringify({ environment }) },
+		"Could not create the backup.",
+	);
+	return databaseBackupSchema.parse(body);
+}
+
+export async function restoreProjectBackup(projectId: string, backupKey: string): Promise<void> {
+	await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/backups/restore`,
+		{ method: "POST", body: JSON.stringify({ backupKey }) },
+		"Could not restore the backup.",
+	);
 }

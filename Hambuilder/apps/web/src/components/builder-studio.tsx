@@ -51,12 +51,13 @@ import {
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
+import { CloudDeployPanel } from "./cloud-deploy-panel";
 import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../lib/cloud-requirements";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
-type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
+type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage" | "deploy";
 type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
 
@@ -93,6 +94,7 @@ const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "secret", label: "Secret" },
 	{ id: "auth", label: "Auth" },
 	{ id: "storage", label: "Storage" },
+	{ id: "deploy", label: "Deploy" },
 ];
 
 type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
@@ -1061,6 +1063,7 @@ export function BuilderStudio({
 									/>
 								)}
 
+								{databaseSection === "deploy" && <CloudDeployPanel projectId={projectId} />}
 								{databaseSection === "storage" && <p className="text-[11px] text-zinc-500">{hasStorageBinding ? "Your code reads the STORAGE binding, so uploads go to R2 on deploy." : "Your code does not use file storage yet. Ask the builder to add uploads."}</p>}
 								{databaseSection === "storage" && (
 									<FeatureStatusPanel

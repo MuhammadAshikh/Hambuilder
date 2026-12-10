@@ -13,6 +13,7 @@ import {
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 import { nextMigrationPath } from "../src/database/migrations";
+import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../../web/src/lib/cloud-requirements";
 import { generateStructuredAppChanges } from "../src/ai/anthropic";
 import { generateAppChangesInParallel } from "../src/ai/file-generation";
 
@@ -96,6 +97,17 @@ describe("Platform Subsystems", () => {
 		} finally {
 			fetchMock.mockRestore();
 		}
+	});
+
+	it("lists the secrets server code reads and detects auth and storage use", () => {
+		const files = {
+			"src/worker.ts": 'const key = c.env.STRIPE_SECRET_KEY; const x = env.OPENAI_API_KEY; const db = c.env.DB; const r2 = c.env.STORAGE;',
+			"src/App.tsx": 'const url = "/api/auth/login"; const token = process.env.NOT_A_SECRET;',
+		};
+		expect(requiredSecretNames(files)).toEqual(["OPENAI_API_KEY", "STRIPE_SECRET_KEY"]);
+		expect(usesAuthRoutes(files)).toBe(true);
+		expect(usesStorageBinding(files)).toBe(true);
+		expect(usesAuthRoutes({ "src/worker.ts": "" })).toBe(false);
 	});
 
 	it("numbers new migrations after the highest existing one", () => {

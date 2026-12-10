@@ -238,6 +238,8 @@ export const deploymentRollbackRequestSchema = z
 	})
 	.strict();
 
+export const projectDeploymentListSchema = z.object({ deployments: z.array(z.lazy(() => projectDeploymentSchema)) });
+
 export const projectDeploymentSchema = z.object({
 	id: identifierSchema,
 	projectId: identifierSchema,
@@ -373,6 +375,15 @@ export const projectDatabaseAskResultSchema = z.object({
 export type ProjectDatabaseAskResult = z.infer<typeof projectDatabaseAskResultSchema>;
 
 export type ProjectDatabaseRow = z.infer<typeof projectDatabaseRowSchema>;
+
+export const databaseBackupSchema = z.object({
+	key: z.string(),
+	environment: deploymentEnvironmentSchema,
+	bytes: z.number().int().nonnegative(),
+	createdAt: z.string(),
+});
+
+export const databaseBackupListSchema = z.object({ backups: z.array(databaseBackupSchema) });
 
 export type DatabaseBackup = {
 	key: string;

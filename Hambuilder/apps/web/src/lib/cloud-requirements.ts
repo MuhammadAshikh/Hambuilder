@@ -7,7 +7,8 @@ export function requiredSecretNames(files: Record<string, string>): string[] {
 	const names = new Set<string>();
 	for (const [path, content] of Object.entries(files)) {
 		if (!/\.(ts|tsx|js|jsx|mjs)$/.test(path) || path.startsWith("node_modules/")) continue;
-		for (const match of content.matchAll(/\b(?:c\.)?env\.([A-Z][A-Z0-9_]*)\b/g)) {
+		// Matches c.env.NAME or a bare env.NAME, but not process.env.NAME.
+		for (const match of content.matchAll(/(?<![\w.])(?:c\.)?env\.([A-Z][A-Z0-9_]*)\b/g)) {
 			const name = match[1];
 			if (!PLATFORM_BINDINGS.has(name)) names.add(name);
 		}
