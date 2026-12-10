@@ -1,3 +1,5 @@
+import { previewRuntime, type PreviewRuntimeConfig } from "./preview-runtime";
+
 export type ExtractedCode = {
 	code: string;
 	language: "html" | "typescript" | "javascript" | "css" | "markdown";
@@ -135,57 +137,76 @@ export function resolvePreviewTableName(resource: string, tableNames: string[]):
 	return null;
 }
 
-export function buildMultiFilePreviewHtml(files: Record<string, string>): string | null {
-	const indexHtml = files["index.html"];
-	const appTsx = files["src/App.tsx"] ?? files["src/app.tsx"];
+type PackageJsonLike = { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
 
-	if (indexHtml && !indexHtml.includes('/src/main.tsx') && !appTsx) {
-		return indexHtml;
+function parsePackageDependencies(files: Record<string, string>): Record<string, string> {
+	try {
+		const pkg = JSON.parse(files["package.json"] ?? "{}") as PackageJsonLike;
+		return { ...pkg.devDependencies, ...pkg.dependencies };
+	} catch {
+		return {};
 	}
-
-	if (!appTsx) {
-		return indexHtml ?? null;
-	}
-
-	const cssContent = Object.entries(files)
-		.filter(([p]) => p.endsWith(".css"))
-		.map(([, c]) => c)
-		.join("\n");
-
-	return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<script src="https://cdn.tailwindcss.com"></script>
-<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-<style>${cssContent}</style>
-<script>
-// The sandboxed iframe has an opaque origin, so reading window.localStorage throws.
-// Replace the storage getters with an in-memory Storage shim so app code keeps working.
-function createMemoryStorage() {
-  var data = {};
-  return {
-    get length() { return Object.keys(data).length; },
-    key: function (i) { return Object.keys(data)[i] ?? null; },
-    getItem: function (k) { return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
-    setItem: function (k, v) { data[k] = String(v); },
-    removeItem: function (k) { delete data[k]; },
-    clear: function () { data = {}; }
-  };
 }
-["localStorage", "sessionStorage"].forEach(function (name) {
-  try {
-    void window[name];
-  } catch (error) {
-    Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
-  }
-});
-// The sandboxed iframe cannot reach the API, so GET /api/<table> requests are forwarded to the
-// builder, which answers them from the project's preview database.
+
+// Replaces <link rel="stylesheet"> and <script src> tags that point at project files, so a static
+// site runs inside the srcdoc iframe without network paths.
+function inlineStaticAssets(html: string, files: Record<string, string>): string {
+	return html
+		.replace(/<link\b[^>]*\brel=["']stylesheet["'][^>]*>/gi, (tag) => {
+			const href = /\bhref=["']([^"']+)["']/i.exec(tag)?.[1];
+			const path = href ? projectPathFor(href, files) : null;
+			return path ? `<style>\n${files[path]}\n</style>` : tag;
+		})
+		.replace(/<script\b([^>]*)\bsrc=["']([^"']+)["']([^>]*)><\/script>/gi, (tag, before: string, src: string, after: string) => {
+			const path = projectPathFor(src, files);
+			if (!path || !/\bsrc=/.test(tag) || /\btype=["']module["']/i.test(before + after)) return tag;
+			return `<script${before}${after}>\n${files[path]}\n</script>`;
+		});
+}
+
+function projectPathFor(reference: string, files: Record<string, string>): string | null {
+	if (/^(https?:)?\/\//i.test(reference) || reference.startsWith("data:")) return null;
+	const cleaned = reference.split(/[?#]/)[0].replace(/^\.?\/+/, "");
+	return Object.prototype.hasOwnProperty.call(files, cleaned) ? cleaned : null;
+}
+
+// Finds the module entry the project's index.html loads, e.g. <script type="module" src="/src/main.tsx">.
+function moduleEntryFromIndex(indexHtml: string): string | null {
+	const match = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["']/i.exec(indexHtml);
+	return match ? match[1].replace(/^\/+/, "") : null;
+}
+
+const SCRIPT_ENTRY_CANDIDATES = [
+	"src/main.tsx",
+	"src/main.jsx",
+	"src/main.ts",
+	"src/main.js",
+	"src/index.tsx",
+	"src/index.jsx",
+];
+
+const APP_COMPONENT_CANDIDATES = ["src/App.tsx", "src/App.jsx", "src/app.tsx", "src/App.ts", "src/App.js"];
+
+// Browser-side bridge: fakes localStorage and sessionStorage (an opaque-origin iframe throws on them)
+// and forwards /api requests to the builder, which answers them from the project's preview database.
+const PREVIEW_BRIDGE_SCRIPT = `
 (function () {
+  function createMemoryStorage() {
+    var data = {};
+    return {
+      get length() { return Object.keys(data).length; },
+      key: function (i) { return Object.keys(data)[i] ?? null; },
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+      setItem: function (k, v) { data[k] = String(v); },
+      removeItem: function (k) { delete data[k]; },
+      clear: function () { data = {}; }
+    };
+  }
+  ["localStorage", "sessionStorage"].forEach(function (name) {
+    try { void window[name]; } catch (error) {
+      Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
+    }
+  });
   var nativeFetch = window.fetch.bind(window);
   var nextId = 0;
   var pending = {};
@@ -203,9 +224,7 @@ function createMemoryStorage() {
     } catch (error) {
       return Promise.reject(error);
     }
-    if (pathname.indexOf("/api/") !== 0) {
-      return nativeFetch.apply(window, arguments);
-    }
+    if (pathname.indexOf("/api/") !== 0) return nativeFetch.apply(window, arguments);
     var id = ++nextId;
     return new Promise(function (resolve) {
       pending[id] = function (reply) {
@@ -223,71 +242,76 @@ function createMemoryStorage() {
       }, "*");
     });
   };
-})();
-window.addEventListener("error", function (event) {
-  showPreviewError(event.message || "Unknown error");
-});
-function showPreviewError(message) {
-  var root = document.getElementById("root");
-  if (!root) return;
+})();`;
+
+const PREVIEW_ERROR_SCRIPT = `
+window.__hbShowError = function (message) {
+  var root = document.getElementById("root") || document.body;
   var pre = document.createElement("pre");
   pre.style.cssText = "color:#f87171;background:#111;padding:16px;margin:0;white-space:pre-wrap;font:13px/1.5 monospace;min-height:100vh";
   pre.textContent = "Preview error: " + message;
   root.replaceChildren(pre);
-}
-</script>
+};
+window.addEventListener("error", function (event) {
+  window.__hbShowError(event.message || "Unknown error");
+});
+window.addEventListener("unhandledrejection", function (event) {
+  var reason = event.reason;
+  window.__hbShowError(reason && reason.message ? reason.message : String(reason));
+});`;
+
+// Builds the srcdoc for the preview iframe. Returns null when there is nothing to show.
+// - React/TS projects: compiled in the browser by previewRuntime (multi-file, npm packages via ESM CDN).
+// - Static sites: index.html with its local CSS and JS inlined.
+export function buildMultiFilePreviewHtml(files: Record<string, string>): string | null {
+	const indexHtml = files["index.html"];
+	const dependencies = parsePackageDependencies(files);
+	const entry =
+		(indexHtml ? moduleEntryFromIndex(indexHtml) : null) ??
+		SCRIPT_ENTRY_CANDIDATES.find((path) => Object.prototype.hasOwnProperty.call(files, path)) ??
+		null;
+	const appComponent = APP_COMPONENT_CANDIDATES.find((path) => Object.prototype.hasOwnProperty.call(files, path)) ?? null;
+	const entryIsValid = entry !== null && Object.prototype.hasOwnProperty.call(files, entry);
+
+	if (!entryIsValid && !appComponent) {
+		return indexHtml ? inlineStaticAssets(indexHtml, files) : null;
+	}
+
+	const config: PreviewRuntimeConfig = {
+		files,
+		dependencies,
+		entries: entryIsValid && entry ? [entry] : [],
+		mountApp: entryIsValid ? null : appComponent,
+	};
+	const hasTailwind = Object.values(files).some((content) => /\bclassName=|\bclass=/.test(content));
+	const styleLoader = `window.__hbStyle = function (path) {
+  var style = document.createElement("style");
+  style.textContent = ${JSON.stringify(files).replace(/</g, "\\u003c")}[path] || "";
+  document.head.appendChild(style);
+};`;
+
+	return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+${hasTailwind ? '<script src="https://cdn.tailwindcss.com"></script>' : ""}
+<script crossorigin src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+<style>body { margin: 0; }</style>
+<script>${PREVIEW_BRIDGE_SCRIPT}</script>
+<script>${PREVIEW_ERROR_SCRIPT}</script>
+<script>${styleLoader}</script>
 </head>
 <body>
 <div id="root"></div>
 <script>
-(function () {
-  var source = ${JSON.stringify(appTsx).replace(/</g, "\\u003c")};
-  // Babel leaves module syntax in place, which a plain script cannot run. Imports are dropped
-  // (react, react-dom and the other packages are provided by the preview), and exports are unwrapped.
-  function stripModules(babel) {
-    var t = babel.types;
-    return {
-      visitor: {
-        ImportDeclaration: function (path) {
-          path.remove();
-        },
-        ExportNamedDeclaration: function (path) {
-          if (path.node.declaration) path.replaceWith(path.node.declaration);
-          else path.remove();
-        },
-        ExportDefaultDeclaration: function (path) {
-          var d = path.node.declaration;
-          var isDecl = d.type === "FunctionDeclaration" || d.type === "ClassDeclaration";
-          if (isDecl && d.id) {
-            path.replaceWith(d);
-            return;
-          }
-          var expr = isDecl ? t.toExpression(d) : d;
-          path.replaceWith(t.variableDeclaration("const", [t.variableDeclarator(t.identifier("__DefaultApp__"), expr)]));
-        },
-      },
-    };
-  }
-  try {
-    var compiled = Babel.transform(source, { filename: "App.tsx", plugins: [stripModules], presets: [["react", { runtime: "classic" }], "typescript"] }).code;
-    var factory = new Function(
-      "React",
-      "ReactDOM",
-      "var useState = React.useState, useEffect = React.useEffect, useMemo = React.useMemo, useRef = React.useRef, useCallback = React.useCallback;\\n" +
-        compiled +
-        "\\nreturn typeof __DefaultApp__ !== 'undefined' ? __DefaultApp__ : (typeof App !== 'undefined' ? App : null);",
-    );
-    var RootComp = factory(React, ReactDOM);
-    if (!RootComp) {
-      showPreviewError("src/App.tsx must export a default component.");
-      return;
-    }
-    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(RootComp));
-  } catch (error) {
-    showPreviewError(error && error.message ? error.message : String(error));
-  }
-})();
+${previewRuntimeCall(config)}
 </script>
 </body>
 </html>`;
+}
+
+function previewRuntimeCall(config: PreviewRuntimeConfig): string {
+	// The runtime is serialized here and executed inside the iframe. Escape "<" so the JSON cannot close the script tag.
+	return `(${previewRuntime.toString()})(${JSON.stringify(config).replace(/</g, "\\u003c")});`;
 }
