@@ -51,6 +51,7 @@ import {
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
+import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../lib/cloud-requirements";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
@@ -596,6 +597,9 @@ export function BuilderStudio({
 	const filePaths = Object.keys(draftFiles).sort((a, b) => a.localeCompare(b));
 	const activeContent = selectedPath ? (draftFiles[selectedPath] ?? "") : "";
 	const currentLanguage = selectedPath ? languageForPath(selectedPath) : "typescript";
+	const requiredSecrets = requiredSecretNames(draftFiles);
+	const hasAuthRoutes = usesAuthRoutes(draftFiles);
+	const hasStorageBinding = usesStorageBinding(draftFiles);
 	const previewHtml = buildMultiFilePreviewHtml(draftFiles);
 
 	async function copyActiveCode() {
@@ -939,6 +943,36 @@ export function BuilderStudio({
 										<p className="text-[11px] text-zinc-500">
 											Values are encrypted and attached to the app on each deploy. Read one in the backend code as c.env.NAME. The preview cannot read secret values.
 										</p>
+								{requiredSecrets.length > 0 && (
+									<div className="space-y-1">
+										<div className="text-xs font-semibold text-zinc-300">Required by your code</div>
+										<ul className="space-y-1">
+											{requiredSecrets.map((name) => {
+												const saved = secretsQuery.data?.some((secret) => secret.name === name) ?? false;
+												return (
+													<li
+														key={name}
+														className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5"
+													>
+														<span className="min-w-0 flex-1 break-all font-mono text-[11px] text-zinc-200">{name}</span>
+														<span className={saved ? "text-[10px] text-emerald-300" : "text-[10px] text-amber-300"}>
+															{saved ? "Set" : "Missing"}
+														</span>
+														{!saved && (
+															<button
+																type="button"
+																onClick={() => setSecretName(name)}
+																className="shrink-0 rounded-md border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-indigo-500"
+															>
+																Add
+															</button>
+														)}
+													</li>
+												);
+											})}
+										</ul>
+									</div>
+								)}
 										{backendQuery.data && !backendQuery.data.hasBackend && (
 											<p className="text-xs text-zinc-500">This is a static site with no backend, so secrets are not used.</p>
 										)}
@@ -1012,6 +1046,7 @@ export function BuilderStudio({
 									</div>
 								)}
 
+								{databaseSection === "auth" && <p className="text-[11px] text-zinc-500">{hasAuthRoutes ? "Your code calls the /api/auth routes, so sign-in works on the preview and after deploy." : "Your code does not call /api/auth yet. Ask the builder to add sign-in to enable these users."}</p>}
 								{databaseSection === "auth" && (
 									<FeatureStatusPanel
 										title="Auth"
@@ -1026,6 +1061,7 @@ export function BuilderStudio({
 									/>
 								)}
 
+								{databaseSection === "storage" && <p className="text-[11px] text-zinc-500">{hasStorageBinding ? "Your code reads the STORAGE binding, so uploads go to R2 on deploy." : "Your code does not use file storage yet. Ask the builder to add uploads."}</p>}
 								{databaseSection === "storage" && (
 									<FeatureStatusPanel
 										title="Storage"
