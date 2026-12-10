@@ -14,6 +14,7 @@ import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 import { nextMigrationPath } from "../src/database/migrations";
 import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../../web/src/lib/cloud-requirements";
+import { declaredPackageNames, findImportProblems } from "../src/ai/code-validation";
 import { generateStructuredAppChanges } from "../src/ai/anthropic";
 import { generateAppChangesInParallel } from "../src/ai/file-generation";
 
@@ -108,6 +109,33 @@ describe("Platform Subsystems", () => {
 		expect(usesAuthRoutes(files)).toBe(true);
 		expect(usesStorageBinding(files)).toBe(true);
 		expect(usesAuthRoutes({ "src/worker.ts": "" })).toBe(false);
+	});
+
+	it("finds imports that cannot resolve inside the generated project", () => {
+		const known = new Set(["src/App.tsx", "src/components/Card/index.tsx", "src/lib/db.ts", "src/index.css"]);
+		const declared = declaredPackageNames(JSON.stringify({ dependencies: { react: "19.3.1", "lucide-react": "0.577.0" } }));
+		const problems = findImportProblems(
+			{
+				path: "src/App.tsx",
+				content: [
+					'import Card from "./components/Card";', // resolves through index.tsx
+					'import { db } from "@/lib/db";', // "@/" alias resolves to src/
+					'import "./index.css";',
+					'import Missing from "./components/Missing";', // broken
+					'import { Heart } from "lucide-react";', // declared
+					'import axios from "axios";', // not declared
+					'import { x } from "../nowhere";', // broken
+				].join("\n"),
+			},
+			known,
+			declared,
+		);
+		expect(problems).toHaveLength(3);
+		expect(problems[0]).toContain('cannot find module "./components/Missing"');
+		expect(problems[1]).toContain('"axios" is imported but not listed');
+		expect(problems[2]).toContain('cannot find module "../nowhere"');
+		// Without a package.json, package imports are not checked.
+		expect(findImportProblems({ path: "src/App.tsx", content: 'import axios from "axios";' }, known, null)).toEqual([]);
 	});
 
 	it("numbers new migrations after the highest existing one", () => {

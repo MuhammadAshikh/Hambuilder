@@ -9,7 +9,7 @@ import {
 	assertOk,
 	generateStructuredAppChanges,
 } from "./anthropic";
-import { findSyntaxErrors } from "./code-validation";
+import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
 
 // Parallel generation: one planning call decides the file set, then every file is written by its own
 // small call. Each response stays short, so a complex app takes about as long as its largest file
@@ -242,7 +242,7 @@ async function writeFile(
 			? `Current content of ${file.path} (edit it and keep unrelated parts unchanged):\n<current>\n${current}\n</current>`
 			: "This is a new file.",
 		repairErrors
-			? `Your previous output had syntax errors. Fix them and return the complete corrected file:\n${repairErrors}`
+			? `Your previous output has these problems. Fix them and return the complete corrected file:\n${repairErrors}`
 			: "",
 		`Return only the complete content of ${file.path}.`,
 	]
@@ -283,6 +283,52 @@ async function generateFile(apiKey: string, input: GenerationInput, plan: AppPla
 	}
 	input.onActivity?.({ kind: "done", path: file.path });
 	return { path: file.path, content };
+}
+
+// Checks imports across the finished project and repairs each file that has a broken one. A file is
+// repaired once; problems that remain are logged and left for the preview to show, so the build still saves.
+async function repairImportProblems(
+	apiKey: string,
+	input: GenerationInput,
+	plan: AppPlan,
+	files: { path: string; content: string }[],
+	deletePaths: string[],
+	signal: AbortSignal,
+): Promise<{ path: string; content: string }[]> {
+	const knownPaths = new Set([
+		...input.existingPaths.filter((path) => !deletePaths.includes(path)),
+		...files.map((file) => file.path),
+	]);
+	const packageJson = files.find((file) => file.path === "package.json")?.content ?? (await input.readExisting("package.json"));
+	const declared = declaredPackageNames(packageJson);
+	const problems = new Map<string, string[]>();
+	for (const file of files) {
+		const found = findImportProblems(file, knownPaths, declared);
+		if (found.length > 0) problems.set(file.path, found);
+	}
+	if (problems.size === 0) return files;
+
+	const repaired = await Promise.all(
+		files.map(async (file) => {
+			const found = problems.get(file.path);
+			if (!found) return file;
+			input.onActivity?.({ kind: "repair", path: file.path });
+			const planned = plan.files.find((item) => item.path === file.path) ?? {
+				path: file.path,
+				action: "edit" as const,
+				purpose: "",
+				interface: "",
+			};
+			const content = await writeFile(apiKey, input, plan, planned, file.content, signal, found.join("\n"));
+			return { path: file.path, content };
+		}),
+	);
+	const knownAfter = new Set([...knownPaths]);
+	const remaining = repaired.flatMap((file) => findImportProblems(file, knownAfter, declared));
+	if (remaining.length > 0) {
+		console.warn(JSON.stringify({ event: "app_import_problems_remaining", count: remaining.length, first: remaining[0] }));
+	}
+	return repaired;
 }
 
 export async function generateAppChangesInParallel(apiKey: string, input: GenerationInput) {
@@ -335,7 +381,8 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 			}
 		});
 		await Promise.all(workers);
-		const upsertFiles = slots.filter((file): file is { path: string; content: string } => file !== undefined);
+		const generatedFiles = slots.filter((file): file is { path: string; content: string } => file !== undefined);
+		const upsertFiles = await repairImportProblems(apiKey, input, plan, generatedFiles, deletePaths, controller.signal);
 		console.info(
 			JSON.stringify({
 				event: "app_generation_parallel_completed",

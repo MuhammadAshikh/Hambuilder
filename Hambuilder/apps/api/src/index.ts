@@ -83,6 +83,7 @@ import {
 	type CloudflareCredentials,
 	D1ProvisioningError,
 	applyD1Migrations,
+	restoreD1Bookmark,
 	assertReadOnlySelect,
 	deleteD1Row,
 	D1ReadOnlyError,
@@ -1293,6 +1294,24 @@ async function runProjectGeneration(
 		stage = "finalizing generation";
 		onProgress?.("finalizing");
 		const postSaveTasks = [
+			// Brings the preview database up to date with the saved migrations, so the preview has the
+			// build's tables and seed rows as soon as the build finishes (not only after Cloud is opened).
+			{
+				name: "preview_database",
+				run: async () => {
+					const bundle = await exportProjectBundle(db, bucket, projectId);
+					if (!bundle.files.some((file) => file.path.startsWith("migrations/") && file.path.endsWith(".sql"))) {
+						return;
+					}
+					const credentials = requireCloudflareCredentials(context.env);
+					const database = await ensureProjectDatabase(db, credentials, {
+						projectId,
+						projectSlug: access.project.slug,
+						environment: "preview",
+					});
+					await applyD1Migrations(credentials, database.databaseId, bundle.files);
+				},
+			},
 			{
 				name: "audit_log",
 				run: () =>
@@ -1876,7 +1895,9 @@ app.post("/api/projects/:projectId/database/query", requireSession, requireSameO
 });
 
 // Saves SQL as the project's next numbered migration. The migration is applied to the preview database
-// first (a failing migration is rolled back and not saved), then committed as a new revision.
+// first (a failing migration is rolled back and not saved), then committed as a new revision. If the
+// commit fails, the database is restored to the bookmark taken before the migration ran, so the
+// database never runs a migration that is missing from source.
 app.post("/api/projects/:projectId/database/migrations", requireSession, requireSameOrigin, async (context) => {
 	const parsed = projectMigrationRequestSchema.safeParse(await context.req.json().catch(() => null));
 	if (!parsed.success) {
@@ -1894,6 +1915,7 @@ app.post("/api/projects/:projectId/database/migrations", requireSession, require
 	if (statements.some(isTransactionControlStatement)) {
 		return context.json(apiErrorResponseSchema.parse({ error: "Transactions are not supported in migrations." }), 400);
 	}
+	let rollback: { credentials: CloudflareCredentials; databaseId: string; bookmark: string } | null = null;
 	try {
 		const db = drizzle(context.env.DB);
 		const bucket = requireStorageBucket(context.env.STORAGE);
@@ -1906,7 +1928,8 @@ app.post("/api/projects/:projectId/database/migrations", requireSession, require
 			projectSlug: access.project.slug,
 			environment: "preview",
 		});
-		await applyD1Migrations(credentials, database.databaseId, [...bundle.files, { path, content }]);
+		const applied = await applyD1Migrations(credentials, database.databaseId, [...bundle.files, { path, content }]);
+		rollback = { credentials, databaseId: database.databaseId, bookmark: applied.beforeBookmark };
 		const { version } = await commitRevision(db, bucket, {
 			orgId: access.project.organizationId,
 			projectId,
@@ -1916,8 +1939,21 @@ app.post("/api/projects/:projectId/database/migrations", requireSession, require
 			upsertFiles: [{ path, content }],
 			deletePaths: [],
 		});
+		rollback = null;
 		return context.json(projectMigrationResultSchema.parse({ path, versionId: version.id }), 201);
 	} catch (error) {
+		if (rollback) {
+			await restoreD1Bookmark(rollback.credentials, rollback.databaseId, rollback.bookmark).catch((restoreError: unknown) => {
+				console.error(
+					JSON.stringify({
+						event: "migration_rollback_failed",
+						projectId,
+						bookmark: rollback?.bookmark,
+						errorMessage: restoreError instanceof Error ? restoreError.message.slice(0, 300) : "Unknown error",
+					}),
+				);
+			});
+		}
 		return handleSubsystemError(context, error);
 	}
 });
