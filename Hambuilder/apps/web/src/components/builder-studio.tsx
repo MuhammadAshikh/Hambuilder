@@ -19,6 +19,7 @@ import {
 	Send,
 	Smartphone,
 	Sparkles,
+	Square,
 } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
@@ -53,7 +54,7 @@ type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "history" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
-type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "database" | "finalizing";
+type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
 
 const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
@@ -61,7 +62,6 @@ const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
 	{ id: "reviewing", label: "Reviewing existing project files" },
 	{ id: "generating", label: "Building app files" },
 	{ id: "saving", label: "Saving your build" },
-	{ id: "database", label: "Setting up app data" },
 	{ id: "finalizing", label: "Finishing up" },
 ];
 
@@ -302,7 +302,8 @@ export function BuilderStudio({
 	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
 	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
-	const [databaseStageSeen, setDatabaseStageSeen] = useState(false);
+	const buildAbortControllerRef = useRef<AbortController | null>(null);
+	const activeBuildPromptRef = useRef("");
 
 	const versionsQuery = useQuery({
 		queryKey: ["project-versions", projectId],
@@ -421,10 +422,9 @@ export function BuilderStudio({
 	}, [bundleQuery.data]);
 
 	const generate = useMutation({
-		mutationFn: ({ prompt, plan }: { prompt: string; plan?: string }) => {
+		mutationFn: ({ prompt, plan, controller }: { prompt: string; plan?: string; controller: AbortController }) => {
 			setStreamedFiles([]);
 			setGenerationStage("starting");
-			setDatabaseStageSeen(false);
 			return generateProjectApp(
 				projectId,
 				prompt,
@@ -445,8 +445,8 @@ export function BuilderStudio({
 				(stage) => {
 					const knownStage = GENERATION_STAGES.find((item) => item.id === stage)?.id;
 					if (knownStage) setGenerationStage(knownStage);
-					if (stage === "database") setDatabaseStageSeen(true);
 				},
+				controller.signal,
 			);
 		},
 		onSuccess: async (result) => {
@@ -455,17 +455,27 @@ export function BuilderStudio({
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
 		},
+		onSettled: (_data, _error, variables) => {
+			if (buildAbortControllerRef.current === variables.controller) {
+				buildAbortControllerRef.current = null;
+			}
+		},
 	});
 
 	const planMutation = useMutation({
-		mutationFn: async (promptText: string) => {
+		mutationFn: async ({ prompt, controller }: { prompt: string; controller: AbortController }) => {
 			setPendingPlan(null);
-			const plan = await planProjectApp(projectId, promptText);
-			return { prompt: promptText, plan };
+			const plan = await planProjectApp(projectId, prompt, controller.signal);
+			return { prompt, plan };
 		},
 		onSuccess: ({ prompt, plan }) => {
 			setPendingPlan({ prompt, plan });
 			setPlanDraft(plan);
+		},
+		onSettled: (_data, _error, variables) => {
+			if (buildAbortControllerRef.current === variables.controller) {
+				buildAbortControllerRef.current = null;
+			}
 		},
 	});
 
@@ -509,24 +519,42 @@ export function BuilderStudio({
 			return;
 		}
 		if (!generate.isPending && !planMutation.isPending) {
-			startBuild(trimmed);
+			const controller = new AbortController();
+			buildAbortControllerRef.current = controller;
+			activeBuildPromptRef.current = trimmed;
+			setInput("");
+			if (hasAiBuild) {
+				generate.mutate({ prompt: trimmed, controller });
+			} else {
+				planMutation.mutate({ prompt: trimmed, controller });
+			}
 		}
 	}
 
-	// A project's first AI build gets a plan to review. Starter or manual versions do not count.
-	function startBuild(promptText: string) {
-		if (hasAiBuild) {
-			generate.mutate({ prompt: promptText });
-		} else {
-			planMutation.mutate(promptText);
-		}
+	function approvePlan() {
+		if (!pendingPlan || !planDraft.trim()) return;
+		const controller = new AbortController();
+		buildAbortControllerRef.current = controller;
+		activeBuildPromptRef.current = pendingPlan.prompt;
+		setInput("");
+		generate.mutate({ prompt: pendingPlan.prompt, plan: planDraft.trim(), controller });
+	}
+
+	function stopBuild() {
+		buildAbortControllerRef.current?.abort();
+		setInput(activeBuildPromptRef.current);
 	}
 
 	const autoRanRef = useRef(false);
 	useEffect(() => {
 		if (autoRun && !autoRanRef.current && projectId && initialPrompt?.trim()) {
 			autoRanRef.current = true;
-			planMutation.mutate(initialPrompt.trim());
+			const prompt = initialPrompt.trim();
+			const controller = new AbortController();
+			buildAbortControllerRef.current = controller;
+			activeBuildPromptRef.current = prompt;
+			setInput("");
+			planMutation.mutate({ prompt, controller });
 		}
 	}, [autoRun, initialPrompt, projectId, planMutation]);
 
@@ -1094,7 +1122,7 @@ export function BuilderStudio({
 									</div>
 								)}
 
-								{planMutation.isError && (
+								{planMutation.isError && planMutation.error.name !== "AbortError" && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 										{planMutation.error.message}
 									</div>
@@ -1121,9 +1149,7 @@ export function BuilderStudio({
 											<button
 												type="button"
 												disabled={!planDraft.trim()}
-												onClick={() =>
-													generate.mutate({ prompt: pendingPlan.prompt, plan: planDraft.trim() })
-												}
+												onClick={approvePlan}
 												className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
 											>
 												Build this plan
@@ -1187,7 +1213,7 @@ export function BuilderStudio({
 									</div>
 								)}
 
-								{generate.isError && (
+								{generate.isError && generate.error.name !== "AbortError" && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 										{generate.error.message}
 									</div>
@@ -1243,22 +1269,16 @@ export function BuilderStudio({
 								<div className="mb-2 text-[11px] font-semibold text-zinc-300">Build progress</div>
 								<ol className="space-y-1.5">
 									{visibleGenerationStages.map((stage, index) => {
-										const skippedDatabase =
-											stage.id === "database" &&
-											!databaseStageSeen &&
-											generationStageIndex > index;
-										const completed = index < generationStageIndex && !skippedDatabase;
+										const completed = index < generationStageIndex;
 										const active = index === generationStageIndex && generate.isPending;
 										const failed = index === generationStageIndex && generate.isError;
 										const status = completed
 											? "Done"
-											: skippedDatabase
-												? "Not needed"
-												: active
-													? "In progress"
-													: failed
-														? "Stopped"
-														: "Waiting";
+											: active
+												? "In progress"
+												: failed
+													? "Stopped"
+													: "Waiting";
 										return (
 											<li key={stage.id} className="flex items-start gap-2 text-[11px]">
 												{completed ? (
@@ -1279,7 +1299,7 @@ export function BuilderStudio({
 															{stage.label}
 														</span>
 														<span className={failed ? "shrink-0 text-rose-300" : "shrink-0 text-zinc-500"}>
-															{skippedDatabase ? "Not needed" : status}
+															{status}
 														</span>
 													</div>
 													{stage.id === "generating" && streamedFiles.length > 0 && (
@@ -1299,6 +1319,26 @@ export function BuilderStudio({
 								</ol>
 							</div>
 						)}
+						{generate.isPending || planMutation.isPending ? (
+							<div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-3">
+								<div className="min-w-0">
+									<p className="text-xs font-medium text-zinc-200">
+										{planMutation.isPending ? "Planning your app…" : "Building your app…"}
+									</p>
+									<p className="mt-1 text-[11px] text-zinc-500">You can stop this build at any time.</p>
+								</div>
+								<button
+									type="button"
+									aria-label="Stop build"
+									title="Stop build"
+									onClick={stopBuild}
+									className="inline-flex size-9 shrink-0 items-center justify-center rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-300 transition hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+								>
+									<Square size={13} fill="currentColor" aria-hidden="true" />
+								</button>
+							</div>
+						) : (
+							<>
 						<div role="group" aria-label="Chat mode" className="mb-2 inline-flex rounded-lg border border-zinc-800 p-0.5">
 							{(["build", "ask"] as const).map((mode) => (
 								<button
@@ -1376,6 +1416,8 @@ export function BuilderStudio({
 								</button>
 							</div>
 						</div>
+							</>
+						)}
 					</div>
 				</aside>
 

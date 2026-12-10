@@ -313,6 +313,38 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
+	it("uses the model output maximum and propagates build cancellation", async () => {
+		const controller = new AbortController();
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(
+			(_input, init) =>
+				new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener(
+						"abort",
+						() => reject(new DOMException("Build cancelled", "AbortError")),
+						{ once: true },
+					);
+				}),
+		);
+
+		try {
+			const generation = generateStructuredAppChanges("test-key", {
+				prompt: "Build a complex app",
+				templateName: "test",
+				existingPaths: [],
+				signal: controller.signal,
+			});
+			const request = fetchMock.mock.calls[0]?.[1];
+			expect(request).toBeDefined();
+			expect(JSON.parse(String(request?.body)).max_tokens).toBe(128000);
+
+			controller.abort();
+			await expect(generation).rejects.toMatchObject({ name: "AbortError" });
+			expect(request?.signal?.aborted).toBe(true);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("turns model timeouts and connection failures into actionable generation errors", async () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch");
 		try {

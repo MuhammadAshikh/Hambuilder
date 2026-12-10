@@ -155,11 +155,13 @@ export async function generateProjectApp(
 	onFile?: (path: string, action: "edit" | "create") => void,
 	plan?: string,
 	onProgress?: (stage: string) => void,
+	signal?: AbortSignal,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
 		body: JSON.stringify({ prompt, templateId, ...(plan ? { plan } : {}) }),
+		signal,
 	});
 	if (!response.ok || !response.body) {
 		throw await readError(response, "App generation failed.");
@@ -398,13 +400,14 @@ export async function getVersionFileContent(
 	)) as { path: string; sha256: string; sizeBytes: number; content: string };
 }
 
-export async function planProjectApp(projectId: string, prompt: string): Promise<string> {
+export async function planProjectApp(projectId: string, prompt: string, signal?: AbortSignal): Promise<string> {
 	const body = projectPlanResponseSchema.parse(
 		await requestJson(
 			`/api/projects/${encodeURIComponent(projectId)}/plan`,
 			{
 				method: "POST",
 				body: JSON.stringify({ prompt }),
+				signal,
 			},
 			"Plan generation failed.",
 		),

@@ -1214,7 +1214,13 @@ async function runProjectGeneration(
 	} else {
 		existingPaths = template.files.map((f) => f.path);
 	}
-		const generationInput = { prompt: authNote ? `${prompt}\n\n${authNote}` : prompt, templateName: template.name, existingPaths, onFile };
+		const generationInput = {
+			prompt: authNote ? `${prompt}\n\n${authNote}` : prompt,
+			templateName: template.name,
+			existingPaths,
+			signal: context.req.raw.signal,
+			onFile,
+		};
 		stage = "generating app";
 		onProgress?.("generating");
 		let changes = await generateStructuredAppChanges(apiKey, generationInput);
@@ -1234,6 +1240,10 @@ async function runProjectGeneration(
 					422,
 				);
 			}
+		}
+
+		if (context.req.raw.signal.aborted) {
+			throw new DOMException("Build cancelled.", "AbortError");
 		}
 
 		stage = "saving generated files";
@@ -1264,43 +1274,6 @@ async function runProjectGeneration(
 			}),
 		);
 
-		// The revision is already saved, so a database failure is logged and can be retried from the Database panel.
-		// Checks the saved file list so a template migration on the first build provisions the database too.
-		const addsMigration = upsertFiles.some((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"));
-		if (addsMigration && context.env.CLOUDFLARE_ACCOUNT_ID && context.env.CLOUDFLARE_API_TOKEN) {
-			stage = "setting up the project database";
-			onProgress?.("database");
-			const databaseStartedAt = Date.now();
-			try {
-				const credentials = requireCloudflareCredentials(context.env);
-				const bundle = await exportProjectBundle(db, bucket, projectId);
-				const database = await ensureProjectDatabase(db, credentials, {
-					projectId,
-					projectSlug: access.project.slug,
-					environment: "preview",
-				});
-				await applyD1Migrations(credentials, database.databaseId, bundle.files);
-				console.info(
-					JSON.stringify({
-						event: "project_database_provisioned",
-						projectId,
-						durationMs: Date.now() - databaseStartedAt,
-					}),
-				);
-			} catch (databaseError) {
-				console.error(
-					JSON.stringify({
-						event: "project_database_provision_failed",
-						projectId,
-						durationMs: Date.now() - databaseStartedAt,
-						errorName: databaseError instanceof Error ? databaseError.name : "UnknownError",
-						errorMessage:
-							(databaseError instanceof Error ? databaseError.message : String(databaseError)).slice(0, 300),
-					}),
-				);
-			}
-		}
-
 		stage = "finalizing generation";
 		onProgress?.("finalizing");
 		const postSaveTasks = [
@@ -1330,22 +1303,25 @@ async function runProjectGeneration(
 					}),
 			},
 		];
-		for (const task of postSaveTasks) {
-			try {
-				await task.run();
-			} catch (error) {
-				console.error(
-					JSON.stringify({
-						event: "project_generation_post_save_task_failed",
-						projectId,
-						versionId: version.id,
-						task: task.name,
-						errorName: error instanceof Error ? error.name : "UnknownError",
-						errorMessage: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
-					}),
-				);
-			}
-		}
+		await Promise.all(
+			postSaveTasks.map(async (task) => {
+				try {
+					await task.run();
+				} catch (error) {
+					console.error(
+						JSON.stringify({
+							event: "project_generation_post_save_task_failed",
+							projectId,
+							versionId: version.id,
+							task: task.name,
+							errorName: error instanceof Error ? error.name : "UnknownError",
+							errorMessage:
+								(error instanceof Error ? error.message : String(error)).slice(0, 300),
+						}),
+					);
+				}
+			}),
+		);
 
 		return context.json({ stack, version, summary: changes.summary }, 201);
 	} catch (error) {
@@ -1481,7 +1457,7 @@ app.post(
 			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 		}
 		try {
-			const plan = await generateProjectPlan(apiKey, context.req.valid("json").prompt);
+			const plan = await generateProjectPlan(apiKey, context.req.valid("json").prompt, context.req.raw.signal);
 			return context.json(projectPlanResponseSchema.parse({ plan }));
 		} catch (error) {
 			if (error instanceof AiGenerationError) {

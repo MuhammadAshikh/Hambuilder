@@ -3,7 +3,8 @@ import { z } from "zod";
 
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
 const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
-const MAX_OUTPUT_TOKENS = 32000;
+const MAX_OUTPUT_TOKENS = 128000;
+const MAX_TEXT_OUTPUT_TOKENS = 4096;
 const MAX_GENERATION_CONTINUATIONS = 2;
 
 const anthropicMessageSchema = z.object({
@@ -45,10 +46,10 @@ function anthropicHeaders(apiKey: string) {
 	};
 }
 
-function messageParams(prompt: string) {
+function messageParams(prompt: string, maxTokens = MAX_OUTPUT_TOKENS) {
 	return {
 		model: ANTHROPIC_MODEL,
-		max_tokens: MAX_OUTPUT_TOKENS,
+		max_tokens: maxTokens,
 		messages: [{ role: "user", content: prompt }],
 	};
 }
@@ -82,12 +83,14 @@ export async function generateAppCode(apiKey: string, prompt: string) {
 	return toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
 }
 
-async function completeText(apiKey: string, prompt: string): Promise<string> {
+async function completeText(apiKey: string, prompt: string, signal?: AbortSignal): Promise<string> {
 	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
 		method: "POST",
 		headers: anthropicHeaders(apiKey),
-		body: JSON.stringify(messageParams(prompt)),
-		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		body: JSON.stringify(messageParams(prompt, MAX_TEXT_OUTPUT_TOKENS)),
+		signal: signal
+			? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+			: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
 	assertOk(response);
 	const message = anthropicMessageSchema.parse(await response.json());
@@ -110,7 +113,7 @@ export function sanitizePlanText(text: string): string {
 		.trim();
 }
 
-export async function generateProjectPlan(apiKey: string, prompt: string): Promise<string> {
+export async function generateProjectPlan(apiKey: string, prompt: string, signal?: AbortSignal): Promise<string> {
 	const text = await completeText(
 		apiKey,
 		[
@@ -119,6 +122,7 @@ export async function generateProjectPlan(apiKey: string, prompt: string): Promi
 			"Return only the plan as plain text bullets. Do not include code, prices, or notes about these instructions.",
 			`App request:\n${prompt}`,
 		].join("\n\n"),
+		signal,
 	);
 	const plan = sanitizePlanText(text);
 	if (!plan) {
@@ -367,6 +371,7 @@ export async function generateStructuredAppChanges(
 		prompt: string;
 		templateName: string;
 		existingPaths: string[];
+		signal?: AbortSignal;
 		onFile?: (path: string, action: "edit" | "create") => void;
 	},
 ) {
@@ -412,7 +417,9 @@ export async function generateStructuredAppChanges(
 					messages,
 					stream: true,
 				}),
-				signal: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
+				signal: input.signal
+					? AbortSignal.any([input.signal, AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS)])
+					: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
 			});
 			assertOk(response);
 			const completion = await readStructuredStream(
@@ -452,6 +459,7 @@ export async function generateStructuredAppChanges(
 		);
 		return result;
 	} catch (error) {
+		if (input.signal?.aborted) throw error;
 		const publicError =
 			error instanceof AiGenerationError
 				? error
