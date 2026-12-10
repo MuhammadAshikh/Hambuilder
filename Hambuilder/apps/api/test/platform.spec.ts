@@ -13,6 +13,7 @@ import {
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
 import { generateStructuredAppChanges } from "../src/ai/anthropic";
+import { generateAppChangesInParallel } from "../src/ai/file-generation";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -268,6 +269,52 @@ describe("Platform Subsystems", () => {
 				{ path: "src/App.tsx", action: "edit" },
 				{ path: "src/NewPanel.tsx", action: "create" },
 			]);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
+	it("plans the app, then writes each planned file in its own request", async () => {
+		const plan = {
+			summary: "Notes app",
+			files: [
+				{ path: "src/App.tsx", action: "create", purpose: "Root", interface: "default export App" },
+				{ path: "src/components/Editor.tsx", action: "create", purpose: "Editor", interface: "export Editor" },
+				{ path: "src/old.ts", action: "delete", purpose: "Remove", interface: "" },
+			],
+		};
+		const reply = (text: string) =>
+			new Response(JSON.stringify({ content: [{ type: "text", text }], stop_reason: "end_turn" }), {
+				headers: { "content-type": "application/json" },
+			});
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+			const body = JSON.parse(String(init?.body)) as { max_tokens: number; messages: { content: string }[] };
+			const user = body.messages[0].content;
+			if (body.max_tokens === 8192) return reply(JSON.stringify(plan));
+			if (user.includes("Target file: src/App.tsx")) {
+				return reply("```tsx\nimport { Editor } from './components/Editor';\nexport default function App() { return <Editor />; }\n```");
+			}
+			return reply("export function Editor() { return <div>Editor</div>; }");
+		});
+		const activities: { path: string; action: string }[] = [];
+
+		try {
+			const result = await generateAppChangesInParallel("test-key", {
+				prompt: "Build a notes app",
+				templateName: "test",
+				existingPaths: ["src/old.ts"],
+				readExisting: async () => null,
+				onFile: (path, action) => activities.push({ path, action }),
+			});
+			expect(result.summary).toBe("Notes app");
+			expect(result.deletePaths).toEqual(["src/old.ts"]);
+			expect(result.upsertFiles.map((file) => file.path)).toEqual(["src/App.tsx", "src/components/Editor.tsx"]);
+			expect(result.upsertFiles[0].content).not.toContain("```");
+			expect(activities).toEqual([
+				{ path: "src/App.tsx", action: "create" },
+				{ path: "src/components/Editor.tsx", action: "create" },
+			]);
+			expect(fetchMock).toHaveBeenCalledTimes(3);
 		} finally {
 			fetchMock.mockRestore();
 		}

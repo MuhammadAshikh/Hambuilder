@@ -2,7 +2,7 @@ import { projectAiResponseSchema, type ProjectAiBatchItem } from "@hambuilder/sh
 import { z } from "zod";
 
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
-const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
+export const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 const MAX_OUTPUT_TOKENS = 128000;
 const MAX_TEXT_OUTPUT_TOKENS = 4096;
 const MAX_GENERATION_CONTINUATIONS = 2;
@@ -38,7 +38,7 @@ const anthropicBatchResultLineSchema = z.object({
 	}),
 });
 
-function anthropicHeaders(apiKey: string) {
+export function anthropicHeaders(apiKey: string) {
 	return {
 		"content-type": "application/json",
 		"x-api-key": apiKey,
@@ -66,7 +66,7 @@ function toAppCodeResponse(message: z.infer<typeof anthropicMessageSchema>) {
 	});
 }
 
-function assertOk(response: Response) {
+export function assertOk(response: Response) {
 	if (!response.ok) {
 		throw new AiGenerationError(`Model API returned HTTP ${response.status}.`);
 	}
@@ -365,22 +365,8 @@ async function readStructuredStream(
 	return { text, finishReason };
 }
 
-export async function generateStructuredAppChanges(
-	apiKey: string,
-	input: {
-		prompt: string;
-		templateName: string;
-		existingPaths: string[];
-		signal?: AbortSignal;
-		onFile?: (path: string, action: "edit" | "create") => void;
-	},
-) {
-	const startedAt = Date.now();
-	let firstTokenMs: number | null = null;
-	const systemPrompt = [
-		"You are Hambuilder's full-stack code generator.",
-		`Target template: ${input.templateName}.`,
-		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
+// Static rules shared by the single-call and per-file generators.
+export const APP_GENERATION_RULES: string[] = [
 		"Build a complete, polished product around the user's actual use case, not a generic dashboard or static mockup. Implement the main user journey end to end with working controls, realistic seeded content where appropriate, and useful loading, empty, success, and error states.",
 		"Use product-specific visual direction: a deliberate color palette, readable type hierarchy, consistent spacing, restrained shadows, clear navigation, and responsive layouts that feel designed for this product. Make primary actions obvious, provide hover/focus/disabled states, use accessible labels and semantic HTML, and avoid emoji as interface icons.",
 		"Keep implementation concise and cohesive. Reuse existing project patterns, avoid duplicate components and speculative features, and keep each output focused on files needed for this request. Do not omit functional details merely to save tokens.",
@@ -398,6 +384,25 @@ export async function generateStructuredAppChanges(
 		"Do NOT replace index.html with a standalone HTML-only app when building a React/Vite template.",
 		"Apply targeted file modifications instead of regenerating unrelated files.",
 		"Never include secrets, .env files, .git, or node_modules.",
+];
+
+export async function generateStructuredAppChanges(
+	apiKey: string,
+	input: {
+		prompt: string;
+		templateName: string;
+		existingPaths: string[];
+		signal?: AbortSignal;
+		onFile?: (path: string, action: "edit" | "create") => void;
+	},
+) {
+	const startedAt = Date.now();
+	let firstTokenMs: number | null = null;
+	const systemPrompt = [
+		"You are Hambuilder's full-stack code generator.",
+		`Target template: ${input.templateName}.`,
+		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
+			...APP_GENERATION_RULES,
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
 

@@ -60,6 +60,7 @@ import {
 	submitAppCodeBatch,
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
+import { generateAppChangesInParallel } from "./ai/file-generation";
 import {
 	DeploymentConfigError,
 	DeploymentFailedError,
@@ -1223,7 +1224,17 @@ async function runProjectGeneration(
 		};
 		stage = "generating app";
 		onProgress?.("generating");
-		let changes = await generateStructuredAppChanges(apiKey, generationInput);
+		let changes = await generateAppChangesInParallel(apiKey, {
+				...generationInput,
+				readExisting: async (path) => {
+					if (!head) return template.files.find((file) => file.path === path)?.content ?? null;
+					try {
+						return (await getFileContent(db, bucket, projectId, head.currentVersionId, path)).content;
+					} catch {
+						return null;
+					}
+				},
+			});
 		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
 		if (syntaxErrors.length > 0) {
 			stage = "repairing generated code";
