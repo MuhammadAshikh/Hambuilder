@@ -31,6 +31,7 @@ import {
 	deployProject,
 	exportProjectBundle,
 	generateProjectApp,
+	type GenerationActivity,
 	getProjectBackend,
 	getProjectDatabase,
 	getProjectDatabaseRow,
@@ -56,6 +57,24 @@ type LeftTab = "build" | "history" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage";
 type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
+
+// Short, human-readable line for one live build event (read, write, repair, done, retry).
+function describeActivity(activity: GenerationActivity): string {
+	switch (activity.kind) {
+		case "plan":
+			return activity.message ?? "Planned the app files.";
+		case "read":
+			return `Reading ${activity.path}`;
+		case "write":
+			return `Writing ${activity.path}`;
+		case "repair":
+			return `Fixing syntax errors in ${activity.path}`;
+		case "done":
+			return `Finished ${activity.path}`;
+		case "retry":
+			return activity.message ?? "Retrying.";
+	}
+}
 
 const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
 	{ id: "starting", label: "Preparing your project" },
@@ -301,6 +320,13 @@ export function BuilderStudio({
 	const [pendingPlan, setPendingPlan] = useState<{ prompt: string; plan: string } | null>(null);
 	const [planDraft, setPlanDraft] = useState("");
 	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
+	const [activityLog, setActivityLog] = useState<{ id: number; text: string }[]>([]);
+	const activityCounterRef = useRef(0);
+	function appendActivity(activity: GenerationActivity) {
+		const text = describeActivity(activity);
+		const id = ++activityCounterRef.current;
+		setActivityLog((items) => [...items.slice(-199), { id, text }]);
+	}
 	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
 	const buildAbortControllerRef = useRef<AbortController | null>(null);
 	const activeBuildPromptRef = useRef("");
@@ -424,6 +450,7 @@ export function BuilderStudio({
 	const generate = useMutation({
 		mutationFn: ({ prompt, plan, controller }: { prompt: string; plan?: string; controller: AbortController }) => {
 			setStreamedFiles([]);
+				setActivityLog([]);
 			setGenerationStage("starting");
 			return generateProjectApp(
 				projectId,
@@ -447,6 +474,7 @@ export function BuilderStudio({
 					if (knownStage) setGenerationStage(knownStage);
 				},
 				controller.signal,
+				(activity) => appendActivity(activity),
 			);
 		},
 		onSuccess: async (result) => {
@@ -1302,12 +1330,11 @@ export function BuilderStudio({
 															{status}
 														</span>
 													</div>
-													{stage.id === "generating" && streamedFiles.length > 0 && (
-														<ul className="mt-1 max-h-20 space-y-0.5 overflow-y-auto border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-400">
-															{streamedFiles.map(({ path, action }) => (
-																<li key={path} className="flex gap-1.5 truncate">
-																	<span className="shrink-0 text-zinc-500">{action}</span>
-																	<span className="truncate">{path}</span>
+													{stage.id === "generating" && activityLog.length > 0 && (
+														<ul className="mt-1 max-h-48 space-y-0.5 overflow-y-auto border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-400">
+															{activityLog.slice(-40).map((entry) => (
+																<li key={entry.id} className="flex gap-1.5 truncate">
+																																		<span className="truncate">{entry.text}</span>
 																</li>
 															))}
 														</ul>

@@ -148,6 +148,12 @@ export async function runAiBatch(projectId: string, prompts: string[]) {
 	return projectAiBatchResultsResponseSchema.parse(body).results;
 }
 
+export type GenerationActivity = {
+	kind: "plan" | "read" | "write" | "repair" | "done" | "retry";
+	path?: string;
+	message?: string;
+};
+
 export async function generateProjectApp(
 	projectId: string,
 	prompt: string,
@@ -156,6 +162,7 @@ export async function generateProjectApp(
 	plan?: string,
 	onProgress?: (stage: string) => void,
 	signal?: AbortSignal,
+	onActivity?: (activity: GenerationActivity) => void,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
@@ -189,6 +196,7 @@ export async function generateProjectApp(
 		};
 		if (event === "file" && data.path) onFile?.(data.path, data.action === "edit" ? "edit" : "create");
 		if (event === "progress" && data.stage) onProgress?.(data.stage);
+		if (event === "activity") onActivity?.(JSON.parse(rawData) as GenerationActivity);
 		if (event === "result") result = { status: data.status ?? 500, body: data.body };
 	};
 	for (;;) {

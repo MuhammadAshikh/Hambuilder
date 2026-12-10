@@ -12,15 +12,18 @@ import {
 import { findSyntaxErrors } from "./code-validation";
 
 // Parallel generation: one planning call decides the file set, then every file is written by its own
-// small call. This keeps each model response short, so complex apps finish in about the time of the
-// largest file instead of the time of the whole app, and no single response has to hold the full app.
+// small call. Each response stays short, so a complex app takes about as long as its largest file
+// instead of the whole app in sequence.
 
 const PLAN_MAX_TOKENS = 8192;
 const FILE_MAX_TOKENS = 64000;
 const PLAN_TIMEOUT_MS = 120_000;
 const FILE_TIMEOUT_MS = 300_000;
-const FILE_CONCURRENCY = 8;
+const FILE_CONCURRENCY = 12;
 const MAX_PLANNED_FILES = 60;
+const MAX_ATTEMPTS = 4;
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 529]);
+const MAX_RETRY_DELAY_MS = 20_000;
 
 const plannedFileSchema = z.object({
 	path: z.string().min(1).max(1024),
@@ -46,6 +49,13 @@ const messageSchema = z.object({
 export type PlannedFile = z.infer<typeof plannedFileSchema>;
 export type AppPlan = z.infer<typeof planSchema>;
 
+// Live updates shown in the build view. Only paths and short messages are sent, never file contents.
+export type GenerationActivity = {
+	kind: "plan" | "read" | "write" | "repair" | "done" | "retry";
+	path?: string;
+	message?: string;
+};
+
 type GenerationInput = {
 	prompt: string;
 	templateName: string;
@@ -54,33 +64,84 @@ type GenerationInput = {
 	readExisting: (path: string) => Promise<string | null>;
 	signal?: AbortSignal;
 	onFile?: (path: string, action: "edit" | "create") => void;
+	onActivity?: (activity: GenerationActivity) => void;
 };
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new DOMException("Build cancelled.", "AbortError"));
+			return;
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(new DOMException("Build cancelled.", "AbortError"));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+// Exponential backoff with jitter; honours Retry-After when the API sends it.
+function retryDelayMs(attempt: number, retryAfter: string | null): number {
+	const seconds = retryAfter ? Number(retryAfter) : Number.NaN;
+	if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+	return Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 500);
+}
 
 async function callModel(
 	apiKey: string,
-	options: { system: string; user: string; maxTokens: number; timeoutMs: number; signal?: AbortSignal },
+	options: {
+		system: string;
+		user: string;
+		maxTokens: number;
+		timeoutMs: number;
+		signal?: AbortSignal;
+		onRetry?: () => void;
+	},
 ) {
-	const timeout = AbortSignal.timeout(options.timeoutMs);
-	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
-		method: "POST",
-		headers: anthropicHeaders(apiKey),
-		body: JSON.stringify({
-			model: ANTHROPIC_MODEL,
-			max_tokens: options.maxTokens,
-			system: options.system,
-			messages: [{ role: "user", content: options.user }],
-		}),
-		signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
-	});
-	assertOk(response);
-	const message = messageSchema.parse(await response.json());
-	return {
-		text: message.content
-			.filter((block) => block.type === "text")
-			.map((block) => block.text ?? "")
-			.join(""),
-		truncated: message.stop_reason === "max_tokens",
-	};
+	for (let attempt = 1; ; attempt++) {
+		const timeout = AbortSignal.timeout(options.timeoutMs);
+		let response: Response;
+		try {
+			response = await fetch(ANTHROPIC_MESSAGES_URL, {
+				method: "POST",
+				headers: anthropicHeaders(apiKey),
+				body: JSON.stringify({
+					model: ANTHROPIC_MODEL,
+					max_tokens: options.maxTokens,
+					// Cache the shared rules so the parallel file requests reuse them.
+					system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
+					messages: [{ role: "user", content: options.user }],
+				}),
+				signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+			});
+		} catch (error) {
+			// Network failures are retried; timeouts and cancellation are not.
+			if (options.signal?.aborted || attempt >= MAX_ATTEMPTS || !(error instanceof TypeError)) throw error;
+			options.onRetry?.();
+			await sleep(retryDelayMs(attempt, null), options.signal);
+			continue;
+		}
+		if (RETRYABLE_STATUS.has(response.status) && attempt < MAX_ATTEMPTS) {
+			await response.body?.cancel();
+			options.onRetry?.();
+			await sleep(retryDelayMs(attempt, response.headers.get("retry-after")), options.signal);
+			continue;
+		}
+		assertOk(response);
+		const message = messageSchema.parse(await response.json());
+		return {
+			text: message.content
+				.filter((block) => block.type === "text")
+				.map((block) => block.text ?? "")
+				.join(""),
+			truncated: message.stop_reason === "max_tokens",
+		};
+	}
 }
 
 function toPublicError(error: unknown): Error {
@@ -139,6 +200,7 @@ async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan>
 		maxTokens: PLAN_MAX_TOKENS,
 		timeoutMs: PLAN_TIMEOUT_MS,
 		signal: input.signal,
+		onRetry: () => input.onActivity?.({ kind: "retry", message: "The AI service is busy. Retrying the plan." }),
 	});
 	if (truncated) throw new AiGenerationError("The app plan was too large. Try a shorter prompt.");
 	return parsePlan(text);
@@ -192,6 +254,7 @@ async function writeFile(
 		maxTokens: FILE_MAX_TOKENS,
 		timeoutMs: FILE_TIMEOUT_MS,
 		signal,
+		onRetry: () => input.onActivity?.({ kind: "retry", path: file.path, message: "The AI service is busy. Retrying." }),
 	});
 	if (truncated) {
 		throw new AiGenerationError(`${file.path} is too large for one pass. Split it into smaller files and retry.`);
@@ -202,16 +265,23 @@ async function writeFile(
 }
 
 async function generateFile(apiKey: string, input: GenerationInput, plan: AppPlan, file: PlannedFile, signal: AbortSignal) {
-	const current = file.action === "edit" ? await input.readExisting(file.path) : null;
+	let current: string | null = null;
+	if (file.action === "edit") {
+		input.onActivity?.({ kind: "read", path: file.path });
+		current = await input.readExisting(file.path);
+	}
+	input.onActivity?.({ kind: "write", path: file.path });
 	let content = await writeFile(apiKey, input, plan, file, current, signal);
 	let errors = findSyntaxErrors([{ path: file.path, content }]);
 	if (errors.length > 0) {
+		input.onActivity?.({ kind: "repair", path: file.path });
 		content = await writeFile(apiKey, input, plan, file, current, signal, errors.join("\n"));
 		errors = findSyntaxErrors([{ path: file.path, content }]);
 		if (errors.length > 0) {
 			throw new AiGenerationError(`Generated code has syntax errors. ${errors[0]}`);
 		}
 	}
+	input.onActivity?.({ kind: "done", path: file.path });
 	return { path: file.path, content };
 }
 
@@ -249,6 +319,7 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 		.map((file) => file.path);
 
 	// Show every planned file right away, before any content is written.
+	input.onActivity?.({ kind: "plan", message: `Planned ${writes.length} file${writes.length === 1 ? "" : "s"}.` });
 	for (const file of writes) input.onFile?.(file.path, file.action);
 
 	const controller = new AbortController();

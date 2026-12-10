@@ -60,7 +60,7 @@ import {
 	submitAppCodeBatch,
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
-import { generateAppChangesInParallel } from "./ai/file-generation";
+import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
 import {
 	DeploymentConfigError,
 	DeploymentFailedError,
@@ -1178,6 +1178,7 @@ async function runProjectGeneration(
 	body: ProjectGenerationRequest,
 	onFile?: (path: string, action: "edit" | "create") => void,
 	onProgress?: (stage: string) => void,
+	onActivity?: (activity: GenerationActivity) => void,
 ): Promise<Response> {
 	let stage = "checking project access";
 	try {
@@ -1226,6 +1227,7 @@ async function runProjectGeneration(
 		onProgress?.("generating");
 		let changes = await generateAppChangesInParallel(apiKey, {
 				...generationInput,
+				onActivity,
 				readExisting: async (path) => {
 					if (!head) return template.files.find((file) => file.path === path)?.content ?? null;
 					try {
@@ -1403,6 +1405,9 @@ app.post(
 					stage = nextStage;
 					void write("progress", { stage });
 				},
+					(activity) => {
+						void write("activity", activity);
+					},
 			).then(
 				(result) => {
 					response = result;

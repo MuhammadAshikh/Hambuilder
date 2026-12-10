@@ -320,6 +320,32 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
+	it("retries rate-limited plan requests before giving up", async () => {
+		const plan = { summary: "Tiny app", files: [{ path: "src/App.tsx", action: "create", purpose: "Root", interface: "" }] };
+		const fetchMock = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(new Response("busy", { status: 429 }))
+			.mockImplementation(async (_input, init) => {
+				const body = JSON.parse(String(init?.body)) as { max_tokens: number };
+				const text = body.max_tokens === 8192 ? JSON.stringify(plan) : "export default function App() { return null; }";
+				return new Response(JSON.stringify({ content: [{ type: "text", text }], stop_reason: "end_turn" }), {
+					headers: { "content-type": "application/json" },
+				});
+			});
+		try {
+			const result = await generateAppChangesInParallel("test-key", {
+				prompt: "Build a tiny app",
+				templateName: "test",
+				existingPaths: [],
+				readExisting: async () => null,
+			});
+			expect(result.upsertFiles.map((file) => file.path)).toEqual(["src/App.tsx"]);
+			expect(fetchMock).toHaveBeenCalledTimes(3);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("continues structured output when the model reaches its output-token limit", async () => {
 		const responseFor = (text: string, stopReason: string) =>
 			new Response(
