@@ -50,6 +50,7 @@ import {
 	updateProjectDatabaseRow,
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
+import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
 
 type ViewMode = "split" | "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
@@ -426,9 +427,11 @@ export function BuilderStudio({
 	});
 
 	const [selectedTable, setSelectedTable] = useState<string | null>(null);
+	const [tableOffset, setTableOffset] = useState(0);
 	const tableQuery = useQuery({
-		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable],
-		queryFn: () => getProjectDatabaseTable(projectId, selectedTable ?? ""),
+		queryKey: ["project-database-table", projectId, currentVersionId, selectedTable, tableOffset],
+		queryFn: () =>
+			getProjectDatabaseTable(projectId, selectedTable ?? "", { limit: TABLE_PAGE_SIZE, offset: tableOffset }),
 		enabled: Boolean(selectedTable && database?.provisioned),
 	});
 
@@ -1074,7 +1077,10 @@ export function BuilderStudio({
 													key={table.name}
 													type="button"
 													aria-pressed={selectedTable === table.name}
-													onClick={() => setSelectedTable(selectedTable === table.name ? null : table.name)}
+													onClick={() => {
+														setTableOffset(0);
+														setSelectedTable(selectedTable === table.name ? null : table.name);
+													}}
 													className={`flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-left text-xs hover:border-indigo-500/60 ${
 														selectedTable === table.name
 															? "border-indigo-500/60 bg-indigo-950/40"
@@ -1117,33 +1123,7 @@ export function BuilderStudio({
 										{tableQuery.data && tableQuery.data.rows.length === 0 && (
 											<p className="text-xs text-zinc-500">No rows yet.</p>
 										)}
-										{tableQuery.data && tableQuery.data.rows.length > 0 && (
-											<div className="max-h-96 overflow-auto rounded-md border border-zinc-800">
-												<table className="min-w-full text-left text-[11px]">
-													<thead className="sticky top-0 bg-zinc-900 text-zinc-400">
-														<tr>
-															{tableQuery.data.columns.map((column) => (
-																<th key={column} className="whitespace-nowrap px-2 py-1 font-mono font-medium">
-																	{column}
-																</th>
-															))}
-														</tr>
-													</thead>
-													<tbody className="text-zinc-200">
-														{tableQuery.data.rows.map((row, rowIndex) => (
-															<tr key={rowIndex} className="border-t border-zinc-800">
-																{tableQuery.data.columns.map((column) => (
-																	<td key={column} className="max-w-48 truncate whitespace-nowrap px-2 py-1 font-mono">
-																		{formatCell(row[column])}
-																	</td>
-																))}
-															</tr>
-														))}
-													</tbody>
-												</table>
-											</div>
-										)}
-										<p className="text-[11px] text-zinc-500">Showing up to 100 rows.</p>
+										{tableQuery.data && <DatabaseRowsPanel projectId={projectId} table={tableQuery.data} offset={tableOffset} onPageChange={setTableOffset} />}
 									</div>
 								)}
 							</div>

@@ -310,12 +310,22 @@ export async function listD1Tables(
 	return tables;
 }
 
-// Returns the columns and first rows of a user table, or null when no such user table exists.
+// Returns the columns and one page of rows of a user table, or null when no such user table exists.
+// Rows are ordered by primary key when the table has a single one, so pages are stable.
 export async function readD1TableRows(
 	credentials: CloudflareCredentials,
 	databaseId: string,
 	tableName: string,
-): Promise<{ name: string; columns: string[]; primaryKey: string | null; rows: Record<string, unknown>[] } | null> {
+	page: { limit?: number; offset?: number } = {},
+): Promise<{
+	name: string;
+	columns: string[];
+	primaryKey: string | null;
+	rows: Record<string, unknown>[];
+	totalRows: number;
+} | null> {
+	const limit = Math.min(Math.max(Math.floor(page.limit ?? D1_TABLE_ROW_LIMIT), 1), D1_TABLE_ROW_LIMIT);
+	const offset = Math.max(Math.floor(page.offset ?? 0), 0);
 	const escapedName = tableName.replace(/'/g, "''");
 	const [match] = await executeD1Statement(
 		credentials,
@@ -327,12 +337,20 @@ export async function readD1TableRows(
 	const name = String(match.name);
 	const quoted = `"${name.replace(/"/g, '""')}"`;
 	const columnRows = await executeD1Statement(credentials, databaseId, `PRAGMA table_info(${quoted})`);
-	const rows = await executeD1Statement(credentials, databaseId, `SELECT * FROM ${quoted} LIMIT ${D1_TABLE_ROW_LIMIT}`);
 	const keyColumns = columnRows.filter((row) => Number(row.pk) > 0);
+	const primaryKey = keyColumns.length === 1 ? String(keyColumns[0].name) : null;
+	const order = primaryKey ? ` ORDER BY ${quoteIdentifier(primaryKey)}` : "";
+	const [counted] = await executeD1Statement(credentials, databaseId, `SELECT COUNT(*) AS count FROM ${quoted}`);
+	const rows = await executeD1Statement(
+		credentials,
+		databaseId,
+		`SELECT * FROM ${quoted}${order} LIMIT ${limit} OFFSET ${offset}`,
+	);
 	return {
 		name,
 		columns: columnRows.map((row) => String(row.name)),
-		primaryKey: keyColumns.length === 1 ? String(keyColumns[0].name) : null,
+		primaryKey,
+		totalRows: Number(counted?.count ?? 0),
 		rows,
 	};
 }

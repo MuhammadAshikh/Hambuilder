@@ -1991,7 +1991,12 @@ app.get("/api/projects/:projectId/database/tables/:tableName", requireSession, a
 			return context.json(apiErrorResponseSchema.parse({ error: "Database not found." }), 404);
 		}
 		const credentials = requireCloudflareCredentials(context.env);
-		const table = await readD1TableRows(credentials, database.databaseId, context.req.param("tableName"));
+		const limit = Number(context.req.query("limit") ?? "");
+		const offset = Number(context.req.query("offset") ?? "");
+		const table = await readD1TableRows(credentials, database.databaseId, context.req.param("tableName"), {
+			limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+			offset: Number.isFinite(offset) && offset > 0 ? offset : undefined,
+		});
 		if (!table) {
 			return context.json(apiErrorResponseSchema.parse({ error: "Table not found." }), 404);
 		}

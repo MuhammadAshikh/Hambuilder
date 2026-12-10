@@ -72,6 +72,32 @@ async function createUserWithProject() {
 }
 
 describe("Platform Subsystems", () => {
+	it("pages table rows in primary-key order and clamps the page size", async () => {
+		const statements: string[] = [];
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+			const sql = (JSON.parse(String(init?.body)) as { sql: string }).sql;
+			statements.push(sql);
+			let results: Record<string, unknown>[];
+			if (sql.includes("sqlite_master")) results = [{ name: "items" }];
+			else if (sql.startsWith("PRAGMA")) results = [{ name: "id", pk: 1 }, { name: "name", pk: 0 }];
+			else if (sql.includes("COUNT(*)")) results = [{ count: 120 }];
+			else results = [{ id: 51, name: "Row 51" }];
+			return new Response(JSON.stringify({ success: true, result: [{ results }] }), {
+				headers: { "content-type": "application/json" },
+			});
+		});
+		try {
+			const table = await readD1TableRows({ accountId: "acct", apiToken: "token" }, "db-id", "items", {
+				limit: 500,
+				offset: 50,
+			});
+			expect(table).toMatchObject({ primaryKey: "id", totalRows: 120, rows: [{ id: 51, name: "Row 51" }] });
+			expect(statements).toContain(`SELECT * FROM "items" ORDER BY "id" LIMIT 100 OFFSET 50`);
+		} finally {
+			fetchMock.mockRestore();
+		}
+	});
+
 	it("numbers new migrations after the highest existing one", () => {
 		expect(nextMigrationPath([], "add_notes")).toBe("migrations/0001_add_notes.sql");
 		expect(

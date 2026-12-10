@@ -264,9 +264,14 @@ export async function provisionProjectDatabase(projectId: string): Promise<Proje
 	return projectDatabaseSchema.parse(body);
 }
 
-export async function getProjectDatabaseTable(projectId: string, tableName: string): Promise<ProjectDatabaseTable> {
+export async function getProjectDatabaseTable(
+	projectId: string,
+	tableName: string,
+	page: { limit: number; offset: number } = { limit: 50, offset: 0 },
+): Promise<ProjectDatabaseTable> {
+	const query = new URLSearchParams({ limit: String(page.limit), offset: String(page.offset) });
 	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}`,
+		`/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}?${query}`,
 		{ method: "GET" },
 		"Could not load the table.",
 	);

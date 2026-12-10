@@ -278,6 +278,7 @@ export const projectDatabaseTableSchema = z.object({
 	columns: z.array(z.string()),
 	primaryKey: z.string().nullable(),
 	rows: z.array(z.record(z.string(), z.unknown())),
+	totalRows: z.number().int().nonnegative(),
 });
 
 export type ProjectDatabaseTable = z.infer<typeof projectDatabaseTableSchema>;
