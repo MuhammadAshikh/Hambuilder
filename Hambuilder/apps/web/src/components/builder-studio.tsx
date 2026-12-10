@@ -45,6 +45,7 @@ import {
 	deleteProjectSecret,
 	runPreviewAuth,
 	runProjectSql,
+	saveProjectMigration,
 	saveProjectSecret,
 	updateProjectDatabaseRow,
 } from "../lib/api";
@@ -378,6 +379,15 @@ export function BuilderStudio({
 		onSuccess: () => {
 			void queryClient.invalidateQueries({ queryKey: ["project-database"] });
 			void queryClient.invalidateQueries({ queryKey: ["project-database-table"] });
+		},
+	});
+
+	const [migrationName, setMigrationName] = useState("");
+	const saveMigrationMutation = useMutation({
+		mutationFn: (request: { name: string; sql: string }) => saveProjectMigration(projectId, request),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ["project-database"] });
+			void queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 		},
 	});
 
@@ -864,7 +874,7 @@ export function BuilderStudio({
 										/>
 										<div className="flex items-center justify-between gap-2">
 											<p className="text-[11px] text-zinc-500">
-												Runs on the preview database. Schema changes made here are not saved as migrations.
+												Runs on the preview database only. Use Save as migration to keep a schema change in your app and its next deploy.
 											</p>
 											<button
 												type="button"
@@ -875,6 +885,34 @@ export function BuilderStudio({
 												{sqlMutation.isPending ? "Running…" : "Run"}
 											</button>
 										</div>
+										{/* Save the SQL as the next numbered migration: it is applied to the preview database and committed. */}
+										<div className="flex items-center gap-2">
+											<input
+												value={migrationName}
+												onChange={(event) => setMigrationName(event.target.value)}
+												placeholder="migration_name"
+												aria-label="Migration name"
+												className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-indigo-500 focus:outline-none"
+											/>
+											<button
+												type="button"
+												disabled={
+													!sqlText.trim() || !migrationName.trim() || saveMigrationMutation.isPending || !database?.provisioned
+												}
+												onClick={() => saveMigrationMutation.mutate({ name: migrationName.trim(), sql: sqlText })}
+												className="shrink-0 rounded-md border border-indigo-500/50 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-950 disabled:opacity-50"
+											>
+												{saveMigrationMutation.isPending ? "Saving…" : "Save as migration"}
+											</button>
+										</div>
+										{saveMigrationMutation.isSuccess && (
+											<p className="text-[11px] text-emerald-300">Saved as {saveMigrationMutation.data.path}.</p>
+										)}
+										{saveMigrationMutation.error && (
+											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+												{saveMigrationMutation.error.message}
+											</div>
+										)}
 										{sqlMutation.error && (
 											<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 												{sqlMutation.error.message}

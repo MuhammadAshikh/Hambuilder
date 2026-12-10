@@ -39,6 +39,8 @@ import {
 	projectPlanRequestSchema,
 	projectPlanResponseSchema,
 	projectSqlRequestSchema,
+	projectMigrationRequestSchema,
+	projectMigrationResultSchema,
 	projectSqlResultSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
@@ -61,6 +63,7 @@ import {
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
 import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
+import { nextMigrationPath } from "./database/migrations";
 import {
 	DeploymentConfigError,
 	DeploymentFailedError,
@@ -1867,6 +1870,53 @@ app.post("/api/projects/:projectId/database/query", requireSession, requireSameO
 				rows: rows.slice(0, 100),
 			}),
 		);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Saves SQL as the project's next numbered migration. The migration is applied to the preview database
+// first (a failing migration is rolled back and not saved), then committed as a new revision.
+app.post("/api/projects/:projectId/database/migrations", requireSession, requireSameOrigin, async (context) => {
+	const parsed = projectMigrationRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Enter a migration name and SQL." }), 400);
+	}
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (access.role !== "owner" && access.role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+	}
+	const statements = splitSqlStatements(parsed.data.sql);
+	if (statements.some(isTransactionControlStatement)) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Transactions are not supported in migrations." }), 400);
+	}
+	try {
+		const db = drizzle(context.env.DB);
+		const bucket = requireStorageBucket(context.env.STORAGE);
+		const credentials = requireCloudflareCredentials(context.env);
+		const bundle = await exportProjectBundle(db, bucket, projectId);
+		const path = nextMigrationPath(bundle.files.map((file) => file.path), parsed.data.name);
+		const content = `${parsed.data.sql.trim()}\n`;
+		const database = await ensureProjectDatabase(db, credentials, {
+			projectId,
+			projectSlug: access.project.slug,
+			environment: "preview",
+		});
+		await applyD1Migrations(credentials, database.databaseId, [...bundle.files, { path, content }]);
+		const { version } = await commitRevision(db, bucket, {
+			orgId: access.project.organizationId,
+			projectId,
+			userId: context.get("userId"),
+			checkpointType: "manual",
+			message: `Add ${path}`,
+			upsertFiles: [{ path, content }],
+			deletePaths: [],
+		});
+		return context.json(projectMigrationResultSchema.parse({ path, versionId: version.id }), 201);
 	} catch (error) {
 		return handleSubsystemError(context, error);
 	}

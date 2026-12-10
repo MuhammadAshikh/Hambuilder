@@ -19,6 +19,8 @@ import {
 	projectPlanResponseSchema,
 	projectResponseSchema,
 	projectSqlResultSchema,
+	projectMigrationResultSchema,
+	type ProjectMigrationResult,
 	projectVersionSchema,
 	stackSelectionSchema,
 	type AuthSessionResponse,
@@ -322,6 +324,18 @@ export async function runProjectSql(projectId: string, sql: string): Promise<Pro
 		"Could not run the SQL.",
 	);
 	return projectSqlResultSchema.parse(body);
+}
+
+export async function saveProjectMigration(
+	projectId: string,
+	request: { name: string; sql: string },
+): Promise<ProjectMigrationResult> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/database/migrations`,
+		{ method: "POST", body: JSON.stringify(request) },
+		"Could not save the migration.",
+	);
+	return projectMigrationResultSchema.parse(body);
 }
 
 export async function runPreviewAuth(projectId: string, request: PreviewAuthRequest): Promise<PreviewAuthResponse> {

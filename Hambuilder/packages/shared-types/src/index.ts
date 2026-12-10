@@ -342,6 +342,24 @@ export const projectSqlResultSchema = z.object({
 
 export type ProjectSqlResult = z.infer<typeof projectSqlResultSchema>;
 
+// Saves SQL as the next numbered migration (migrations/NNNN_name.sql) in the project's source.
+export const projectMigrationRequestSchema = z
+	.object({
+		name: z
+			.string()
+			.trim()
+			.regex(/^[a-z][a-z0-9_]{0,39}$/, "Use lowercase letters, numbers and underscores."),
+		sql: z.string().trim().min(1).max(64000),
+	})
+	.strict();
+
+export const projectMigrationResultSchema = z.object({
+	path: z.string().min(1),
+	versionId: z.string().min(1),
+});
+
+export type ProjectMigrationResult = z.infer<typeof projectMigrationResultSchema>;
+
 export const projectDatabaseAskRequestSchema = z.object({ question: z.string().trim().min(1).max(1000) }).strict();
 
 export const projectDatabaseAskResultSchema = z.object({

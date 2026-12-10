@@ -12,6 +12,7 @@ import {
 } from "../src/cloudflare/d1";
 import { selectStackForPrompt } from "../src/templates/registry";
 import { findSyntaxErrors } from "../src/ai/code-validation";
+import { nextMigrationPath } from "../src/database/migrations";
 import { generateStructuredAppChanges } from "../src/ai/anthropic";
 import { generateAppChangesInParallel } from "../src/ai/file-generation";
 
@@ -71,6 +72,15 @@ async function createUserWithProject() {
 }
 
 describe("Platform Subsystems", () => {
+	it("numbers new migrations after the highest existing one", () => {
+		expect(nextMigrationPath([], "add_notes")).toBe("migrations/0001_add_notes.sql");
+		expect(
+			nextMigrationPath(["migrations/0001_init.sql", "migrations/0002_auth_storage.sql", "src/App.tsx"], "add_notes"),
+		).toBe("migrations/0003_add_notes.sql");
+		// Gaps and non-numbered files do not reuse or lower the number.
+		expect(nextMigrationPath(["migrations/0007_x.sql", "migrations/notes.sql"], "y")).toBe("migrations/0008_y.sql");
+	});
+
 	it("reports syntax errors in generated TSX so broken code is not saved", () => {
 		const errors = findSyntaxErrors([
 			{ path: "src/App.tsx", content: "export default function App() {\n\treturn <div>ok</div>;\n}" },
