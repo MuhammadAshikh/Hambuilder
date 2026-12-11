@@ -15,9 +15,12 @@ import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./co
 // small call. Each response stays short, so a complex app takes about as long as its largest file
 // instead of the whole app in sequence.
 
-const PLAN_MAX_TOKENS = 8192;
+// The planner and the file writers both use the fast model. The plan carries the design direction, data
+// model and interfaces, so each file call stays small and consistent with the rest of the app.
+const PLANNER_MODEL = "claude-haiku-5-5";
+const PLAN_MAX_TOKENS = 16000;
 const FILE_MAX_TOKENS = 64000;
-const PLAN_TIMEOUT_MS = 120_000;
+const PLAN_TIMEOUT_MS = 240_000;
 const FILE_TIMEOUT_MS = 300_000;
 const FILE_CONCURRENCY = 12;
 const MAX_PLANNED_FILES = 60;
@@ -60,6 +63,8 @@ type GenerationInput = {
 	prompt: string;
 	templateName: string;
 	existingPaths: string[];
+	// Template-owned files the model must not write or delete (for example, authentication).
+	protectedPaths?: string[];
 	// Returns the current content of an existing project file, or null when it is unavailable.
 	readExisting: (path: string) => Promise<string | null>;
 	signal?: AbortSignal;
@@ -95,6 +100,8 @@ function retryDelayMs(attempt: number, retryAfter: string | null): number {
 async function callModel(
 	apiKey: string,
 	options: {
+		model?: string;
+		effort?: "high";
 		system: string;
 		user: string;
 		maxTokens: number;
@@ -111,8 +118,9 @@ async function callModel(
 				method: "POST",
 				headers: anthropicHeaders(apiKey),
 				body: JSON.stringify({
-					model: ANTHROPIC_MODEL,
+					model: options.model ?? ANTHROPIC_MODEL,
 					max_tokens: options.maxTokens,
+						...(options.effort ? { output_config: { effort: options.effort } } : {}),
 					// Cache the shared rules so the parallel file requests reuse them.
 					system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
 					messages: [{ role: "user", content: options.user }],
@@ -188,15 +196,19 @@ async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan>
 		"You are Hambuilder's software architect. You decide which files make up a web app before any code is written.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
-		"Plan a complete, polished product around the user's actual use case. Think through the screens, the data, and the file structure. Size the file count to the app: a small tool needs a few files, a large app can use up to 60, with one component per file where that keeps things clear.",
+		"Plan a complete, polished product around the user's actual use case. Work through these before listing files: (1) the user roles and the main journeys end to end, including what happens on errors and empty data; (2) the data model: every table, its columns, relations and which API route reads or writes it; (3) the screens and their states (loading, empty, error, success) and how they navigate; (4) the shared UI pieces (layout, forms, tables, dialogs, toasts) that several screens reuse. Size the file count to the app: a small tool needs a few files, a complex product (several screens, several tables, roles, dashboards, search or workflows) needs 15 to 60 focused files. Put each screen, each reusable component and each route group in its own file.",
+			"For a complex product, the summary must name the data model in one line per table and the journeys the app supports, so the file writers can keep every screen consistent with the same data.",
 		"For each file give: path; action (create for a new file, edit for an existing file that must change, delete for a file to remove); purpose (one sentence); and interface (the exports it provides, the props or types other files rely on, and the project files it imports). Files are written in parallel from this plan, so interfaces must match exactly across files.",
 		"List only files that must be created, changed, or deleted. Leave untouched files out.",
+			`Protected files (template-owned; never plan them): ${(input.protectedPaths ?? []).join(", ") || "none"}. Build the feature screens in src/Home.tsx and its components, and backend routes in src/server/routes.ts.`,
+			"Before listing files, decide the design direction: palette, type scale, spacing, radius, and component style. Name it in the summary and make every file use the same tokens and classes so the app looks like one product.",
 		...APP_GENERATION_RULES,
 		'Respond ONLY with valid JSON: {"summary": string, "files": [{"path": string, "action": "create" | "edit" | "delete", "purpose": string, "interface": string}]}.',
 	].join("\n");
 	const { text, truncated } = await callModel(apiKey, {
 		system,
 		user: input.prompt,
+		model: PLANNER_MODEL,
 		maxTokens: PLAN_MAX_TOKENS,
 		timeoutMs: PLAN_TIMEOUT_MS,
 		signal: input.signal,
@@ -356,10 +368,13 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 	const planMs = Date.now() - startedAt;
 
 	const existing = new Set(input.existingPaths);
-	const writes = plan.files
+	const protectedSet = new Set(input.protectedPaths ?? []);
+		const writes = plan.files
+			.filter((file) => !protectedSet.has(file.path))
 		.filter((file) => file.action !== "delete")
 		.map((file) => ({ ...file, action: existing.has(file.path) ? ("edit" as const) : ("create" as const) }));
 	const deletePaths = plan.files
+			.filter((file) => !protectedSet.has(file.path))
 		.filter((file) => file.action === "delete" && existing.has(file.path))
 		.map((file) => file.path);
 

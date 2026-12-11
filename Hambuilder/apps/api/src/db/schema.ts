@@ -220,6 +220,8 @@ export const projectVersion = sqliteTable(
 		manifestR2Key: text("manifest_r2_key").notNull(),
 		fileCount: integer("file_count").notNull(),
 		totalBytes: integer("total_bytes").notNull(),
+		// JSON BuildRecord for AI builds (prompt, steps, summary); null for other checkpoints.
+		buildJson: text("build_json"),
 		createdBy: text("created_by")
 			.notNull()
 			.references(() => user.id, { onDelete: "restrict" }),

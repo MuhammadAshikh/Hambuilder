@@ -397,7 +397,7 @@ describe("Platform Subsystems", () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
 			const body = JSON.parse(String(init?.body)) as { max_tokens: number; messages: { content: string }[] };
 			const user = body.messages[0].content;
-			if (body.max_tokens === 8192) return reply(JSON.stringify(plan));
+			if (body.max_tokens === 16000) return reply(JSON.stringify(plan));
 			if (user.includes("Target file: src/App.tsx")) {
 				return reply("```tsx\nimport { Editor } from './components/Editor';\nexport default function App() { return <Editor />; }\n```");
 			}
@@ -427,14 +427,45 @@ describe("Platform Subsystems", () => {
 		}
 	});
 
-	it("retries rate-limited plan requests before giving up", async () => {
+	it("never plans or deletes protected template files", async () => {
+			const plan = {
+				summary: "Notes app",
+				files: [
+					{ path: "src/App.tsx", action: "edit", purpose: "Shell", interface: "" },
+					{ path: "src/server/auth.ts", action: "delete", purpose: "Remove", interface: "" },
+					{ path: "src/Home.tsx", action: "create", purpose: "Home", interface: "export Home" },
+				],
+			};
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+				const body = JSON.parse(String(init?.body)) as { max_tokens: number };
+				const text = body.max_tokens === 16000 ? JSON.stringify(plan) : "export function Home() { return null; }";
+				return new Response(JSON.stringify({ content: [{ type: "text", text }], stop_reason: "end_turn" }), {
+					headers: { "content-type": "application/json" },
+				});
+			});
+			try {
+				const result = await generateAppChangesInParallel("test-key", {
+					prompt: "Build a notes app",
+					templateName: "test",
+					existingPaths: ["src/App.tsx", "src/server/auth.ts"],
+					protectedPaths: ["src/App.tsx", "src/server/auth.ts"],
+					readExisting: async () => null,
+				});
+				expect(result.upsertFiles.map((file) => file.path)).toEqual(["src/Home.tsx"]);
+				expect(result.deletePaths).toEqual([]);
+			} finally {
+				fetchMock.mockRestore();
+			}
+		});
+
+		it("retries rate-limited plan requests before giving up", async () => {
 		const plan = { summary: "Tiny app", files: [{ path: "src/App.tsx", action: "create", purpose: "Root", interface: "" }] };
 		const fetchMock = vi
 			.spyOn(globalThis, "fetch")
 			.mockResolvedValueOnce(new Response("busy", { status: 429 }))
 			.mockImplementation(async (_input, init) => {
 				const body = JSON.parse(String(init?.body)) as { max_tokens: number };
-				const text = body.max_tokens === 8192 ? JSON.stringify(plan) : "export default function App() { return null; }";
+				const text = body.max_tokens === 16000 ? JSON.stringify(plan) : "export default function App() { return null; }";
 				return new Response(JSON.stringify({ content: [{ type: "text", text }], stop_reason: "end_turn" }), {
 					headers: { "content-type": "application/json" },
 				});

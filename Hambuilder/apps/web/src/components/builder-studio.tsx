@@ -5,16 +5,13 @@ import {
 	Check,
 	Cloud,
 	Code2,
-	Columns2,
 	Copy,
 	Download,
 	Eye,
 	FileCode2,
-	History,
 	Monitor,
 	RefreshCw,
 	Rocket,
-	RotateCcw,
 	Save,
 	Send,
 	Smartphone,
@@ -22,7 +19,8 @@ import {
 	Square,
 } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import type { ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
+import type { BuildStep, ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
+import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
 import {
 	ApiError,
 	commitProjectRevision,
@@ -54,9 +52,9 @@ import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
 import { CloudDeployPanel } from "./cloud-deploy-panel";
 import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../lib/cloud-requirements";
 
-type ViewMode = "split" | "preview" | "code";
+type ViewMode = "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
-type LeftTab = "build" | "history" | "database";
+type LeftTab = "build" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage" | "deploy";
 type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
@@ -101,6 +99,9 @@ type PreviewApiRequest = { type: string; id: number; method: string; pathname: s
 
 // Sign-in tokens for each project's preview, held only in this tab. A reload signs the preview out.
 const previewAuthTokens = new Map<string, string>();
+
+// Mirrors RESERVED_TABLE_NAMES in the API: credential and session tables are never served by the generic preview API.
+const RESERVED_PREVIEW_TABLES = ["users", "sessions", "files", "app_meta"];
 
 function previewAuthAction(method: string, route: string | undefined): "signup" | "login" | "logout" | "me" | null {
 	if (method === "POST" && (route === "signup" || route === "login" || route === "logout")) return route;
@@ -170,7 +171,11 @@ async function answerPreviewApiRequest(
 		return { status: 404, body: { error: `No preview table matches /api/${resource}.` } };
 	}
 
-	let values: Record<string, unknown> = {};
+	if (RESERVED_PREVIEW_TABLES.includes(tableName)) {
+			return { status: 403, body: { error: `/api/${resource} is reserved for sign-in and is not served by the preview API.` } };
+		}
+
+		let values: Record<string, unknown> = {};
 	if (body) {
 		const parsed: unknown = JSON.parse(body);
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -312,14 +317,14 @@ export function BuilderStudio({
 	const queryClient = useQueryClient();
 	const [input, setInput] = useState(initialPrompt ?? "");
 	const [leftTab, setLeftTab] = useState<LeftTab>("build");
-	const [viewMode, setViewMode] = useState<ViewMode>("split");
+	const [viewMode, setViewMode] = useState<ViewMode>("preview");
 	const [deviceMode, setDeviceMode] = useState<DeviceMode>("desktop");
 	const [previewKey, setPreviewKey] = useState(0);
 	const [copied, setCopied] = useState(false);
 	const [selectedPath, setSelectedPath] = useState<string>("");
 	const [draftFiles, setDraftFiles] = useState<Record<string, string>>({});
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
-	const [lastSummary, setLastSummary] = useState<string | null>(null);
+	const [liveSteps, setLiveSteps] = useState<BuildStep[]>([]);
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
 	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
 	const [activityLog, setActivityLog] = useState<{ id: number; text: string }[]>([]);
@@ -327,6 +332,8 @@ export function BuilderStudio({
 	function appendActivity(activity: GenerationActivity) {
 		const text = describeActivity(activity);
 		const id = ++activityCounterRef.current;
+		const step = stepFromActivity(activity);
+		if (step) setLiveSteps((items) => [...items, step]);
 		setActivityLog((items) => [...items.slice(-199), { id, text }]);
 	}
 	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
@@ -472,6 +479,7 @@ export function BuilderStudio({
 		mutationFn: ({ prompt, plan, controller }: { prompt: string; plan?: string; controller: AbortController }) => {
 			setStreamedFiles([]);
 				setActivityLog([]);
+				setLiveSteps([]);
 			setGenerationStage("starting");
 			return generateProjectApp(
 				projectId,
@@ -498,9 +506,8 @@ export function BuilderStudio({
 				(activity) => appendActivity(activity),
 			);
 		},
-		onSuccess: async (result) => {
-			setLastSummary(`${result.summary} (${result.stack.templateId})`);
-			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
+		onSuccess: async () => {
+						await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 			setPreviewKey((k) => k + 1);
 		},
 		onSettled: (_data, _error, variables) => {
@@ -675,8 +682,7 @@ export function BuilderStudio({
 					>
 						{(
 							[
-								{ id: "split", label: "Split", icon: Columns2 },
-								{ id: "preview", label: "Preview", icon: Eye },
+																{ id: "preview", label: "Preview", icon: Eye },
 								{ id: "code", label: "Code", icon: Code2 },
 							] as const
 						).map(({ id, label, icon: Icon }) => (
@@ -782,18 +788,6 @@ export function BuilderStudio({
 							}`}
 						>
 							Build
-						</button>
-						<button
-							type="button"
-							onClick={() => setLeftTab("history")}
-							className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
-								leftTab === "history"
-									? "border-indigo-500 text-white"
-									: "border-transparent text-zinc-400 hover:text-zinc-200"
-							}`}
-						>
-							<History size={12} aria-hidden="true" />
-							Versions ({versionsQuery.data?.versions.length ?? 0})
 						</button>
 						<button
 							type="button"
@@ -1195,16 +1189,29 @@ export function BuilderStudio({
 									</div>
 								)}
 							</div>
-						) : leftTab === "build" ? (
+						) : (
 							<div className="space-y-4">
 
 
 
-								{lastSummary && (
-									<div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 p-3 text-xs text-emerald-200">
-										{lastSummary}
-									</div>
+								{generate.isPending && (
+									<LiveBuild
+										prompt={activeBuildPromptRef.current}
+										steps={[
+											...streamedFiles.map((file) => ({
+												action: file.action === "Editing" ? ("edited" as const) : ("created" as const),
+												path: file.path,
+											})),
+											...liveSteps,
+										]}
+									/>
 								)}
+								<BuildHistory
+									versions={versionsQuery.data?.versions ?? []}
+									currentVersionId={currentVersionId}
+									restorePending={restore.isPending}
+									onRestore={(versionId) => restore.mutate(versionId)}
+								/>
 
 								{deployedUrl && (
 									<div className="rounded-xl border border-indigo-500/30 bg-indigo-950/30 p-3 text-xs text-indigo-200">
@@ -1226,77 +1233,12 @@ export function BuilderStudio({
 									</div>
 								)}
 
-								{filePaths.length > 0 && (
-									<div>
-										<div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-											Project files ({filePaths.length})
-										</div>
-										<ul className="space-y-1">
-											{filePaths.map((path) => (
-												<li key={path}>
-													<button
-														type="button"
-														onClick={() => setSelectedPath(path)}
-														className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition ${
-															selectedPath === path
-																? "bg-indigo-600/20 text-indigo-300"
-																: "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-														}`}
-													>
-														<FileCode2 size={13} aria-hidden="true" />
-														<span className="truncate">{path}</span>
-														{dirtyPaths.has(path) && (
-															<span className="ml-auto text-[10px] text-amber-400">●</span>
-														)}
-													</button>
-												</li>
-											))}
-										</ul>
-									</div>
-								)}
 
 								{generate.isError && generate.error.name !== "AbortError" && (
 									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
 										{generate.error.message}
 									</div>
 								)}
-							</div>
-						) : (
-							<div className="space-y-2.5">
-								{versionsQuery.data?.versions.map((ver) => {
-									const isCurrent = ver.id === currentVersionId;
-									return (
-										<div
-											key={ver.id}
-											className={`rounded-xl border p-3 ${
-												isCurrent
-													? "border-indigo-500 bg-indigo-950/30"
-													: "border-zinc-800 bg-zinc-900/60"
-											}`}
-										>
-											<div className="flex items-center justify-between gap-2">
-												<span className="text-xs font-semibold text-zinc-200">
-													Rev #{ver.revisionNumber} · {ver.checkpointType}
-												</span>
-												{!isCurrent && (
-													<button
-														type="button"
-														disabled={restore.isPending}
-														onClick={() => restore.mutate(ver.id)}
-														className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
-													>
-														<RotateCcw size={11} aria-hidden="true" />
-														Restore
-													</button>
-												)}
-											</div>
-											<p className="mt-1 text-xs text-zinc-400">{ver.message}</p>
-											<div className="mt-1.5 text-[11px] text-zinc-500">
-												{ver.fileCount} files · {Math.round(ver.totalBytes / 1024)} KB
-											</div>
-										</div>
-									);
-								})}
 							</div>
 						)}
 					</div>
@@ -1497,9 +1439,32 @@ export function BuilderStudio({
 							</p>
 						</div>
 					) : (
-						<div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-zinc-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
-							{(viewMode === "split" || viewMode === "code") && (
-								<div className={`flex min-h-0 flex-col ${viewMode === "code" ? "lg:col-span-2" : ""}`}>
+						<div className="flex min-h-0 flex-1 divide-x divide-zinc-800">
+							{viewMode === "code" && (
+								<nav aria-label="Project files" className="w-60 shrink-0 space-y-0.5 overflow-y-auto bg-zinc-950 p-2">
+									<div className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+										Files ({filePaths.length})
+									</div>
+									{filePaths.map((path) => (
+										<button
+											key={path}
+											type="button"
+											onClick={() => setSelectedPath(path)}
+											className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-[11px] transition ${
+												selectedPath === path
+													? "bg-indigo-600/20 text-indigo-300"
+													: "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+											}`}
+										>
+											<FileCode2 size={12} aria-hidden="true" />
+											<span className="truncate">{path}</span>
+											{dirtyPaths.has(path) && <span className="ml-auto text-[10px] text-amber-400">●</span>}
+										</button>
+									))}
+								</nav>
+							)}
+							{viewMode === "code" && (
+								<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 									<div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">
 										<span className="truncate font-mono">{selectedPath || "Code"}</span>
 										<span className="text-zinc-500">Editable</span>
@@ -1528,10 +1493,10 @@ export function BuilderStudio({
 								</div>
 							)}
 
-							{(viewMode === "split" || viewMode === "preview") && (
+							{viewMode === "preview" && (
 								<div
 									className={`flex min-h-0 flex-col bg-zinc-950 ${
-										viewMode === "preview" ? "lg:col-span-2" : ""
+										"flex-1"
 									}`}
 								>
 									<div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">

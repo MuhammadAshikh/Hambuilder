@@ -161,6 +161,22 @@ export const projectFileMetaSchema = z.object({
 
 export type ProjectFileMeta = z.infer<typeof projectFileMetaSchema>;
 
+export const buildStepSchema = z.object({
+	action: z.enum(["planned", "read", "created", "edited", "fixed", "deleted", "note"]),
+	path: z.string().max(1024).optional(),
+	message: z.string().max(300).optional(),
+});
+
+// What one build did: the user's request, each step the generator took, and its final summary.
+export const buildRecordSchema = z.object({
+	prompt: z.string().max(4000),
+	summary: z.string().max(240),
+	steps: z.array(buildStepSchema).max(600),
+});
+
+export type BuildStep = z.infer<typeof buildStepSchema>;
+export type BuildRecord = z.infer<typeof buildRecordSchema>;
+
 export const projectVersionSchema = z.object({
 	id: identifierSchema,
 	projectId: identifierSchema,
@@ -169,6 +185,7 @@ export const projectVersionSchema = z.object({
 	checkpointType: checkpointTypeSchema,
 	message: z.string().min(1).max(240),
 	manifestHash: z.string().length(64),
+	build: buildRecordSchema.nullish(),
 	fileCount: z.number().int().nonnegative(),
 	totalBytes: z.number().int().nonnegative(),
 	createdAt: z.iso.datetime(),

@@ -63,6 +63,7 @@ import {
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
 import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
+import { createBuildRecorder } from "./ai/build-record";
 import { nextMigrationPath } from "./database/migrations";
 import {
 	DeploymentConfigError,
@@ -118,6 +119,7 @@ import {
 } from "./storage/r2";
 import {
 	STARTER_TEMPLATES,
+	FULLSTACK_PROTECTED_PATHS,
 	selectStackForPrompt,
 	type StarterTemplateId,
 } from "./templates/registry";
@@ -1201,6 +1203,9 @@ async function runProjectGeneration(
 		const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
 		const stack = selectStackForPrompt(prompt, body.templateId);
 		const template = STARTER_TEMPLATES[stack.templateId];
+			// Sign-in files belong to the template: generated changes never touch them, and every build restores them.
+			const protectedPaths = stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+			const build = createBuildRecorder(body.prompt);
 		const authNote =
 			stack.templateId !== "fullstack-cloudflare"
 				? ""
@@ -1221,17 +1226,24 @@ async function runProjectGeneration(
 		existingPaths = template.files.map((f) => f.path);
 	}
 		const generationInput = {
+				protectedPaths,
 			prompt: authNote ? `${prompt}\n\n${authNote}` : prompt,
 			templateName: template.name,
 			existingPaths,
 			signal: context.req.raw.signal,
-			onFile,
+			onFile: (path: string, action: "edit" | "create") => {
+					build.file(path, action);
+					onFile?.(path, action);
+				},
 		};
 		stage = "generating app";
 		onProgress?.("generating");
 		let changes = await generateAppChangesInParallel(apiKey, {
 				...generationInput,
-				onActivity,
+				onActivity: (activity) => {
+						build.activity(activity);
+						onActivity?.(activity);
+					},
 				readExisting: async (path) => {
 					if (!head) return template.files.find((file) => file.path === path)?.content ?? null;
 					try {
@@ -1266,9 +1278,16 @@ async function runProjectGeneration(
 		stage = "saving generated files";
 		onProgress?.("saving");
 		// A project's first generation saves the starter template and AI changes as one revision.
-		const baseFiles = head ? [] : template.files.filter((f) => !changes.deletePaths.includes(f.path));
+		const safeDeletePaths = changes.deletePaths.filter((path) => !protectedPaths.includes(path));
+			// Edits restore only protected and missing template files; a first build saves the whole template.
+			const baseFiles = head
+				? template.files.filter(
+						(f) => protectedPaths.includes(f.path) || (protectedPaths.length > 0 && !existingPaths.includes(f.path)),
+					)
+				: template.files.filter((f) => !safeDeletePaths.includes(f.path));
+			const generatedFiles = changes.upsertFiles.filter((f) => !protectedPaths.includes(f.path));
 		const upsertFiles = [
-			...new Map([...baseFiles, ...changes.upsertFiles].map((f) => [f.path, f])).values(),
+			...new Map([...baseFiles, ...generatedFiles].map((f) => [f.path, f])).values(),
 		];
 
 		const saveStartedAt = Date.now();
@@ -1279,7 +1298,8 @@ async function runProjectGeneration(
 			checkpointType: "post_ai",
 			message: changes.summary,
 			upsertFiles,
-			deletePaths: changes.deletePaths,
+			deletePaths: safeDeletePaths,
+				build: build.finish(changes.summary, safeDeletePaths),
 		});
 		console.info(
 			JSON.stringify({

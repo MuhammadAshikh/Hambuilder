@@ -17,13 +17,777 @@ const PINNED_VERSIONS = {
 	lucideReact: "0.577.0",
 	hono: "4.12.9",
 	drizzleOrm: "1.0.0-beta.19",
-	betterAuth: "1.5.5",
 	zod: "4.3.6",
 	vite: "8.4.0",
 	typescript: "5.9.3",
 	tailwindcss: "4.3.5",
 	wrangler: "4.171.0",
 };
+
+// Files the template owns when the app has sign-in. The generator never writes these, and every build
+// restores them, so generated features cannot break or remove authentication.
+export const FULLSTACK_PROTECTED_PATHS = [
+	"wrangler.jsonc",
+	"src/worker.ts",
+	"src/server/auth.ts",
+	"src/lib/api.ts",
+	"src/auth/AuthGate.tsx",
+	"src/App.tsx",
+	"migrations/0001_init.sql",
+	"migrations/0002_auth_storage.sql",
+];
+
+// Tables the generic preview API must never expose: they hold credentials and sessions.
+export const RESERVED_TABLE_NAMES = ["users", "sessions", "files", "app_meta"];
+
+const FULLSTACK_FILES: { path: string; content: string }[] = [
+	{
+		path: "package.json",
+		content: JSON.stringify(
+			{
+				name: "generated-fullstack-app",
+				private: true,
+				version: "0.1.0",
+				type: "module",
+				scripts: {
+					dev: "wrangler dev",
+					build: "tsc --noEmit && vite build",
+					deploy: "wrangler deploy",
+				},
+				dependencies: {
+					hono: PINNED_VERSIONS.hono,
+					"lucide-react": PINNED_VERSIONS.lucideReact,
+					react: PINNED_VERSIONS.react,
+					"react-dom": PINNED_VERSIONS.reactDom,
+					"react-router-dom": PINNED_VERSIONS.reactRouterDom,
+					zod: PINNED_VERSIONS.zod,
+				},
+				devDependencies: {
+					"@tailwindcss/vite": PINNED_VERSIONS.tailwindcss,
+					tailwindcss: PINNED_VERSIONS.tailwindcss,
+					typescript: PINNED_VERSIONS.typescript,
+					vite: PINNED_VERSIONS.vite,
+					wrangler: PINNED_VERSIONS.wrangler,
+				},
+			},
+			null,
+			2,
+		),
+	},
+	{
+		path: "wrangler.jsonc",
+		content: JSON.stringify(
+			{
+				name: "generated-app",
+				main: "src/worker.ts",
+				compatibility_date: "2026-12-02",
+				compatibility_flags: ["nodejs_compat"],
+				assets: { directory: "dist", run_worker_first: ["/api/*"] },
+				r2_buckets: [{ binding: "STORAGE", bucket_name: "generated-app-files" }],
+			},
+			null,
+			2,
+		),
+	},
+	{
+		path: "src/worker.ts",
+		content: String.raw`import { Hono } from "hono";
+import { type AppEnv, registerAuthRoutes, requireUser } from "./server/auth";
+import { registerAppRoutes } from "./server/routes";
+
+// Protected entry point: health, file storage, sign-in routes, then the app's own routes from src/server/routes.ts.
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_FILE_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "text/plain",
+  "text/csv",
+  "application/json",
+];
+
+const app = new Hono<AppEnv>();
+
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-content-type-options", "nosniff");
+  c.header("referrer-policy", "strict-origin-when-cross-origin");
+});
+
+app.get("/api/health", async (c) => {
+  await c.env.DB.prepare("SELECT 1").first();
+  return c.json({ status: "ok" });
+});
+
+registerAuthRoutes(app);
+
+app.get("/api/files", requireUser, async (c) => {
+  const user = c.get("user");
+  const { results } = await c.env.DB.prepare(
+    "SELECT id, name, mime_type, size, created_at FROM files WHERE owner_id = ? ORDER BY created_at DESC",
+  )
+    .bind(user.id)
+    .all();
+  return c.json(results);
+});
+
+app.post("/api/files", requireUser, async (c) => {
+  const user = c.get("user");
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return c.json({ error: "Attach a file in the file field" }, 400);
+  if (file.size === 0) return c.json({ error: "The file is empty" }, 400);
+  if (file.size > MAX_FILE_BYTES) return c.json({ error: "Files must be 5 MB or smaller" }, 413);
+  if (!ALLOWED_FILE_TYPES.includes(file.type)) return c.json({ error: "This file type is not allowed" }, 415);
+  const id = crypto.randomUUID();
+  const storageKey = "users/" + user.id + "/" + id;
+  const name = file.name.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 200) || "file";
+  await c.env.STORAGE.put(storageKey, file.stream(), { httpMetadata: { contentType: file.type } });
+  await c.env.DB.prepare(
+    "INSERT INTO files (id, owner_id, name, mime_type, size, storage_key) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+    .bind(id, user.id, name, file.type, file.size, storageKey)
+    .run();
+  return c.json({ id, name, mime_type: file.type, size: file.size }, 201);
+});
+
+app.get("/api/files/:id", requireUser, async (c) => {
+  const user = c.get("user");
+  const row = await c.env.DB.prepare("SELECT name, mime_type, storage_key FROM files WHERE id = ? AND owner_id = ?")
+    .bind(c.req.param("id"), user.id)
+    .first<{ name: string; mime_type: string; storage_key: string }>();
+  if (!row) return c.json({ error: "Not found" }, 404);
+  const object = await c.env.STORAGE.get(row.storage_key);
+  if (!object) return c.json({ error: "Not found" }, 404);
+  return new Response(object.body, {
+    headers: {
+      "content-type": row.mime_type,
+      "content-disposition": 'attachment; filename="' + row.name + '"',
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+});
+
+app.delete("/api/files/:id", requireUser, async (c) => {
+  const user = c.get("user");
+  const row = await c.env.DB.prepare("SELECT storage_key FROM files WHERE id = ? AND owner_id = ?")
+    .bind(c.req.param("id"), user.id)
+    .first<{ storage_key: string }>();
+  if (!row) return c.json({ error: "Not found" }, 404);
+  await c.env.STORAGE.delete(row.storage_key);
+  await c.env.DB.prepare("DELETE FROM files WHERE id = ?").bind(c.req.param("id")).run();
+  return c.json({ ok: true });
+});
+
+registerAppRoutes(app);
+
+export default app;
+`,
+	},
+	{
+		path: "src/server/auth.ts",
+		content: String.raw`import type { Context, Hono, Next } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+
+// Protected: email and password sign-in with hashed passwords and HttpOnly session cookies.
+export type Env = { DB: D1Database; STORAGE: R2Bucket };
+export type AuthUser = { id: string; email: string; name: string };
+export type AppEnv = { Bindings: Env; Variables: { user: AuthUser } };
+type AppContext = Context<AppEnv>;
+
+const SESSION_COOKIE = "session";
+const SESSION_DAYS = 14;
+const PBKDF2_ITERATIONS = 100000;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const encoder = new TextEncoder();
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
+}
+
+async function derivePasswordHash(password: string, salt: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: salt as BufferSource, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return toHex(new Uint8Array(bits));
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return toHex(salt) + ":" + (await derivePasswordHash(password, salt));
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [saltHex, expected] = stored.split(":");
+  if (!saltHex || !expected) return false;
+  const actual = await derivePasswordHash(password, fromHex(saltHex));
+  let diff = actual.length ^ expected.length;
+  for (let i = 0; i < actual.length && i < expected.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+async function readBody(c: AppContext): Promise<Record<string, unknown>> {
+  const parsed: unknown = await c.req.json().catch(() => null);
+  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+}
+
+function textField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export async function currentUser(c: AppContext): Promise<AuthUser | null> {
+  const token = getCookie(c, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await c.env.DB.prepare(
+    "SELECT users.id, users.email, users.name FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND sessions.expires_at > ?",
+  )
+    .bind(await sha256Hex(token), new Date().toISOString())
+    .first<AuthUser>();
+  return row ?? null;
+}
+
+export async function requireUser(c: AppContext, next: Next) {
+  const user = await currentUser(c);
+  if (!user) return c.json({ error: "Sign in required" }, 401);
+  c.set("user", user);
+  await next();
+}
+
+async function startSession(c: AppContext, userId: string) {
+  const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await c.env.DB.prepare("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
+    .bind(await sha256Hex(token), userId, expiresAt)
+    .run();
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: SESSION_DAYS * 24 * 60 * 60,
+  });
+}
+
+export function registerAuthRoutes(app: Hono<AppEnv>) {
+  app.post("/api/auth/signup", async (c) => {
+    const body = await readBody(c);
+    const email = textField(body.email).trim().toLowerCase();
+    const password = textField(body.password);
+    const name = textField(body.name).trim().slice(0, 80);
+    if (!EMAIL_PATTERN.test(email)) return c.json({ error: "Enter a valid email address" }, 400);
+    if (password.length < 8) return c.json({ error: "Password must be at least 8 characters" }, 400);
+    if (password.length > 200) return c.json({ error: "Password must be 200 characters or fewer" }, 400);
+    const existing = await c.env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+    if (existing) return c.json({ error: "An account with this email already exists" }, 409);
+    const id = crypto.randomUUID();
+    const displayName = name || email.split("@")[0];
+    await c.env.DB.prepare("INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)")
+      .bind(id, email, displayName, await hashPassword(password))
+      .run();
+    await startSession(c, id);
+    return c.json({ user: { id, email, name: displayName } }, 201);
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    const body = await readBody(c);
+    const email = textField(body.email).trim().toLowerCase();
+    const row = await c.env.DB.prepare("SELECT id, email, name, password_hash FROM users WHERE email = ?")
+      .bind(email)
+      .first<AuthUser & { password_hash: string }>();
+    if (!row || !(await verifyPassword(textField(body.password), row.password_hash))) {
+      return c.json({ error: "Email or password is incorrect" }, 401);
+    }
+    await startSession(c, row.id);
+    return c.json({ user: { id: row.id, email: row.email, name: row.name } });
+  });
+
+  app.post("/api/auth/logout", async (c) => {
+    const token = getCookie(c, SESSION_COOKIE);
+    if (token) await c.env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(await sha256Hex(token)).run();
+    deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", async (c) => c.json({ user: await currentUser(c) }));
+}
+`,
+	},
+	{
+		path: "src/server/routes.ts",
+		content: String.raw`import type { Hono } from "hono";
+import { type AppEnv, requireUser } from "./auth";
+
+// Model-owned: this app's own API routes. Add a migration and routes here for each new table.
+// Never expose the users, sessions, files or app_meta tables through these routes.
+export function registerAppRoutes(app: Hono<AppEnv>) {
+  app.get("/api/items", async (c) => {
+    const { results } = await c.env.DB.prepare("SELECT * FROM items ORDER BY id DESC").all();
+    return c.json(results);
+  });
+
+  app.get("/api/items/:id", async (c) => {
+    const item = await c.env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(c.req.param("id")).first();
+    return item ? c.json(item) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.post("/api/items", requireUser, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; description?: string };
+    if (!body.name?.trim()) return c.json({ error: "name is required" }, 400);
+    const row = await c.env.DB.prepare("INSERT INTO items (name, description) VALUES (?, ?) RETURNING *")
+      .bind(body.name.trim(), body.description ?? "")
+      .first();
+    return c.json(row, 201);
+  });
+
+  app.patch("/api/items/:id", requireUser, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; description?: string };
+    const row = await c.env.DB.prepare(
+      "UPDATE items SET name = COALESCE(?, name), description = COALESCE(?, description) WHERE id = ? RETURNING *",
+    )
+      .bind(body.name ?? null, body.description ?? null, c.req.param("id"))
+      .first();
+    return row ? c.json(row) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.delete("/api/items/:id", requireUser, async (c) => {
+    await c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(c.req.param("id")).run();
+    return c.json({ ok: true });
+  });
+}
+`,
+	},
+	{
+		path: "src/lib/api.ts",
+		content: String.raw`// Protected: the one place the UI calls the API. Sends JSON or FormData and throws ApiError on failure.
+export type User = { id: string; email: string; name: string };
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export async function call<T>(path: string, init?: { method?: string; body?: string | FormData }): Promise<T> {
+  const headers = typeof init?.body === "string" ? { "content-type": "application/json" } : undefined;
+  const response = await fetch(path, {
+    method: init?.method,
+    body: init?.body,
+    headers,
+    credentials: "same-origin",
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message =
+      data && typeof data === "object" && "error" in data && typeof data.error === "string"
+        ? data.error
+        : "Something went wrong. Try again.";
+    throw new ApiError(response.status, message);
+  }
+  return data as T;
+}
+`,
+	},
+	{
+		path: "src/auth/AuthGate.tsx",
+		content: String.raw`import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import { ApiError, call, type User } from "../lib/api";
+
+// Protected: shows the sign-in or sign-up form until the user has a session, then renders the app.
+type AuthGateProps = { children: (user: User, signOut: () => void) => ReactNode };
+
+const inputClass =
+  "mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/15";
+const buttonClass =
+  "inline-flex w-full items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-500 focus:outline-none focus-visible:ring-4 focus-visible:ring-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-60";
+
+export function AuthGate(props: AuthGateProps) {
+  const [user, setUser] = useState<User | null>(null);
+  const [checking, setChecking] = useState(true);
+
+  useEffect(() => {
+    call<{ user: User | null }>("/api/auth/me")
+      .then((data) => setUser(data.user))
+      .catch(() => setUser(null))
+      .finally(() => setChecking(false));
+  }, []);
+
+  async function signOut() {
+    await call("/api/auth/logout", { method: "POST" }).catch(() => undefined);
+    setUser(null);
+  }
+
+  if (checking) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-50">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-600" />
+      </main>
+    );
+  }
+  if (!user) return <SignInScreen onSignedIn={setUser} />;
+  return <>{props.children(user, signOut)}</>;
+}
+
+function SignInScreen(props: { onSignedIn: (user: User) => void }) {
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const signingUp = mode === "signup";
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const data = await call<{ user: User }>(signingUp ? "/api/auth/signup" : "/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ name, email, password }),
+      });
+      props.onSignedIn(data.user);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not reach the server. Check your connection and try again.");
+      setBusy(false);
+    }
+  }
+
+  function switchMode() {
+    setMode(signingUp ? "signin" : "signup");
+    setError("");
+    setPassword("");
+  }
+
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-6">
+      <div className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-8 shadow-xl shadow-indigo-500/5">
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+          {signingUp ? "Create your account" : "Welcome back"}
+        </h1>
+        <p className="mt-1 text-sm text-slate-500">
+          {signingUp ? "It takes a few seconds." : "Sign in to continue."}
+        </p>
+        <form className="mt-6 space-y-4" onSubmit={submit} noValidate>
+          {signingUp && (
+            <label className="block text-sm font-medium text-slate-700">
+              Name
+              <input
+                className={inputClass}
+                autoComplete="name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </label>
+          )}
+          <label className="block text-sm font-medium text-slate-700">
+            Email
+            <input
+              className={inputClass}
+              type="email"
+              autoComplete="email"
+              required
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+          <label className="block text-sm font-medium text-slate-700">
+            Password
+            <input
+              className={inputClass}
+              type="password"
+              autoComplete={signingUp ? "new-password" : "current-password"}
+              required
+              minLength={8}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            {signingUp && <span className="mt-1.5 block text-xs font-normal text-slate-500">Use at least 8 characters.</span>}
+          </label>
+          {error && (
+            <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
+              {error}
+            </p>
+          )}
+          <button className={buttonClass} type="submit" disabled={busy}>
+            {busy ? "Please wait..." : signingUp ? "Create account" : "Sign in"}
+          </button>
+        </form>
+        <p className="mt-5 text-center text-sm text-slate-500">
+          {signingUp ? "Already have an account?" : "New here?"}{" "}
+          <button type="button" className="font-semibold text-indigo-600 hover:text-indigo-500" onClick={switchMode}>
+            {signingUp ? "Sign in" : "Create an account"}
+          </button>
+        </p>
+      </div>
+    </main>
+  );
+}
+`,
+	},
+	{
+		path: "src/App.tsx",
+		content: String.raw`import { AuthGate } from "./auth/AuthGate";
+import { Home } from "./Home";
+
+// Protected shell: the sign-in gate around the signed-in home screen. Feature screens live in src/Home.tsx.
+export default function App() {
+  return <AuthGate>{(user, signOut) => <Home user={user} onSignOut={signOut} />}</AuthGate>;
+}
+`,
+	},
+	{
+		path: "src/Home.tsx",
+		content: String.raw`import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { call, type User } from "./lib/api";
+
+// Model-owned: the signed-in home screen. Replace or extend it with this app's features.
+type Item = { id: number; name: string; description: string };
+type StoredFile = { id: string; name: string; mime_type: string; size: number; created_at: string };
+
+const inputClass =
+  "w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/15";
+const buttonClass =
+  "inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-500 focus:outline-none focus-visible:ring-4 focus-visible:ring-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-60";
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function Card(props: { title: string; children: ReactNode }) {
+  return (
+    <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm">
+      <h2 className="mb-4 text-base font-semibold text-slate-900">{props.title}</h2>
+      {props.children}
+    </section>
+  );
+}
+
+export function Home(props: { user: User; onSignOut: () => void }) {
+  const [items, setItems] = useState<Item[] | null>(null);
+  const [files, setFiles] = useState<StoredFile[] | null>(null);
+  const [itemName, setItemName] = useState("");
+  const [itemDescription, setItemDescription] = useState("");
+  const [message, setMessage] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const loadItems = useCallback(async () => {
+    setItems(await call<Item[]>("/api/items"));
+  }, []);
+
+  const loadFiles = useCallback(async () => {
+    setFiles(await call<StoredFile[]>("/api/files"));
+  }, []);
+
+  useEffect(() => {
+    loadItems().catch((err) => setMessage(err instanceof Error ? err.message : "Could not load items"));
+    loadFiles().catch((err) => setMessage(err instanceof Error ? err.message : "Could not load files"));
+  }, [loadItems, loadFiles]);
+
+  async function addItem(event: { preventDefault(): void }) {
+    event.preventDefault();
+    if (!itemName.trim()) return;
+    try {
+      await call("/api/items", { method: "POST", body: JSON.stringify({ name: itemName, description: itemDescription }) });
+      setItemName("");
+      setItemDescription("");
+      await loadItems();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not save the item");
+    }
+  }
+
+  async function removeItem(id: number) {
+    try {
+      await call("/api/items/" + id, { method: "DELETE" });
+      await loadItems();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not delete the item");
+    }
+  }
+
+  async function uploadFile(event: { preventDefault(): void }) {
+    event.preventDefault();
+    const file = fileInput.current?.files?.[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append("file", file);
+    setUploading(true);
+    try {
+      await call("/api/files", { method: "POST", body: form });
+      if (fileInput.current) fileInput.current.value = "";
+      await loadFiles();
+      setMessage("Uploaded " + file.name);
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function removeFile(id: string) {
+    try {
+      await call("/api/files/" + id, { method: "DELETE" });
+      await loadFiles();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not delete the file");
+    }
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/80 backdrop-blur">
+        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
+          <p className="text-sm text-slate-500">
+            Signed in as <span className="font-medium text-slate-900">{props.user.name || props.user.email}</span>
+          </p>
+          <button
+            className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+            onClick={props.onSignOut}
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+      <div className="mx-auto grid max-w-5xl gap-6 px-6 py-8 md:grid-cols-2">
+        {message && (
+          <p role="status" className="rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-700 md:col-span-2">
+            {message}
+          </p>
+        )}
+        <Card title="Items">
+          <form className="mb-5 space-y-3" onSubmit={addItem}>
+            <input className={inputClass} placeholder="Item name" value={itemName} onChange={(e) => setItemName(e.target.value)} />
+            <input
+              className={inputClass}
+              placeholder="Description (optional)"
+              value={itemDescription}
+              onChange={(e) => setItemDescription(e.target.value)}
+            />
+            <button className={buttonClass} type="submit">Add item</button>
+          </form>
+          {items === null && (
+            <div className="space-y-2">
+              <div className="h-12 animate-pulse rounded-xl bg-slate-100" />
+              <div className="h-12 animate-pulse rounded-xl bg-slate-100" />
+            </div>
+          )}
+          {items !== null && items.length === 0 && <p className="text-sm text-slate-500">No items yet. Add your first one above.</p>}
+          <ul className="divide-y divide-slate-100">
+            {(items ?? []).map((item) => (
+              <li key={item.id} className="flex items-start justify-between gap-4 py-3">
+                <div>
+                  <p className="font-medium">{item.name}</p>
+                  {item.description && <p className="text-sm text-slate-500">{item.description}</p>}
+                </div>
+                <button className="text-sm font-medium text-rose-600 hover:text-rose-500" onClick={() => removeItem(item.id)}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Card>
+        <Card title="Files">
+          <form className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center" onSubmit={uploadFile}>
+            <input
+              ref={fileInput}
+              type="file"
+              className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:font-medium file:text-indigo-700 hover:file:bg-indigo-100"
+            />
+            <button className={buttonClass} type="submit" disabled={uploading}>
+              {uploading ? "Uploading..." : "Upload"}
+            </button>
+          </form>
+          <p className="mb-3 text-xs text-slate-500">Images, PDF, text, CSV, or JSON up to 5 MB.</p>
+          {files === null && <div className="h-12 animate-pulse rounded-xl bg-slate-100" />}
+          {files !== null && files.length === 0 && <p className="text-sm text-slate-500">No files uploaded yet.</p>}
+          <ul className="divide-y divide-slate-100">
+            {(files ?? []).map((file) => (
+              <li key={file.id} className="flex items-center justify-between gap-4 py-3">
+                <div className="min-w-0">
+                  <p className="truncate font-medium">{file.name}</p>
+                  <p className="text-xs text-slate-500">{formatBytes(file.size)}</p>
+                </div>
+                <div className="flex shrink-0 gap-4 text-sm font-medium">
+                  <a className="text-indigo-600 hover:text-indigo-500" href={"/api/files/" + file.id}>Download</a>
+                  <button className="text-rose-600 hover:text-rose-500" onClick={() => removeFile(file.id)}>Delete</button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      </div>
+    </main>
+  );
+}
+`,
+	},
+	{
+		path: "migrations/0001_init.sql",
+		content: `CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema', '0001');
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO items (name, description)
+  SELECT 'Starter item', 'Replace with your own data.' WHERE NOT EXISTS (SELECT 1 FROM items);`,
+	},
+	{
+		path: "migrations/0002_auth_storage.sql",
+		content: `CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS files (
+  id TEXT PRIMARY KEY NOT NULL,
+  owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  storage_key TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS files_owner_id_idx ON files (owner_id);
+UPDATE app_meta SET value = '0002' WHERE key = 'schema';`,
+	},
+];
 
 export const STARTER_TEMPLATES: Record<StarterTemplateId, StarterTemplate> = {
 	"react-vite-tailwind": {
@@ -92,621 +856,11 @@ export default App;`,
 	},
 	"fullstack-cloudflare": {
 		id: "fullstack-cloudflare",
-		version: "1.3.0",
+		version: "2.0.0",
 		name: "Full-Stack Cloudflare (React + Hono + D1 + Auth + R2)",
-		description: "Full-stack TypeScript app with a polished React UI, Hono Worker API, D1 data, email/password sessions, and R2 file storage.",
-		files: [
-			{
-				path: "package.json",
-				content: JSON.stringify(
-					{
-						name: "generated-fullstack-app",
-						private: true,
-						version: "0.1.0",
-						type: "module",
-						scripts: {
-							dev: "wrangler dev",
-							build: "tsc --noEmit && vite build",
-							deploy: "wrangler deploy",
-						},
-						dependencies: {
-							"better-auth": PINNED_VERSIONS.betterAuth,
-							"drizzle-orm": PINNED_VERSIONS.drizzleOrm,
-							hono: PINNED_VERSIONS.hono,
-							"lucide-react": PINNED_VERSIONS.lucideReact,
-							react: PINNED_VERSIONS.react,
-							"react-dom": PINNED_VERSIONS.reactDom,
-							"react-router-dom": PINNED_VERSIONS.reactRouterDom,
-							zod: PINNED_VERSIONS.zod,
-						},
-						devDependencies: {
-							"@tailwindcss/vite": PINNED_VERSIONS.tailwindcss,
-							tailwindcss: PINNED_VERSIONS.tailwindcss,
-							typescript: PINNED_VERSIONS.typescript,
-							vite: PINNED_VERSIONS.vite,
-							wrangler: PINNED_VERSIONS.wrangler,
-						},
-					},
-					null,
-					2,
-				),
-			},
-			{
-				path: "wrangler.jsonc",
-				content: JSON.stringify(
-					{
-						name: "generated-app",
-						main: "src/worker.ts",
-						compatibility_date: "2026-12-02",
-						compatibility_flags: ["nodejs_compat"],
-						assets: { directory: "dist", run_worker_first: ["/api/*"] },
-						r2_buckets: [{ binding: "STORAGE", bucket_name: "generated-app-files" }],
-					},
-					null,
-					2,
-				),
-			},
-			{
-				path: "src/worker.ts",
-				content: `import { Hono } from "hono";
-import type { Context, Next } from "hono";
-import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-
-type Env = { DB: D1Database; STORAGE: R2Bucket };
-type User = { id: string; email: string; name: string };
-type AppEnv = { Bindings: Env; Variables: { user: User } };
-type AppContext = Context<AppEnv>;
-
-const SESSION_COOKIE = "session";
-const SESSION_DAYS = 14;
-const PBKDF2_ITERATIONS = 100000;
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const ALLOWED_FILE_TYPES = [
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-  "application/pdf",
-  "text/plain",
-  "text/csv",
-  "application/json",
-];
-
-const app = new Hono<AppEnv>();
-const encoder = new TextEncoder();
-
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function fromHex(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return bytes;
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
-}
-
-async function derivePasswordHash(password: string, salt: Uint8Array): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
-    key,
-    256,
-  );
-  return toHex(new Uint8Array(bits));
-}
-
-async function hashPassword(password: string): Promise<string> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  return toHex(salt) + ":" + (await derivePasswordHash(password, salt));
-}
-
-async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [saltHex, expected] = stored.split(":");
-  if (!saltHex || !expected) return false;
-  const actual = await derivePasswordHash(password, fromHex(saltHex));
-  let diff = actual.length ^ expected.length;
-  for (let i = 0; i < actual.length && i < expected.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
-  return diff === 0;
-}
-
-async function currentUser(c: AppContext): Promise<User | null> {
-  const token = getCookie(c, SESSION_COOKIE);
-  if (!token) return null;
-  const row = await c.env.DB.prepare(
-    "SELECT users.id, users.email, users.name FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND sessions.expires_at > ?",
-  )
-    .bind(await sha256Hex(token), new Date().toISOString())
-    .first<User>();
-  return row ?? null;
-}
-
-async function requireUser(c: AppContext, next: Next) {
-  const user = await currentUser(c);
-  if (!user) return c.json({ error: "Sign in required" }, 401);
-  c.set("user", user);
-  await next();
-}
-
-async function startSession(c: AppContext, userId: string) {
-  const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
-  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  await c.env.DB.prepare("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(await sha256Hex(token), userId, expiresAt)
-    .run();
-  setCookie(c, SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: "Lax",
-    path: "/",
-    maxAge: SESSION_DAYS * 24 * 60 * 60,
-  });
-}
-
-app.use("*", async (c, next) => {
-  await next();
-  c.header("x-content-type-options", "nosniff");
-  c.header("referrer-policy", "strict-origin-when-cross-origin");
-});
-
-app.get("/api/health", async (c) => {
-  await c.env.DB.prepare("SELECT 1").first();
-  return c.json({ status: "ok" });
-});
-
-app.post("/api/auth/signup", async (c) => {
-  const body = await c.req.json<{ email?: string; password?: string; name?: string }>();
-  const email = (body.email ?? "").trim().toLowerCase();
-  const password = body.password ?? "";
-  if (!/^[^ @]+@[^ @]+\\.[^ @]+$/.test(email)) return c.json({ error: "Enter a valid email address" }, 400);
-  if (password.length < 8) return c.json({ error: "Password must be at least 8 characters" }, 400);
-  const existing = await c.env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-  if (existing) return c.json({ error: "An account with this email already exists" }, 409);
-  const id = crypto.randomUUID();
-  const name = (body.name ?? "").trim().slice(0, 80) || email.split("@")[0];
-  await c.env.DB.prepare("INSERT INTO users (id, email, name, password_hash) VALUES (?, ?, ?, ?)")
-    .bind(id, email, name, await hashPassword(password))
-    .run();
-  await startSession(c, id);
-  return c.json({ user: { id, email, name } }, 201);
-});
-
-app.post("/api/auth/login", async (c) => {
-  const body = await c.req.json<{ email?: string; password?: string }>();
-  const email = (body.email ?? "").trim().toLowerCase();
-  const row = await c.env.DB.prepare("SELECT id, email, name, password_hash FROM users WHERE email = ?")
-    .bind(email)
-    .first<User & { password_hash: string }>();
-  if (!row || !(await verifyPassword(body.password ?? "", row.password_hash))) {
-    return c.json({ error: "Email or password is incorrect" }, 401);
-  }
-  await startSession(c, row.id);
-  return c.json({ user: { id: row.id, email: row.email, name: row.name } });
-});
-
-app.post("/api/auth/logout", async (c) => {
-  const token = getCookie(c, SESSION_COOKIE);
-  if (token) await c.env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(await sha256Hex(token)).run();
-  deleteCookie(c, SESSION_COOKIE, { path: "/" });
-  return c.json({ ok: true });
-});
-
-app.get("/api/auth/me", async (c) => c.json({ user: await currentUser(c) }));
-
-app.get("/api/items", async (c) => {
-  const { results } = await c.env.DB.prepare("SELECT * FROM items ORDER BY id DESC").all();
-  return c.json(results);
-});
-
-app.get("/api/items/:id", async (c) => {
-  const item = await c.env.DB.prepare("SELECT * FROM items WHERE id = ?").bind(c.req.param("id")).first();
-  return item ? c.json(item) : c.json({ error: "Not found" }, 404);
-});
-
-app.post("/api/items", requireUser, async (c) => {
-  const body = await c.req.json<{ name?: string; description?: string }>();
-  if (!body.name?.trim()) return c.json({ error: "name is required" }, 400);
-  const row = await c.env.DB.prepare("INSERT INTO items (name, description) VALUES (?, ?) RETURNING *")
-    .bind(body.name.trim(), body.description ?? "")
-    .first();
-  return c.json(row, 201);
-});
-
-app.patch("/api/items/:id", requireUser, async (c) => {
-  const body = await c.req.json<{ name?: string; description?: string }>();
-  const row = await c.env.DB.prepare(
-    "UPDATE items SET name = COALESCE(?, name), description = COALESCE(?, description) WHERE id = ? RETURNING *",
-  )
-    .bind(body.name ?? null, body.description ?? null, c.req.param("id"))
-    .first();
-  return row ? c.json(row) : c.json({ error: "Not found" }, 404);
-});
-
-app.delete("/api/items/:id", requireUser, async (c) => {
-  await c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(c.req.param("id")).run();
-  return c.json({ ok: true });
-});
-
-app.get("/api/files", requireUser, async (c) => {
-  const user = c.get("user");
-  const { results } = await c.env.DB.prepare(
-    "SELECT id, name, mime_type, size, created_at FROM files WHERE owner_id = ? ORDER BY created_at DESC",
-  )
-    .bind(user.id)
-    .all();
-  return c.json(results);
-});
-
-app.post("/api/files", requireUser, async (c) => {
-  const user = c.get("user");
-  const form = await c.req.formData();
-  const file = form.get("file");
-  if (!(file instanceof File)) return c.json({ error: "Attach a file in the file field" }, 400);
-  if (file.size === 0) return c.json({ error: "The file is empty" }, 400);
-  if (file.size > MAX_FILE_BYTES) return c.json({ error: "Files must be 5 MB or smaller" }, 413);
-  if (!ALLOWED_FILE_TYPES.includes(file.type)) return c.json({ error: "This file type is not allowed" }, 415);
-  const id = crypto.randomUUID();
-  const storageKey = "users/" + user.id + "/" + id;
-  const name = file.name.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 200) || "file";
-  await c.env.STORAGE.put(storageKey, file.stream(), { httpMetadata: { contentType: file.type } });
-  await c.env.DB.prepare(
-    "INSERT INTO files (id, owner_id, name, mime_type, size, storage_key) VALUES (?, ?, ?, ?, ?, ?)",
-  )
-    .bind(id, user.id, name, file.type, file.size, storageKey)
-    .run();
-  return c.json({ id, name, mime_type: file.type, size: file.size }, 201);
-});
-
-app.get("/api/files/:id", requireUser, async (c) => {
-  const user = c.get("user");
-  const row = await c.env.DB.prepare("SELECT name, mime_type, storage_key FROM files WHERE id = ? AND owner_id = ?")
-    .bind(c.req.param("id"), user.id)
-    .first<{ name: string; mime_type: string; storage_key: string }>();
-  if (!row) return c.json({ error: "Not found" }, 404);
-  const object = await c.env.STORAGE.get(row.storage_key);
-  if (!object) return c.json({ error: "Not found" }, 404);
-  return new Response(object.body, {
-    headers: {
-      "content-type": row.mime_type,
-      "content-disposition": 'attachment; filename="' + row.name + '"',
-      "cache-control": "private, no-store",
-      "x-content-type-options": "nosniff",
-    },
-  });
-});
-
-app.delete("/api/files/:id", requireUser, async (c) => {
-  const user = c.get("user");
-  const row = await c.env.DB.prepare("SELECT storage_key FROM files WHERE id = ? AND owner_id = ?")
-    .bind(c.req.param("id"), user.id)
-    .first<{ storage_key: string }>();
-  if (!row) return c.json({ error: "Not found" }, 404);
-  await c.env.STORAGE.delete(row.storage_key);
-  await c.env.DB.prepare("DELETE FROM files WHERE id = ?").bind(c.req.param("id")).run();
-  return c.json({ ok: true });
-});
-
-export default app;`,
-			},
-			{
-				path: "migrations/0001_init.sql",
-				content: `CREATE TABLE IF NOT EXISTS app_meta (
-  key TEXT PRIMARY KEY NOT NULL,
-  value TEXT NOT NULL
-);
-INSERT OR IGNORE INTO app_meta (key, value) VALUES ('schema', '0001');
-CREATE TABLE IF NOT EXISTS items (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-INSERT INTO items (name, description)
-  SELECT 'Starter item', 'Replace with your own data.' WHERE NOT EXISTS (SELECT 1 FROM items);`,
-			},
-			{
-				path: "migrations/0002_auth_storage.sql",
-				content: `CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY NOT NULL,
-  email TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL DEFAULT '',
-  password_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY NOT NULL,
-  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-  expires_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
-CREATE TABLE IF NOT EXISTS files (
-  id TEXT PRIMARY KEY NOT NULL,
-  owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  mime_type TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  storage_key TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS files_owner_id_idx ON files (owner_id);
-UPDATE app_meta SET value = '0002' WHERE key = 'schema';`,
-			},
-			{
-				path: "src/App.tsx",
-				content: `type User = { id: string; email: string; name: string };
-type Item = { id: number; name: string; description: string };
-type StoredFile = { id: string; name: string; mime_type: string; size: number; created_at: string };
-
-async function call<T>(path: string, init?: { method?: string; body?: string | FormData }): Promise<T> {
-  const headers = typeof init?.body === "string" ? { "content-type": "application/json" } : undefined;
-  const response = await fetch(path, { ...init, headers });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error((data as { error?: string }).error ?? "Something went wrong");
-  return data as T;
-}
-
-function formatBytes(bytes: number) {
-  if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
-}
-
-const inputClass =
-  "w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/15";
-const buttonClass =
-  "inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-500 focus:outline-none focus-visible:ring-4 focus-visible:ring-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-60";
-
-function Card(props: { title: string; children: any }) {
-  return (
-    <section className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm">
-      <h2 className="mb-4 text-base font-semibold text-slate-900">{props.title}</h2>
-      {props.children}
-    </section>
-  );
-}
-
-function AuthPanel(props: { onSignedIn: (user: User) => void }) {
-  const [mode, setMode] = useState<"signin" | "signup">("signin");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [name, setName] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  async function submit(event: { preventDefault(): void }) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      const path = mode === "signup" ? "/api/auth/signup" : "/api/auth/login";
-      const data = await call<{ user: User }>(path, {
-        method: "POST",
-        body: JSON.stringify({ email, password, name }),
-      });
-      props.onSignedIn(data.user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <main className="flex min-h-screen items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-6">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-8 shadow-xl shadow-indigo-500/5">
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          {mode === "signin" ? "Welcome back" : "Create your account"}
-        </h1>
-        <p className="mt-1 text-sm text-slate-500">
-          {mode === "signin" ? "Sign in to manage your data and files." : "It takes a few seconds."}
-        </p>
-        <form className="mt-6 space-y-4" onSubmit={submit}>
-          {mode === "signup" && (
-            <label className="block text-sm font-medium text-slate-700">
-              Name
-              <input className={inputClass + " mt-1.5"} value={name} onChange={(e) => setName(e.target.value)} />
-            </label>
-          )}
-          <label className="block text-sm font-medium text-slate-700">
-            Email
-            <input className={inputClass + " mt-1.5"} type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
-          </label>
-          <label className="block text-sm font-medium text-slate-700">
-            Password
-            <input
-              className={inputClass + " mt-1.5"}
-              type="password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-          </label>
-          {error && <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>}
-          <button className={buttonClass + " w-full"} type="submit" disabled={busy}>
-            {busy ? "Please wait..." : mode === "signin" ? "Sign in" : "Create account"}
-          </button>
-        </form>
-        <button
-          type="button"
-          className="mt-5 w-full text-center text-sm font-medium text-indigo-600 hover:text-indigo-500"
-          onClick={() => {
-            setError("");
-            setMode(mode === "signin" ? "signup" : "signin");
-          }}
-        >
-          {mode === "signin" ? "New here? Create an account" : "Already have an account? Sign in"}
-        </button>
-      </div>
-    </main>
-  );
-}
-
-function Dashboard(props: { user: User; onSignOut: () => void }) {
-  const [items, setItems] = useState<Item[] | null>(null);
-  const [files, setFiles] = useState<StoredFile[] | null>(null);
-  const [itemName, setItemName] = useState("");
-  const [itemDescription, setItemDescription] = useState("");
-  const [message, setMessage] = useState("");
-  const [uploading, setUploading] = useState(false);
-  const fileInput = useRef<HTMLInputElement>(null);
-
-  const loadItems = useCallback(async () => {
-    setItems(await call<Item[]>("/api/items"));
-  }, []);
-
-  const loadFiles = useCallback(async () => {
-    setFiles(await call<StoredFile[]>("/api/files"));
-  }, []);
-
-  useEffect(() => {
-    loadItems().catch((err) => setMessage(err.message));
-    loadFiles().catch((err) => setMessage(err.message));
-  }, [loadItems, loadFiles]);
-
-  async function addItem(event: { preventDefault(): void }) {
-    event.preventDefault();
-    if (!itemName.trim()) return;
-    try {
-      await call("/api/items", { method: "POST", body: JSON.stringify({ name: itemName, description: itemDescription }) });
-      setItemName("");
-      setItemDescription("");
-      await loadItems();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Could not save the item");
-    }
-  }
-
-  async function removeItem(id: number) {
-    try {
-      await call("/api/items/" + id, { method: "DELETE" });
-      await loadItems();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Could not delete the item");
-    }
-  }
-
-  async function uploadFile(event: { preventDefault(): void }) {
-    event.preventDefault();
-    const file = fileInput.current?.files?.[0];
-    if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
-    setUploading(true);
-    try {
-      await call("/api/files", { method: "POST", body: form });
-      if (fileInput.current) fileInput.current.value = "";
-      await loadFiles();
-      setMessage("Uploaded " + file.name);
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  async function removeFile(id: string) {
-    try {
-      await call("/api/files/" + id, { method: "DELETE" });
-      await loadFiles();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Could not delete the file");
-    }
-  }
-
-  async function signOut() {
-    await call("/api/auth/logout", { method: "POST" }).catch(() => undefined);
-    props.onSignOut();
-  }
-
-  return (
-    <main className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/80 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
-          <p className="text-sm text-slate-500">Signed in as <span className="font-medium text-slate-900">{props.user.name || props.user.email}</span></p>
-          <button className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900" onClick={signOut}>
-            Sign out
-          </button>
-        </div>
-      </header>
-      <div className="mx-auto grid max-w-5xl gap-6 px-6 py-8 md:grid-cols-2">
-        {message && (
-          <p role="status" className="rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-700 md:col-span-2">{message}</p>
-        )}
-        <Card title="Items">
-          <form className="mb-5 space-y-3" onSubmit={addItem}>
-            <input className={inputClass} placeholder="Item name" value={itemName} onChange={(e) => setItemName(e.target.value)} />
-            <input className={inputClass} placeholder="Description (optional)" value={itemDescription} onChange={(e) => setItemDescription(e.target.value)} />
-            <button className={buttonClass} type="submit">Add item</button>
-          </form>
-          {items === null && <div className="space-y-2"><div className="h-12 animate-pulse rounded-xl bg-slate-100" /><div className="h-12 animate-pulse rounded-xl bg-slate-100" /></div>}
-          {items !== null && items.length === 0 && <p className="text-sm text-slate-500">No items yet. Add your first one above.</p>}
-          <ul className="divide-y divide-slate-100">
-            {(items ?? []).map((item) => (
-              <li key={item.id} className="flex items-start justify-between gap-4 py-3">
-                <div>
-                  <p className="font-medium">{item.name}</p>
-                  {item.description && <p className="text-sm text-slate-500">{item.description}</p>}
-                </div>
-                <button className="text-sm font-medium text-rose-600 hover:text-rose-500" onClick={() => removeItem(item.id)}>Delete</button>
-              </li>
-            ))}
-          </ul>
-        </Card>
-        <Card title="Files">
-          <form className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center" onSubmit={uploadFile}>
-            <input ref={fileInput} type="file" className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:font-medium file:text-indigo-700 hover:file:bg-indigo-100" />
-            <button className={buttonClass} type="submit" disabled={uploading}>{uploading ? "Uploading..." : "Upload"}</button>
-          </form>
-          <p className="mb-3 text-xs text-slate-500">Images, PDF, text, CSV, or JSON up to 5 MB.</p>
-          {files === null && <div className="h-12 animate-pulse rounded-xl bg-slate-100" />}
-          {files !== null && files.length === 0 && <p className="text-sm text-slate-500">No files uploaded yet.</p>}
-          <ul className="divide-y divide-slate-100">
-            {(files ?? []).map((file) => (
-              <li key={file.id} className="flex items-center justify-between gap-4 py-3">
-                <div className="min-w-0">
-                  <p className="truncate font-medium">{file.name}</p>
-                  <p className="text-xs text-slate-500">{formatBytes(file.size)}</p>
-                </div>
-                <div className="flex shrink-0 gap-4 text-sm font-medium">
-                  <a className="text-indigo-600 hover:text-indigo-500" href={"/api/files/" + file.id}>Download</a>
-                  <button className="text-rose-600 hover:text-rose-500" onClick={() => removeFile(file.id)}>Delete</button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </Card>
-      </div>
-    </main>
-  );
-}
-
-export default function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [checking, setChecking] = useState(true);
-
-  useEffect(() => {
-    call<{ user: User | null }>("/api/auth/me")
-      .then((data) => setUser(data.user))
-      .catch(() => setUser(null))
-      .finally(() => setChecking(false));
-  }, []);
-
-  if (checking) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-50">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-600" />
-      </main>
-    );
-  }
-  if (!user) return <AuthPanel onSignedIn={setUser} />;
-  return <Dashboard user={user} onSignOut={() => setUser(null)} />;
-}`,
-			},
-		],
+		description:
+			"Full-stack TypeScript app with a polished React UI, Hono Worker API, D1 data, email/password sessions, and R2 file storage.",
+		files: FULLSTACK_FILES,
 	},
 	"hono-api": {
 		id: "hono-api",
@@ -727,7 +881,6 @@ export default function App() {
 							deploy: "wrangler deploy",
 						},
 						dependencies: {
-							"drizzle-orm": PINNED_VERSIONS.drizzleOrm,
 							hono: PINNED_VERSIONS.hono,
 							zod: PINNED_VERSIONS.zod,
 						},

@@ -1,0 +1,149 @@
+import type { BuildStep, ProjectVersion } from "@hambuilder/shared-types";
+import { ChevronDown, RotateCcw } from "lucide-react";
+import type { GenerationActivity } from "../lib/api";
+
+const STEP_GROUPS: { action: BuildStep["action"]; label: string }[] = [
+	{ action: "read", label: "Read" },
+	{ action: "created", label: "Created" },
+	{ action: "edited", label: "Edited" },
+	{ action: "fixed", label: "Fixed" },
+	{ action: "deleted", label: "Deleted" },
+	{ action: "planned", label: "Plan" },
+	{ action: "note", label: "Notes" },
+];
+
+// Mirrors stepFromActivity in the API so a running build shows the same steps as the saved one.
+export function stepFromActivity(activity: GenerationActivity): BuildStep | null {
+	switch (activity.kind) {
+		case "plan":
+			return { action: "planned", message: activity.message };
+		case "read":
+			return { action: "read", path: activity.path };
+		case "repair":
+			return { action: "fixed", path: activity.path };
+		case "retry":
+			return { action: "note", message: activity.message };
+		default:
+			return null;
+	}
+}
+
+function formatWhen(iso: string) {
+	return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function UserRequest(props: { prompt: string }) {
+	return (
+		<div className="mt-2 rounded-lg bg-zinc-800/70 px-3 py-2">
+			<div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">You</div>
+			<p className="max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-5 text-zinc-100">{props.prompt}</p>
+		</div>
+	);
+}
+
+// One dropdown per kind of step (Read, Created, Edited, ...), each listing its files or notes.
+export function BuildSteps(props: { steps: BuildStep[] }) {
+	return (
+		<div className="space-y-1.5">
+			{STEP_GROUPS.map(({ action, label }) => {
+				const items = props.steps.filter((step) => step.action === action);
+				if (items.length === 0) return null;
+				return (
+					<details key={action} className="group rounded-lg border border-zinc-800 bg-zinc-950/60">
+						<summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300">
+							<span>
+								{label} <span className="text-zinc-500">({items.length})</span>
+							</span>
+							<ChevronDown size={12} className="text-zinc-500 transition group-open:rotate-180" aria-hidden="true" />
+						</summary>
+						<ul className="max-h-48 space-y-0.5 overflow-y-auto border-t border-zinc-800 px-2.5 py-1.5 font-mono text-[10px] text-zinc-400">
+							{items.map((item, index) => (
+								<li key={index} className="truncate">
+									{item.path ?? item.message ?? ""}
+								</li>
+							))}
+						</ul>
+					</details>
+				);
+			})}
+		</div>
+	);
+}
+
+export function LiveBuild(props: { prompt: string; steps: BuildStep[] }) {
+	return (
+		<section className="rounded-xl border border-indigo-500/40 bg-indigo-950/20 p-3">
+			<div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-300">Building now</div>
+			<UserRequest prompt={props.prompt} />
+			<div className="mt-2">
+				<BuildSteps steps={props.steps} />
+			</div>
+		</section>
+	);
+}
+
+export function BuildHistory(props: {
+	versions: ProjectVersion[];
+	currentVersionId: string | null;
+	restorePending: boolean;
+	onRestore: (versionId: string) => void;
+}) {
+	if (props.versions.length === 0) {
+		return <p className="text-xs text-zinc-500">No builds yet. Describe an app below to build it.</p>;
+	}
+	return (
+		<ol className="space-y-3">
+			{props.versions.map((version) => {
+				const isCurrent = version.id === props.currentVersionId;
+				const build = version.build ?? null;
+				return (
+					<li
+						key={version.id}
+						className={`rounded-xl border p-3 ${
+							isCurrent ? "border-indigo-500 bg-indigo-950/30" : "border-zinc-800 bg-zinc-900/60"
+						}`}
+					>
+						<div className="flex items-center justify-between gap-2">
+							<span className="text-[11px] font-semibold text-zinc-300">
+								Rev #{version.revisionNumber} · {formatWhen(version.createdAt)}
+							</span>
+							{isCurrent ? (
+								<span className="rounded-md bg-indigo-600/30 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
+									Current
+								</span>
+							) : (
+								<button
+									type="button"
+									disabled={props.restorePending}
+									onClick={() => props.onRestore(version.id)}
+									className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+								>
+									<RotateCcw size={11} aria-hidden="true" />
+									Restore
+								</button>
+							)}
+						</div>
+
+						{build ? (
+							<>
+								<UserRequest prompt={build.prompt} />
+								<div className="mt-2">
+									<BuildSteps steps={build.steps} />
+								</div>
+								<div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-2.5">
+									<div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">Final output</div>
+									<p className="mt-1 text-xs leading-5 text-emerald-100">{build.summary}</p>
+									<p className="mt-1 text-[11px] text-zinc-500">
+										{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB
+									</p>
+								</div>
+							</>
+						) : (
+							<p className="mt-1.5 text-xs text-zinc-400">{version.message}</p>
+						)}
+					</li>
+				);
+			})}
+		</ol>
+	);
+}

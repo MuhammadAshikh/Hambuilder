@@ -1,4 +1,10 @@
-import type { CheckpointType, ProjectFileMeta, ProjectVersion } from "@hambuilder/shared-types";
+import {
+	type BuildRecord,
+	type CheckpointType,
+	buildRecordSchema,
+	type ProjectFileMeta,
+	type ProjectVersion,
+} from "@hambuilder/shared-types";
 import { assertSafeProjectFilePath, sha256Hex } from "@hambuilder/virtual-fs";
 import { and, desc, eq } from "drizzle-orm";
 import { projectFile, projectHead, projectVersion } from "../db/schema";
@@ -20,6 +26,16 @@ export class VersionNotFoundError extends Error {
 	}
 }
 
+function parseBuildRecord(json: string | null): BuildRecord | null {
+	if (!json) return null;
+	try {
+		const parsed = buildRecordSchema.safeParse(JSON.parse(json));
+		return parsed.success ? parsed.data : null;
+	} catch {
+		return null;
+	}
+}
+
 function toVersionDto(row: typeof projectVersion.$inferSelect): ProjectVersion {
 	return {
 		id: row.id,
@@ -29,6 +45,7 @@ function toVersionDto(row: typeof projectVersion.$inferSelect): ProjectVersion {
 		checkpointType: row.checkpointType,
 		message: row.message,
 		manifestHash: row.manifestHash,
+		build: parseBuildRecord(row.buildJson),
 		fileCount: row.fileCount,
 		totalBytes: row.totalBytes,
 		createdAt: row.createdAt.toISOString(),
@@ -119,6 +136,7 @@ export async function commitRevision(
 		checkpointType: CheckpointType;
 		message: string;
 		upsertFiles: { path: string; content: string }[];
+		build?: BuildRecord | null;
 		deletePaths: string[];
 	},
 ): Promise<{ version: ProjectVersion; deduplicatedCount: number }> {
@@ -230,6 +248,7 @@ export async function commitRevision(
 		manifestR2Key,
 		fileCount: entries.length,
 		totalBytes,
+		buildJson: input.build ? JSON.stringify(input.build) : null,
 		createdBy: input.userId,
 		createdAt: now,
 	});
