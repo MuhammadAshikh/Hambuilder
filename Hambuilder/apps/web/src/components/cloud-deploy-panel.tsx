@@ -2,7 +2,9 @@ import type { DatabaseBackup, ProjectDeployment } from "@hambuilder/shared-types
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
+	createProductionEnvironment,
 	createProjectBackup,
+	getProjectEnvironments,
 	deployProject,
 	listProjectBackups,
 	listProjectDeployments,
@@ -38,6 +40,17 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 		queryKey: ["project-deployments", projectId],
 		queryFn: () => listProjectDeployments(projectId),
 		enabled: Boolean(projectId),
+	});
+	const environmentsQuery = useQuery({
+		queryKey: ["project-environments", projectId],
+		queryFn: () => getProjectEnvironments(projectId),
+		enabled: Boolean(projectId),
+	});
+	const createProductionMutation = useMutation({
+		mutationFn: () => createProductionEnvironment(projectId),
+		onSuccess: () => {
+			void queryClient.invalidateQueries({ queryKey: ["project-environments", projectId] });
+		},
 	});
 	const backupsQuery = useQuery({
 		queryKey: ["project-backups", projectId],
@@ -79,7 +92,13 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 	const currentLive = deployments.find((deployment) => deployment.status === "live");
 	const backups: DatabaseBackup[] = backupsQuery.data ?? [];
 	const busy = deployMutation.isPending || rollbackMutation.isPending || restoreMutation.isPending;
-	const error = deployMutation.error ?? rollbackMutation.error ?? backupMutation.error ?? restoreMutation.error;
+	const error =
+		deployMutation.error ??
+		rollbackMutation.error ??
+		backupMutation.error ??
+		restoreMutation.error ??
+		createProductionMutation.error;
+	const environments = environmentsQuery.data;
 
 	function confirmRollback(deployment: ProjectDeployment) {
 		const databaseNote = restoreDatabase
@@ -107,6 +126,41 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 					{error.message}
 				</div>
 			)}
+
+			<section className="space-y-2">
+				<div className="text-xs font-semibold text-zinc-300">Environments</div>
+				<ul className="space-y-1.5">
+					<li className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px]">
+						<span>
+							<span className="font-medium text-zinc-200">Preview</span>{" "}
+							<span className="text-zinc-500">
+								· {environments?.preview.storage === "memory" ? "this tab only (no browser storage)" : "stored in this browser"}
+							</span>
+						</span>
+						<span className="text-emerald-300">Ready</span>
+					</li>
+					<li className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-[11px]">
+						<span>
+							<span className="font-medium text-zinc-200">Production</span>{" "}
+							<span className="text-zinc-500">
+								· Cloudflare D1{environments?.production.databaseName ? ` · ${environments.production.databaseName}` : ""}
+							</span>
+						</span>
+						{environments?.production.provisioned ? (
+							<span className="text-emerald-300">Ready</span>
+						) : (
+							<button
+								type="button"
+								disabled={!environments || createProductionMutation.isPending}
+								onClick={() => createProductionMutation.mutate()}
+								className="rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+							>
+								{createProductionMutation.isPending ? "Creating…" : "Create"}
+							</button>
+						)}
+					</li>
+				</ul>
+			</section>
 
 			<section className="space-y-2">
 				<div className="flex items-center justify-between gap-2">

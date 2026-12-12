@@ -1,5 +1,30 @@
+import { nextMigrationPath } from "@hambuilder/sql-tools";
+import { D1ReadOnlyError } from "@hambuilder/sql-tools";
+import { storageMode } from "./local-db/store";
+import {
+	createPreviewBackup,
+	insertPreviewRow,
+	isPreviewBackupKey,
+	listPreviewBackups,
+	previewSchemaForQuestions,
+	readPreviewRow,
+	readPreviewTable,
+	restorePreviewBackup,
+	runPreviewQuestion,
+	runPreviewSql,
+	deletePreviewRow,
+	syncPreviewMigrations,
+	summarizePreviewDatabase,
+	updatePreviewRow,
+} from "./preview-database";
+import { runLocalAuth } from "./local-db/auth";
 import {
 	apiErrorResponseSchema,
+	databaseAskPlanResponseSchema,
+	databaseAskAnswerResponseSchema,
+	projectDatabaseRowSchema,
+	projectEnvironmentsSchema,
+	type ProjectEnvironments,
 	authSessionResponseSchema,
 	organizationResponseSchema,
 	projectAiBatchResultsResponseSchema,
@@ -11,7 +36,6 @@ import {
 	projectDatabaseAskResultSchema,
 	projectDatabaseSchema,
 	projectDatabaseTableSchema,
-	projectDatabaseRowResponseSchema,
 	projectBackendSchema,
 	projectSecretListSchema,
 	projectSecretSchema,
@@ -257,21 +281,28 @@ export async function listProjectVersions(
 }
 
 export async function getProjectDatabase(projectId: string): Promise<ProjectDatabase> {
-	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database`,
-		{ method: "GET" },
-		"Could not load the project database.",
-	);
-	return projectDatabaseSchema.parse(body);
+	return projectDatabaseSchema.parse(await summarizePreviewDatabase(projectId));
 }
 
 export async function provisionProjectDatabase(projectId: string): Promise<ProjectDatabase> {
-	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/provision`,
-		{ method: "POST" },
-		"Could not provision the project database.",
-	);
-	return projectDatabaseSchema.parse(body);
+	await syncPreviewDatabase(projectId);
+	return getProjectDatabase(projectId);
+}
+
+// Applies the head version's migrations to the browser database. Runs after each build and before the panel opens.
+export async function syncPreviewDatabase(projectId: string): Promise<void> {
+	const files = await loadHeadFiles(projectId);
+	await syncPreviewMigrations(projectId, files);
+}
+
+// The head version's files. A project with no saved version has none yet.
+async function loadHeadFiles(projectId: string): Promise<{ path: string; content: string }[]> {
+	try {
+		const bundle = await exportProjectBundle(projectId);
+		return bundle.files;
+	} catch {
+		return [];
+	}
 }
 
 export type TablePageRequest = {
@@ -287,16 +318,15 @@ export async function getProjectDatabaseTable(
 	tableName: string,
 	page: TablePageRequest = { limit: 50, offset: 0 },
 ): Promise<ProjectDatabaseTable> {
-	const query = new URLSearchParams({ limit: String(page.limit), offset: String(page.offset) });
-	if (page.search) query.set("q", page.search);
-	if (page.sort) query.set("sort", page.sort);
-	if (page.direction) query.set("dir", page.direction);
-	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}?${query}`,
-		{ method: "GET" },
-		"Could not load the table.",
+	return projectDatabaseTableSchema.parse(
+		await readPreviewTable(projectId, tableName, {
+			limit: page.limit,
+			offset: page.offset,
+			search: page.search,
+			sort: page.sort,
+			direction: page.direction,
+		}),
 	);
-	return projectDatabaseTableSchema.parse(body);
 }
 
 export async function getProjectBackend(projectId: string): Promise<ProjectBackend> {
@@ -343,19 +373,38 @@ export async function provisionProjectStorage(projectId: string): Promise<{ buck
 	return projectStorageBucketSchema.parse(body);
 }
 
-export async function runProjectSql(projectId: string, sql: string): Promise<ProjectSqlResult> {
+// Preview lives in the browser; production is a Cloudflare D1 database that exists once it is created.
+export async function getProjectEnvironments(projectId: string): Promise<ProjectEnvironments> {
 	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/query`,
-		{ method: "POST", body: JSON.stringify({ sql }) },
-		"Could not run the SQL.",
+		`/api/projects/${encodeURIComponent(projectId)}/environments`,
+		{ method: "GET" },
+		"Could not load environments.",
 	);
-	return projectSqlResultSchema.parse(body);
+	const environments = projectEnvironmentsSchema.parse(body);
+	return { ...environments, preview: { ...environments.preview, storage: await storageMode() } };
+}
+
+export async function createProductionEnvironment(projectId: string): Promise<ProjectEnvironments["production"]> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/environments/production`,
+		{ method: "POST" },
+		"Could not create the production environment.",
+	);
+	return projectEnvironmentsSchema.shape.production.parse(body);
+}
+
+export async function runProjectSql(projectId: string, sql: string): Promise<ProjectSqlResult> {
+	return projectSqlResultSchema.parse(await runPreviewSql(projectId, sql));
 }
 
 export async function saveProjectMigration(
 	projectId: string,
 	request: { name: string; sql: string },
 ): Promise<ProjectMigrationResult> {
+	// Apply the migration to the browser database first: a migration that fails is never committed.
+	const files = await loadHeadFiles(projectId);
+	const path = nextMigrationPath(files.map((file) => file.path), request.name);
+	await syncPreviewMigrations(projectId, [...files, { path, content: `${request.sql.trim()}\n` }]);
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/database/migrations`,
 		{ method: "POST", body: JSON.stringify(request) },
@@ -365,31 +414,56 @@ export async function saveProjectMigration(
 }
 
 export async function runPreviewAuth(projectId: string, request: PreviewAuthRequest): Promise<PreviewAuthResponse> {
-	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/auth`,
-		{ method: "POST", body: JSON.stringify(request) },
-		"Could not reach the preview auth.",
-	);
-	return previewAuthResponseSchema.parse(body);
+	return previewAuthResponseSchema.parse(await runLocalAuth(projectId, request));
 }
 
 export async function askProjectDatabase(projectId: string, question: string): Promise<ProjectDatabaseAskResult> {
-	const body = await requestJson(
-		`/api/projects/${encodeURIComponent(projectId)}/database/ask`,
-		{ method: "POST", body: JSON.stringify({ question }) },
-		"Could not answer from the database.",
+	// Step 1: the server plans a SELECT from the schema. Step 2: the browser runs it. Step 3: the server writes the answer.
+	const tables = await previewSchemaForQuestions(projectId);
+	const plan = databaseAskPlanResponseSchema.parse(
+		await requestJson(
+			`/api/projects/${encodeURIComponent(projectId)}/database/ask/plan`,
+			{ method: "POST", body: JSON.stringify({ question, tables }) },
+			"Could not plan the question.",
+		),
 	);
-	return projectDatabaseAskResultSchema.parse(body);
-}
-
-function rowUrl(projectId: string, tableName: string, rowKey?: string): string {
-	const base = `/api/projects/${encodeURIComponent(projectId)}/database/tables/${encodeURIComponent(tableName)}/rows`;
-	return rowKey === undefined ? base : `${base}/${encodeURIComponent(rowKey)}`;
+	if (!plan.sql) {
+		return projectDatabaseAskResultSchema.parse({
+			answer: plan.reason ?? "I could not find a query that answers this question.",
+			sql: null,
+			columns: [],
+			rows: [],
+		});
+	}
+	let result: Awaited<ReturnType<typeof runPreviewQuestion>>;
+	try {
+		result = await runPreviewQuestion(projectId, plan.sql);
+	} catch (error) {
+		if (error instanceof D1ReadOnlyError) {
+			return projectDatabaseAskResultSchema.parse({ answer: error.message, sql: null, columns: [], rows: [] });
+		}
+		throw error;
+	}
+	const answer = databaseAskAnswerResponseSchema.parse(
+		await requestJson(
+			`/api/projects/${encodeURIComponent(projectId)}/database/ask/answer`,
+			{
+				method: "POST",
+				body: JSON.stringify({
+					question,
+					sql: result.sql,
+					columns: result.columns,
+					rows: result.rows.slice(0, 50),
+				}),
+			},
+			"Could not write the answer.",
+		),
+	).answer;
+	return projectDatabaseAskResultSchema.parse({ answer, sql: result.sql, columns: result.columns, rows: result.rows });
 }
 
 export async function getProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {
-	const body = await requestJson(rowUrl(projectId, tableName, rowKey), { method: "GET" }, "Could not load the row.");
-	return projectDatabaseRowResponseSchema.parse(body).row;
+	return projectDatabaseRowSchema.parse(await readPreviewRow(projectId, tableName, rowKey));
 }
 
 export async function createProjectDatabaseRow(
@@ -397,12 +471,7 @@ export async function createProjectDatabaseRow(
 	tableName: string,
 	values: ProjectDatabaseRow,
 ): Promise<ProjectDatabaseRow> {
-	const body = await requestJson(
-		rowUrl(projectId, tableName),
-		{ method: "POST", body: JSON.stringify(values) },
-		"Could not create the row.",
-	);
-	return projectDatabaseRowResponseSchema.parse(body).row;
+	return projectDatabaseRowSchema.parse(await insertPreviewRow(projectId, tableName, values));
 }
 
 export async function updateProjectDatabaseRow(
@@ -411,17 +480,11 @@ export async function updateProjectDatabaseRow(
 	rowKey: string,
 	values: ProjectDatabaseRow,
 ): Promise<ProjectDatabaseRow> {
-	const body = await requestJson(
-		rowUrl(projectId, tableName, rowKey),
-		{ method: "PATCH", body: JSON.stringify(values) },
-		"Could not update the row.",
-	);
-	return projectDatabaseRowResponseSchema.parse(body).row;
+	return projectDatabaseRowSchema.parse(await updatePreviewRow(projectId, tableName, rowKey, values));
 }
 
 export async function deleteProjectDatabaseRow(projectId: string, tableName: string, rowKey: string): Promise<ProjectDatabaseRow> {
-	const body = await requestJson(rowUrl(projectId, tableName, rowKey), { method: "DELETE" }, "Could not delete the row.");
-	return projectDatabaseRowResponseSchema.parse(body).row;
+	return projectDatabaseRowSchema.parse(await deletePreviewRow(projectId, tableName, rowKey));
 }
 
 export async function getVersionFiles(
@@ -547,15 +610,18 @@ export async function rollbackProjectDeployment(
 }
 
 export async function listProjectBackups(projectId: string): Promise<DatabaseBackup[]> {
+	const local = await listPreviewBackups(projectId);
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/backups`,
 		{ method: "GET" },
 		"Could not load backups.",
 	);
-	return databaseBackupListSchema.parse(body).backups;
+	// Preview backups now live in the browser; older preview backups on the server are no longer offered.
+	return [...local, ...databaseBackupListSchema.parse(body).backups.filter((backup) => backup.environment === "production")];
 }
 
 export async function createProjectBackup(projectId: string, environment: "preview" | "production"): Promise<DatabaseBackup> {
+	if (environment === "preview") return createPreviewBackup(projectId);
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/backups`,
 		{ method: "POST", body: JSON.stringify({ environment }) },
@@ -565,6 +631,10 @@ export async function createProjectBackup(projectId: string, environment: "previ
 }
 
 export async function restoreProjectBackup(projectId: string, backupKey: string): Promise<void> {
+	if (isPreviewBackupKey(projectId, backupKey)) {
+		await restorePreviewBackup(projectId, backupKey);
+		return;
+	}
 	await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/backups/restore`,
 		{ method: "POST", body: JSON.stringify({ backupKey }) },

@@ -37,6 +37,7 @@ import {
 	listProjectVersions,
 	listProjectSecrets,
 	provisionProjectDatabase,
+	syncPreviewDatabase,
 	provisionProjectStorage,
 	restoreProjectVersion,
 	askProjectDatabase,
@@ -380,11 +381,12 @@ export function BuilderStudio({
 		enabled: Boolean(projectId) && leftTab === "database",
 	});
 
-	// Migrations are applied automatically while the Database tab is open on the current version.
+	// The browser database gets each version's migrations as soon as the version is current, so the preview works
+	// even when the Database tab is closed.
 	const databaseSyncQuery = useQuery({
 		queryKey: ["project-database-sync", projectId, currentVersionId],
 		queryFn: () => provisionProjectDatabase(projectId),
-		enabled: Boolean(projectId && currentVersionId) && leftTab === "database",
+		enabled: Boolean(projectId && currentVersionId),
 		retry: false,
 	});
 	const database = databaseSyncQuery.data ?? databaseQuery.data;
@@ -541,6 +543,8 @@ export function BuilderStudio({
 		},
 		onSuccess: async () => {
 						await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
+			// The preview reloads only after the browser database has the build's tables and seed rows.
+			await syncPreviewDatabase(projectId).catch(() => undefined);
 			setPreviewKey((k) => k + 1);
 		},
 		onSettled: (_data, _error, variables) => {

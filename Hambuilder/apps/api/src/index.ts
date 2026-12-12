@@ -44,6 +44,11 @@ import {
 	projectSqlResultSchema,
 	sandboxBuildRequestSchema,
 	structuredGenerateRequestSchema,
+	databaseAskPlanRequestSchema,
+	databaseAskPlanResponseSchema,
+	databaseAskAnswerRequestSchema,
+	databaseAskAnswerResponseSchema,
+	projectEnvironmentsSchema,
 	type ProjectAiBatchItem,
 } from "@hambuilder/shared-types";
 import { InvalidProjectPathError } from "@hambuilder/virtual-fs";
@@ -1320,24 +1325,6 @@ async function runProjectGeneration(
 		stage = "finalizing generation";
 		onProgress?.("finalizing");
 		const postSaveTasks = [
-			// Brings the preview database up to date with the saved migrations, so the preview has the
-			// build's tables and seed rows as soon as the build finishes (not only after Cloud is opened).
-			{
-				name: "preview_database",
-				run: async () => {
-					const bundle = await exportProjectBundle(db, bucket, projectId);
-					if (!bundle.files.some((file) => file.path.startsWith("migrations/") && file.path.endsWith(".sql"))) {
-						return;
-					}
-					const credentials = requireCloudflareCredentials(context.env);
-					const database = await ensureProjectDatabase(db, credentials, {
-						projectId,
-						projectSlug: access.project.slug,
-						environment: "preview",
-					});
-					await applyD1Migrations(credentials, database.databaseId, bundle.files);
-				},
-			},
 			{
 				name: "audit_log",
 				run: () =>
@@ -1941,21 +1928,13 @@ app.post("/api/projects/:projectId/database/migrations", requireSession, require
 	if (statements.some(isTransactionControlStatement)) {
 		return context.json(apiErrorResponseSchema.parse({ error: "Transactions are not supported in migrations." }), 400);
 	}
-	let rollback: { credentials: CloudflareCredentials; databaseId: string; bookmark: string } | null = null;
 	try {
+		// The browser applies the migration to the preview database before saving it, so a broken migration is never committed.
 		const db = drizzle(context.env.DB);
 		const bucket = requireStorageBucket(context.env.STORAGE);
-		const credentials = requireCloudflareCredentials(context.env);
 		const bundle = await exportProjectBundle(db, bucket, projectId);
 		const path = nextMigrationPath(bundle.files.map((file) => file.path), parsed.data.name);
 		const content = `${parsed.data.sql.trim()}\n`;
-		const database = await ensureProjectDatabase(db, credentials, {
-			projectId,
-			projectSlug: access.project.slug,
-			environment: "preview",
-		});
-		const applied = await applyD1Migrations(credentials, database.databaseId, [...bundle.files, { path, content }]);
-		rollback = { credentials, databaseId: database.databaseId, bookmark: applied.beforeBookmark };
 		const { version } = await commitRevision(db, bucket, {
 			orgId: access.project.organizationId,
 			projectId,
@@ -1965,77 +1944,115 @@ app.post("/api/projects/:projectId/database/migrations", requireSession, require
 			upsertFiles: [{ path, content }],
 			deletePaths: [],
 		});
-		rollback = null;
 		return context.json(projectMigrationResultSchema.parse({ path, versionId: version.id }), 201);
 	} catch (error) {
-		if (rollback) {
-			await restoreD1Bookmark(rollback.credentials, rollback.databaseId, rollback.bookmark).catch((restoreError: unknown) => {
-				console.error(
-					JSON.stringify({
-						event: "migration_rollback_failed",
-						projectId,
-						bookmark: rollback?.bookmark,
-						errorMessage: restoreError instanceof Error ? restoreError.message.slice(0, 300) : "Unknown error",
-					}),
-				);
-			});
-		}
 		return handleSubsystemError(context, error);
 	}
 });
 
 // Answers a natural-language question from the preview database: Haiku plans one read-only SELECT
 // from the table schema, the query runs, and Haiku answers from the returned rows.
-app.post("/api/projects/:projectId/database/ask", requireSession, requireSameOrigin, async (context) => {
-	const parsed = projectDatabaseAskRequestSchema.safeParse(await context.req.json().catch(() => null));
+// Step one of a question: Haiku plans one read-only SELECT from the schema the browser sends.
+app.post("/api/projects/:projectId/database/ask/plan", requireSession, requireSameOrigin, async (context) => {
+	const parsed = databaseAskPlanRequestSchema.safeParse(await context.req.json().catch(() => null));
 	if (!parsed.success) {
-		return context.json(apiErrorResponseSchema.parse({ error: "A question is required." }), 400);
+		return context.json(apiErrorResponseSchema.parse({ error: "A question and table schema are required." }), 400);
 	}
 	const apiKey = context.env.ANTHROPIC_API_KEY;
 	if (!apiKey) {
 		return context.json(apiErrorResponseSchema.parse({ error: "AI is not configured." }), 503);
 	}
-	const target = await resolvePreviewRowTarget(context, false);
-	if (target instanceof Response) return target;
+	const access = await findProjectWithRole(context.env.DB, context.req.param("projectId"), context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
 	try {
-		const tables = await listD1Tables(target.credentials, target.databaseId);
-		const schema = [];
-		for (const table of tables.slice(0, 20)) {
-			const detail = await readD1TableRows(target.credentials, target.databaseId, table.name);
-			if (detail) schema.push({ name: table.name, rowCount: table.rowCount, columns: detail.columns });
-		}
-		const plan = await planDatabaseQuery(apiKey, parsed.data.question, schema);
+		const plan = await planDatabaseQuery(apiKey, parsed.data.question, parsed.data.tables);
 		if (!plan.sql) {
-			return context.json(
-				projectDatabaseAskResultSchema.parse({
-					answer: plan.reason ?? "I could not find a query that answers this question.",
-					sql: null,
-					columns: [],
-					rows: [],
-				}),
-			);
+			return context.json(databaseAskPlanResponseSchema.parse({ sql: null, reason: plan.reason ?? "I could not find a query that answers this question." }));
 		}
-		let sql: string;
 		try {
-			sql = assertReadOnlySelect(plan.sql);
+			const sql = assertReadOnlySelect(plan.sql);
+			return context.json(databaseAskPlanResponseSchema.parse({ sql, reason: plan.reason }));
 		} catch (error) {
 			if (error instanceof D1ReadOnlyError) {
-				return context.json(
-					projectDatabaseAskResultSchema.parse({ answer: error.message, sql: null, columns: [], rows: [] }),
-				);
+				return context.json(databaseAskPlanResponseSchema.parse({ sql: null, reason: error.message }));
 			}
 			throw error;
 		}
-		const rows = await executeD1Statement(target.credentials, target.databaseId, sql);
-		const columns = rows[0] ? Object.keys(rows[0]) : [];
-		const answer = await answerDatabaseQuestion(apiKey, parsed.data.question, sql, columns, rows.slice(0, 50));
-		return context.json(
-			projectDatabaseAskResultSchema.parse({ answer, sql, columns, rows: rows.slice(0, 100) }),
-		);
 	} catch (error) {
 		if (error instanceof AiGenerationError) {
 			return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
 		}
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Step two of a question: Haiku answers from the rows the browser ran the planned SELECT against.
+app.post("/api/projects/:projectId/database/ask/answer", requireSession, requireSameOrigin, async (context) => {
+	const parsed = databaseAskAnswerRequestSchema.safeParse(await context.req.json().catch(() => null));
+	if (!parsed.success) {
+		return context.json(apiErrorResponseSchema.parse({ error: "A question, SQL and rows are required." }), 400);
+	}
+	const apiKey = context.env.ANTHROPIC_API_KEY;
+	if (!apiKey) {
+		return context.json(apiErrorResponseSchema.parse({ error: "AI is not configured." }), 503);
+	}
+	const access = await findProjectWithRole(context.env.DB, context.req.param("projectId"), context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const answer = await answerDatabaseQuestion(apiKey, parsed.data.question, parsed.data.sql, parsed.data.columns, parsed.data.rows);
+		return context.json(databaseAskAnswerResponseSchema.parse({ answer }));
+	} catch (error) {
+		if (error instanceof AiGenerationError) {
+			return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+		}
+		return handleSubsystemError(context, error);
+	}
+});
+
+// Cloud environments: the preview lives in the browser; production is a Cloudflare D1 database created on demand.
+app.get("/api/projects/:projectId/environments", requireSession, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	try {
+		const production = await findProjectDatabase(drizzle(context.env.DB), { projectId, environment: "production" });
+		return context.json(
+			projectEnvironmentsSchema.parse({
+				preview: { location: "browser", storage: "indexeddb" },
+				production: { provisioned: Boolean(production), databaseName: production?.databaseName ?? null },
+			}),
+		);
+	} catch (error) {
+		return handleSubsystemError(context, error);
+	}
+});
+
+app.post("/api/projects/:projectId/environments/production", requireSession, requireSameOrigin, async (context) => {
+	const projectId = context.req.param("projectId");
+	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	if (access.role !== "owner" && access.role !== "editor") {
+		return context.json(apiErrorResponseSchema.parse({ error: "Creating environments is forbidden." }), 403);
+	}
+	try {
+		const database = await ensureProjectDatabase(drizzle(context.env.DB), requireCloudflareCredentials(context.env), {
+			projectId,
+			projectSlug: access.project.slug,
+			environment: "production",
+		});
+		return context.json(
+			projectEnvironmentsSchema.shape.production.parse({ provisioned: true, databaseName: database.databaseName }),
+			201,
+		);
+	} catch (error) {
 		return handleSubsystemError(context, error);
 	}
 });

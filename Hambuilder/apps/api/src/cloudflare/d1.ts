@@ -1,4 +1,26 @@
 import { sha256Hex } from "@hambuilder/virtual-fs";
+import {
+	assertReadOnlySelect,
+	D1ReadOnlyError,
+	MIGRATION_TRACKING_TABLE,
+	MIGRATIONS_PREFIX,
+	USER_TABLE_FILTER,
+	buildTableRowsQuery,
+	isTransactionControlStatement,
+	quoteIdentifier,
+	rowKeyClause,
+	splitSqlStatements,
+	type TableRowsOptions,
+} from "@hambuilder/sql-tools";
+
+export {
+	assertReadOnlySelect,
+	buildTableRowsQuery,
+	D1ReadOnlyError,
+	isTransactionControlStatement,
+	splitSqlStatements,
+	type TableRowsOptions,
+} from "@hambuilder/sql-tools";
 import { and, eq } from "drizzle-orm";
 import { projectResource } from "../db/schema";
 
@@ -6,8 +28,6 @@ type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
 
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 const CLOUDFLARE_REQUEST_TIMEOUT_MS = 30_000;
-const MIGRATIONS_PREFIX = "migrations/";
-const MIGRATION_TRACKING_TABLE = "hb_schema_migrations";
 
 export type CloudflareCredentials = { accountId: string; apiToken: string };
 
@@ -60,74 +80,6 @@ export function buildD1DatabaseName(
 ) {
 	const safeSlug = projectSlug.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32);
 	return `hb-${safeSlug}-${projectId.slice(0, 8).toLowerCase()}-${environment}`;
-}
-
-const TRANSACTION_CONTROL_PATTERN = /^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
-
-export function isTransactionControlStatement(statement: string): boolean {
-	return TRANSACTION_CONTROL_PATTERN.test(statement.replace(/--[^\n]*/g, "").trim());
-}
-
-export class D1ReadOnlyError extends Error {}
-
-const WRITE_KEYWORD_PATTERN = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|ANALYZE)\b|\bREPLACE\s+INTO\b/i;
-
-// Accepts exactly one SELECT (or WITH ... SELECT) statement. Keywords inside string literals are ignored.
-// This is a guard for model-written queries, not a full SQL parser.
-export function assertReadOnlySelect(sql: string): string {
-	const statements = splitSqlStatements(sql);
-	if (statements.length !== 1) {
-		throw new D1ReadOnlyError("Only a single SELECT statement is allowed.");
-	}
-	const scrubbed = statements[0]
-		.replace(/--[^\n]*/g, " ")
-		.replace(/'(?:[^']|'')*'/g, "''")
-		.replace(/"(?:[^"]|"")*"/g, '""')
-		.trim();
-	if (!/^(SELECT|WITH)\b/i.test(scrubbed) || WRITE_KEYWORD_PATTERN.test(scrubbed)) {
-		throw new D1ReadOnlyError("Only read-only SELECT queries are allowed.");
-	}
-	return statements[0];
-}
-
-// Splits migration SQL on statement-ending semicolons, ignoring semicolons inside
-// quoted strings, quoted identifiers, and line comments.
-export function splitSqlStatements(sql: string): string[] {
-	const statements: string[] = [];
-	let current = "";
-	let quote: string | null = null;
-
-	for (let i = 0; i < sql.length; i++) {
-		const ch = sql[i];
-		if (quote) {
-			current += ch;
-			if (ch === quote) quote = null;
-			continue;
-		}
-		if (ch === "-" && sql[i + 1] === "-") {
-			const newline = sql.indexOf("\n", i);
-			const end = newline === -1 ? sql.length : newline;
-			current += sql.slice(i, end);
-			i = end - 1;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === "`") {
-			quote = ch;
-			current += ch;
-			continue;
-		}
-		if (ch === ";") {
-			statements.push(current);
-			current = "";
-			continue;
-		}
-		current += ch;
-	}
-	statements.push(current);
-
-	return statements
-		.map((statement) => statement.trim())
-		.filter((statement) => statement.replace(/--[^\n]*/g, "").trim() !== "");
 }
 
 type D1StatementResult = { success: boolean; results?: Record<string, unknown>[] };
@@ -283,8 +235,6 @@ export async function findProjectDatabase(
 	return { databaseId: existing.externalId, databaseName: existing.resourceName };
 }
 
-// Hides SQLite internals, D1's reserved _cf_ tables, and the migration tracker.
-const USER_TABLE_FILTER = `type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}'`;
 const D1_TABLE_ROW_LIMIT = 100;
 
 // Lists user tables with their row counts.
@@ -308,47 +258,6 @@ export async function listD1Tables(
 		tables.push({ name, rowCount: Number(counted?.count ?? 0) });
 	}
 	return tables;
-}
-
-export type TableRowsOptions = {
-	limit?: number;
-	offset?: number;
-	search?: string;
-	sort?: string;
-	direction?: "asc" | "desc";
-};
-
-// Builds the page and count queries for a table. Search matches any column as text. Sort only accepts real
-// column names; otherwise rows are ordered by primary key so pages are stable. Values are always bound, never
-// interpolated, and LIKE wildcards in the search text are escaped.
-export function buildTableRowsQuery(input: {
-	table: string;
-	columns: string[];
-	primaryKey: string | null;
-	limit: number;
-	offset: number;
-	search?: string;
-	sort?: string;
-	direction?: "asc" | "desc";
-}): { sql: string; params: unknown[]; countSql: string } {
-	const quoted = quoteIdentifier(input.table);
-	const term = input.search?.trim() ?? "";
-	const params: unknown[] = [];
-	let where = "";
-	if (term && input.columns.length > 0) {
-		const escaped = term.replace(/[\\%_]/g, (character) => `\\${character}`);
-		where = ` WHERE ${input.columns.map((column) => `CAST(${quoteIdentifier(column)} AS TEXT) LIKE ? ESCAPE '\\'`).join(" OR ")}`;
-		for (let index = 0; index < input.columns.length; index++) params.push(`%${escaped}%`);
-	}
-	const sortColumn = input.sort && input.columns.includes(input.sort) ? input.sort : input.primaryKey;
-	const order = sortColumn
-		? ` ORDER BY ${quoteIdentifier(sortColumn)} ${input.direction === "desc" ? "DESC" : "ASC"}`
-		: "";
-	return {
-		sql: `SELECT * FROM ${quoted}${where}${order} LIMIT ${input.limit} OFFSET ${input.offset}`,
-		params,
-		countSql: `SELECT COUNT(*) AS count FROM ${quoted}${where}`,
-	};
 }
 
 // Returns the columns and one page of rows of a user table, or null when no such user table exists.
@@ -402,10 +311,6 @@ export async function readD1TableRows(
 
 export class D1RowError extends Error {}
 
-function quoteIdentifier(name: string): string {
-	return `"${name.replace(/"/g, '""')}"`;
-}
-
 type UserTableInfo = { name: string; columns: string[]; primaryKey: string | null };
 
 async function loadUserTable(
@@ -429,12 +334,6 @@ async function loadUserTable(
 		columns: columnRows.map((row) => String(row.name)),
 		primaryKey: keyColumns.length === 1 ? String(keyColumns[0].name) : null,
 	};
-}
-
-// Row writes address rows by primary key, falling back to SQLite's rowid for tables without one.
-function rowKeyClause(table: UserTableInfo, rowKey: string): { sql: string; params: unknown[] } {
-	const column = table.primaryKey ? quoteIdentifier(table.primaryKey) : "rowid";
-	return { sql: `${column} = ?`, params: [rowKey] };
 }
 
 function toD1Value(value: unknown): string | number | null {

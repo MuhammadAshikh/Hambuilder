@@ -400,6 +400,53 @@ export type ProjectDatabaseAskResult = z.infer<typeof projectDatabaseAskResultSc
 
 export type ProjectDatabaseRow = z.infer<typeof projectDatabaseRowSchema>;
 
+// Where each environment lives. Preview data is stored in the browser; production is a Cloudflare D1 database.
+export const projectEnvironmentsSchema = z.object({
+	preview: z.object({
+		location: z.literal("browser"),
+		storage: z.enum(["indexeddb", "memory"]),
+	}),
+	production: z.object({
+		provisioned: z.boolean(),
+		databaseName: z.string().nullable(),
+	}),
+});
+
+export type ProjectEnvironments = z.infer<typeof projectEnvironmentsSchema>;
+
+// Step one of "ask": the server plans a read-only SELECT from the schema. The browser runs it locally.
+export const databaseAskPlanRequestSchema = z
+	.object({
+		question: z.string().trim().min(1).max(1000),
+		tables: z
+			.array(
+				z.object({
+					name: z.string().max(128),
+					rowCount: z.number().int().nonnegative(),
+					columns: z.array(z.string().max(128)).max(200),
+				}),
+			)
+			.max(20),
+	})
+	.strict();
+
+export const databaseAskPlanResponseSchema = z.object({
+	sql: z.string().nullable(),
+	reason: z.string().nullable(),
+});
+
+// Step two of "ask": the server writes the answer from the rows the browser returned.
+export const databaseAskAnswerRequestSchema = z
+	.object({
+		question: z.string().trim().min(1).max(1000),
+		sql: z.string().min(1).max(4000),
+		columns: z.array(z.string().max(128)).max(200),
+		rows: z.array(z.record(z.string(), z.unknown())).max(50),
+	})
+	.strict();
+
+export const databaseAskAnswerResponseSchema = z.object({ answer: z.string() });
+
 export const databaseBackupSchema = z.object({
 	key: z.string(),
 	environment: deploymentEnvironmentSchema,
