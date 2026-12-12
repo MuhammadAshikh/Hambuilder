@@ -58,11 +58,19 @@ function FullPageShell({ children }: { children: ReactNode }) {
 	);
 }
 
-function LandingShell({ children }: { children: ReactNode }) {
+function LandingShell({
+	children,
+	onSignIn,
+	showSignIn,
+}: {
+	children: ReactNode;
+	onSignIn: () => void;
+	showSignIn: boolean;
+}) {
 	return (
 		<div className="dot-grid min-h-screen bg-zinc-950 text-zinc-100">
 			<div className="relative">
-				<LandingHeader />
+				<LandingHeader onSignIn={onSignIn} showSignIn={showSignIn} />
 				<main className="relative mx-auto max-w-4xl px-5 py-20 sm:px-8 lg:py-28">{children}</main>
 			</div>
 		</div>
@@ -143,49 +151,55 @@ function App() {
 
 	if (!signedIn) {
 		return (
-			<LandingShell>
-				<section aria-labelledby="guest-builder-title" className="mx-auto max-w-3xl">
-					<h1
-						id="guest-builder-title"
-						className="text-center text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
-					>
-						What do you want to build?
-					</h1>
-					<form
-						className="prompt-chatbox mt-8 rounded-2xl p-3 shadow-2xl"
-						onSubmit={(event) => {
-							event.preventDefault();
-							setAuthRequired(true);
-							buildAfterAuth.current = true;
-						}}
-					>
-						<textarea
-							id="builder-prompt"
-							aria-label="Describe the app you want to build"
-							rows={4}
-							value={heroPrompt}
-							onChange={(event) => setHeroPrompt(event.target.value)}
-							placeholder="Describe an app…"
-							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
-						/>
-						<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
-							<Button type="submit" disabled={heroPrompt.trim() === ""}>
-								Generate
-								<ArrowRight size={15} aria-hidden="true" />
-							</Button>
-						</div>
-					</form>
-					{authRequired && (
-						<div className="mx-auto mt-8 w-full max-w-md">
-							<AuthPanel
-								onSignedIn={() => {
-									setAuthRequired(false);
-									void session.refetch();
-								}}
+			<LandingShell onSignIn={() => setAuthRequired(true)} showSignIn={!authRequired}>
+				{authRequired ? (
+					<div className="mx-auto w-full max-w-md">
+						<button
+							type="button"
+							className="mb-4 text-sm font-medium text-green-700 hover:underline"
+							onClick={() => {
+								buildAfterAuth.current = false;
+								setAuthRequired(false);
+							}}
+						>
+							Back to builder
+						</button>
+						<AuthPanel onSignedIn={() => void session.refetch()} />
+					</div>
+				) : (
+					<section aria-labelledby="guest-builder-title" className="mx-auto max-w-3xl">
+						<h1
+							id="guest-builder-title"
+							className="text-center text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
+						>
+							What do you want to build?
+						</h1>
+						<form
+							className="prompt-chatbox mt-8 rounded-2xl p-3 shadow-2xl"
+							onSubmit={(event) => {
+								event.preventDefault();
+								buildAfterAuth.current = true;
+								setAuthRequired(true);
+							}}
+						>
+							<textarea
+								id="builder-prompt"
+								aria-label="Describe the app you want to build"
+								rows={4}
+								value={heroPrompt}
+								onChange={(event) => setHeroPrompt(event.target.value)}
+								placeholder="Describe an app…"
+								className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
-						</div>
-					)}
-				</section>
+							<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
+								<Button type="submit" disabled={heroPrompt.trim() === ""}>
+									Generate
+									<ArrowRight size={15} aria-hidden="true" />
+								</Button>
+							</div>
+						</form>
+					</section>
+				)}
 			</LandingShell>
 		);
 	}

@@ -7,7 +7,13 @@ const TILES: { icon: LucideIcon; label: string; className: string }[] = [
 	{ icon: Rocket, label: "Deploy", className: "right-0 bottom-6 drift [animation-delay:-1s]" },
 ];
 
-export function LandingHeader() {
+export function LandingHeader({
+	onSignIn,
+	showSignIn,
+}: {
+	onSignIn: () => void;
+	showSignIn: boolean;
+}) {
 	return (
 		<header className="sticky top-0 z-10 border-b border-green-100 bg-white/90 backdrop-blur">
 			<div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
@@ -17,12 +23,15 @@ export function LandingHeader() {
 					</span>
 					<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
 				</a>
-				<a
-					href="#builder-prompt"
+				{showSignIn && (
+					<button
+					type="button"
+					onClick={onSignIn}
 					className="rounded-lg bg-green-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-green-700"
-				>
-					Start building
-				</a>
+					>
+					Sign in
+					</button>
+				)}
 			</div>
 		</header>
 	);
