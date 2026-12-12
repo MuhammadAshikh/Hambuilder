@@ -131,7 +131,7 @@ export function BuildHistory(props: {
 									<BuildSteps steps={build.steps} />
 								</div>
 								<div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-2.5">
-									<div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">Final output</div>
+									<div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">Hambuilder</div>
 									<p className="mt-1 text-xs leading-5 text-emerald-100">{build.summary}</p>
 									<p className="mt-1 text-[11px] text-zinc-500">
 										{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB

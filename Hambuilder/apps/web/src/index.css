@@ -1,11 +1,113 @@
 @import "tailwindcss";
 
+/*
+ * Hambuilder palette: rich green and pure white only.
+ * Existing class names are remapped here, so every screen uses the same tokens:
+ *   zinc / slate  -> white surfaces and green-tinted neutrals for borders and text
+ *   indigo / emerald -> rich green for actions and focus
+ *   rose / amber / red / violet / fuchsia / sky -> green tints (errors are marked with text, not colour)
+ */
+@theme {
+	--color-green-50: #f4fbf6;
+	--color-green-100: #e4f5ea;
+	--color-green-200: #c6e8d2;
+	--color-green-300: #97d4ad;
+	--color-green-400: #5fb983;
+	--color-green-500: #2f9e5f;
+	--color-green-600: #007a3d;
+	--color-green-700: #006632;
+	--color-green-800: #00522a;
+	--color-green-900: #003d20;
+	--color-green-950: #042e18;
+
+	--color-zinc-950: #ffffff;
+	--color-zinc-900: #f3faf5;
+	--color-zinc-800: #dbeee1;
+	--color-zinc-700: #bfdcc8;
+	--color-zinc-600: #8dc1a2;
+	--color-zinc-500: #4b8462;
+	--color-zinc-400: #2f6e4c;
+	--color-zinc-300: #1b5c38;
+	--color-zinc-200: #0d4a29;
+	--color-zinc-100: #073a1f;
+	--color-zinc-50: #042e18;
+
+	--color-slate-950: #ffffff;
+	--color-slate-900: #f3faf5;
+	--color-slate-800: #dbeee1;
+	--color-slate-700: #bfdcc8;
+	--color-slate-600: #8dc1a2;
+	--color-slate-500: #4b8462;
+	--color-slate-400: #2f6e4c;
+	--color-slate-300: #1b5c38;
+	--color-slate-200: #0d4a29;
+	--color-slate-100: #073a1f;
+	--color-slate-50: #042e18;
+
+	--color-indigo-50: #f4fbf6;
+	--color-indigo-100: #e4f5ea;
+	--color-indigo-200: #0d4a29;
+	--color-indigo-300: #0b5b32;
+	--color-indigo-400: #007a3d;
+	--color-indigo-500: #007a3d;
+	--color-indigo-600: #007a3d;
+	--color-indigo-700: #006632;
+	--color-indigo-800: #00522a;
+	--color-indigo-900: #003d20;
+	--color-indigo-950: #e9f7ee;
+
+	--color-emerald-50: #f4fbf6;
+	--color-emerald-100: #e4f5ea;
+	--color-emerald-200: #0d4a29;
+	--color-emerald-300: #0b5b32;
+	--color-emerald-400: #007a3d;
+	--color-emerald-500: #007a3d;
+	--color-emerald-600: #007a3d;
+	--color-emerald-700: #006632;
+	--color-emerald-800: #00522a;
+	--color-emerald-900: #003d20;
+	--color-emerald-950: #e9f7ee;
+
+	--color-rose-50: #f4fbf6;
+	--color-rose-100: #e4f5ea;
+	--color-rose-200: #0d4a29;
+	--color-rose-300: #0b5b32;
+	--color-rose-400: #007a3d;
+	--color-rose-500: #007a3d;
+	--color-rose-600: #007a3d;
+	--color-rose-700: #006632;
+	--color-rose-800: #00522a;
+	--color-rose-900: #003d20;
+	--color-rose-950: #e9f7ee;
+
+	--color-amber-50: #f4fbf6;
+	--color-amber-100: #e4f5ea;
+	--color-amber-200: #0d4a29;
+	--color-amber-300: #0b5b32;
+	--color-amber-400: #007a3d;
+	--color-amber-500: #2f9e5f;
+	--color-amber-600: #007a3d;
+	--color-amber-700: #006632;
+	--color-amber-800: #00522a;
+	--color-amber-900: #003d20;
+	--color-amber-950: #e9f7ee;
+
+	--color-red-500: #007a3d;
+	--color-red-600: #007a3d;
+	--color-red-950: #e9f7ee;
+
+	--color-violet-50: #f4fbf6;
+	--color-violet-500: #007a3d;
+	--color-violet-600: #007a3d;
+	--color-fuchsia-500: #2f9e5f;
+	--color-sky-500: #2f9e5f;
+
+	--font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
 :root {
-	--builder-rich-green: #008000;
-	--builder-pure-white: #ffffff;
-	font-family:
-		Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-		sans-serif;
+	color-scheme: light;
+	font-family: var(--font-sans);
 	font-synthesis: none;
 	text-rendering: optimizeLegibility;
 	-webkit-font-smoothing: antialiased;
@@ -14,98 +116,55 @@
 }
 
 body {
-	color: var(--builder-rich-green);
-	background-color: var(--builder-pure-white);
-}
-
-[class*="bg-zinc-"],
-[class*="bg-slate-"],
-[class*="bg-indigo-"],
-[class*="bg-emerald-"],
-[class*="bg-rose-"],
-[class*="bg-amber-"],
-[class*="bg-violet-"],
-[class*="bg-fuchsia-"] {
-	background-color: var(--builder-pure-white);
-}
-
-[class~="bg-indigo-600"] {
-	background-color: var(--builder-rich-green);
-}
-
-[class*="border-zinc-"],
-[class*="border-slate-"],
-[class*="border-indigo-"],
-[class*="border-emerald-"],
-[class*="border-rose-"],
-[class*="border-amber-"],
-[class*="border-violet-"],
-[class*="border-fuchsia-"] {
-	border-color: var(--builder-rich-green);
-}
-
-[class*="divide-zinc-"] > :not(:last-child),
-[class*="divide-slate-"] > :not(:last-child),
-[class*="divide-indigo-"] > :not(:last-child) {
-	border-color: var(--builder-rich-green);
-}
-
-[class*="text-zinc-"],
-[class*="text-slate-"],
-[class*="text-indigo-"],
-[class*="text-emerald-"],
-[class*="text-rose-"],
-[class*="text-amber-"],
-[class*="text-violet-"],
-[class*="text-fuchsia-"],
-[class~="text-white"],
-[class~="text-transparent"] {
-	color: var(--builder-rich-green);
-	-webkit-text-fill-color: var(--builder-rich-green);
-}
-
-[class~="bg-indigo-600"][class~="text-white"],
-[class*="hover:bg-"]:hover {
-	color: var(--builder-pure-white);
-	-webkit-text-fill-color: var(--builder-pure-white);
-}
-
-[class*="hover:bg-"]:hover {
-	background-color: var(--builder-rich-green);
-}
-
-[class*="bg-gradient-to-"],
-[class*="bg-[radial-gradient"] {
-	background-image: none;
-}
-
-[class*="shadow-"] {
-	box-shadow: none;
-}
-
-[class*="disabled:opacity-"]:disabled {
-	opacity: 1;
-}
-
-input::placeholder,
-textarea::placeholder {
-	color: var(--builder-rich-green);
-	opacity: 1;
-}
-
-:focus-visible {
-	outline: 2px solid var(--builder-rich-green);
-	outline-offset: 2px;
-	box-shadow: none;
-}
-
-body {
+	margin: 0;
 	min-width: 320px;
 	min-height: 100vh;
-	margin: 0;
+	color: var(--color-green-950);
+	background-color: #ffffff;
 }
 
 button,
 a {
 	-webkit-tap-highlight-color: transparent;
+}
+
+:focus-visible {
+	outline: 2px solid var(--color-green-600);
+	outline-offset: 2px;
+}
+
+input::placeholder,
+textarea::placeholder {
+	color: var(--color-green-400);
+	opacity: 1;
+}
+
+/* Decorative surfaces */
+.dot-grid {
+	background-image: radial-gradient(circle, var(--color-green-200) 1px, transparent 1.2px);
+	background-size: 22px 22px;
+}
+
+.glow {
+	background: radial-gradient(closest-side, rgb(0 122 61 / 0.18), transparent 70%);
+}
+
+.brand-mark {
+	background: linear-gradient(135deg, var(--color-green-500), var(--color-green-800));
+	box-shadow: 0 8px 24px -8px rgb(0 122 61 / 0.55);
+}
+
+@keyframes drift {
+	0%, 100% { transform: translateY(0); }
+	50% { transform: translateY(-6px); }
+}
+
+.drift {
+	animation: drift 6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.drift {
+		animation: none;
+	}
 }

@@ -44,7 +44,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 	if (pendingVerification) {
 		return (
 			<section aria-labelledby="auth-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-8 shadow-2xl">
-				<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-white">
+				<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-green-950">
 					Check your email
 				</h1>
 				<p className="mt-3 text-sm leading-6 text-zinc-400">
@@ -70,7 +70,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 
 	return (
 		<section aria-labelledby="auth-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-8 shadow-2xl">
-			<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-white">
+			<h1 id="auth-title" className="text-2xl font-semibold tracking-tight text-green-950">
 				{isSignUp ? "Create your account" : "Sign in to Hambuilder"}
 			</h1>
 			<p className="mt-2 text-sm text-zinc-400">

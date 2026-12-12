@@ -18,6 +18,14 @@ import { STARTER_TEMPLATES, type StarterTemplateId } from "../templates/registry
 
 type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
 const BLOB_UPLOAD_CONCURRENCY = 8;
+// Rows per multi-row insert: 10 rows x 8 bound values stays under D1's 100-parameter limit.
+const PROJECT_FILE_INSERT_ROWS = 10;
+
+export function chunkRows<T>(rows: T[], size: number): T[][] {
+	const chunks: T[][] = [];
+	for (let i = 0; i < rows.length; i += size) chunks.push(rows.slice(i, i + size));
+	return chunks;
+}
 
 export class VersionNotFoundError extends Error {
 	constructor(message = "Version not found.") {
@@ -254,18 +262,21 @@ export async function commitRevision(
 	});
 
 	if (entries.length > 0) {
-		await db.insert(projectFile).values(
-			entries.map((entry) => ({
-				id: crypto.randomUUID(),
-				projectId: input.projectId,
-				versionId,
-				path: entry.path,
-				sha256: entry.sha256,
-				sizeBytes: entry.sizeBytes,
-				blobR2Key: entry.blobR2Key,
-				createdAt: now,
-			})),
-		);
+		// D1 allows 100 bound parameters per statement and each file row binds 8, so insert in chunks.
+		for (const chunk of chunkRows(entries, PROJECT_FILE_INSERT_ROWS)) {
+			await db.insert(projectFile).values(
+				chunk.map((entry) => ({
+					id: crypto.randomUUID(),
+					projectId: input.projectId,
+					versionId,
+					path: entry.path,
+					sha256: entry.sha256,
+					sizeBytes: entry.sizeBytes,
+					blobR2Key: entry.blobR2Key,
+					createdAt: now,
+				})),
+			);
+		}
 	}
 
 	if (head) {

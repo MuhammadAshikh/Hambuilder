@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Blocks, Code2, LogOut, Plus, Sparkles } from "lucide-react";
+import { ArrowRight, Blocks, Code2, LogOut, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
@@ -50,7 +50,7 @@ function FullPageShell({ children }: { children: ReactNode }) {
 					<span className="flex size-9 items-center justify-center rounded-xl bg-indigo-600 text-white">
 						<Blocks size={19} aria-hidden="true" />
 					</span>
-					<span className="text-sm font-semibold tracking-tight text-white">Hambuilder</span>
+					<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
 				</div>
 				{children}
 			</div>
@@ -63,7 +63,7 @@ function LandingShell({ children }: { children: ReactNode }) {
 		<div className="min-h-screen bg-zinc-950 text-zinc-100">
 			<div className="relative">
 				<LandingHeader />
-				<main className="mx-auto max-w-4xl px-5 py-16 sm:px-8 lg:py-24">{children}</main>
+				<main className="dot-grid relative mx-auto max-w-4xl px-5 py-16 sm:px-8 lg:py-24">{children}</main>
 			</div>
 		</div>
 	);
@@ -147,7 +147,7 @@ function App() {
 				<section aria-labelledby="guest-builder-title" className="mx-auto max-w-3xl">
 					<h1
 						id="guest-builder-title"
-						className="text-center text-4xl font-semibold tracking-tight text-white sm:text-5xl"
+						className="text-center text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
 					>
 						What do you want to build?
 					</h1>
@@ -165,7 +165,7 @@ function App() {
 							rows={4}
 							value={heroPrompt}
 							onChange={(event) => setHeroPrompt(event.target.value)}
-							placeholder="Describe your app idea..."
+							placeholder="Describe an app…"
 							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
 						<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
@@ -177,9 +177,6 @@ function App() {
 					</form>
 					{authRequired && (
 						<div className="mx-auto mt-8 w-full max-w-md">
-							<p className="mb-4 text-center text-sm text-zinc-400">
-								Sign in or create an account to build your app.
-							</p>
 							<AuthPanel
 								onSignedIn={() => {
 									setAuthRequired(false);
@@ -236,8 +233,8 @@ function App() {
 	}
 
 	return (
-		<div className="min-h-screen bg-zinc-950 text-zinc-100">
-			<div className="pointer-events-none fixed inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_70%)]" />
+		<div className="min-h-screen bg-white text-green-950">
+			<div className="dot-grid pointer-events-none fixed inset-0 -z-10 opacity-70" />
 
 			<header className="relative border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
 				<div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-5 sm:px-8">
@@ -245,7 +242,7 @@ function App() {
 						<span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white">
 							<Blocks size={17} aria-hidden="true" />
 						</span>
-						<span className="text-sm font-semibold tracking-tight text-white">Hambuilder</span>
+						<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
 						<span className="hidden rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-400 sm:inline-block">
 							{organizations.data[0]?.name}
 						</span>
@@ -258,11 +255,12 @@ function App() {
 						<button
 							type="button"
 							onClick={() => logout.mutate()}
+							aria-label="Sign out"
+							title="Sign out"
 							disabled={logout.isPending}
-							className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-50"
+							className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950 disabled:opacity-50"
 						>
 							<LogOut size={13} aria-hidden="true" />
-							Sign out
 						</button>
 					</div>
 				</div>
@@ -270,20 +268,12 @@ function App() {
 
 			<main className="relative mx-auto max-w-5xl px-5 py-12 sm:px-8 sm:py-16">
 				<section aria-labelledby="builder-hero-title" className="mx-auto max-w-3xl text-center">
-					<div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-3 py-1 text-xs font-medium text-indigo-300">
-						<Sparkles size={12} aria-hidden="true" />
-						AI App Builder
-					</div>
 					<h1
 						id="builder-hero-title"
-						className="mt-4 text-4xl font-semibold tracking-tight text-white sm:text-5xl"
+						className="mt-4 text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
 					>
 						What do you want to build?
 					</h1>
-					<p className="mt-3 text-sm leading-6 text-zinc-400 sm:text-base">
-						Describe an app in plain English, then edit the code and test the live preview in the
-						studio.
-					</p>
 
 					<div className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-3 text-left shadow-2xl focus-within:border-indigo-500">
 						<textarea
@@ -291,13 +281,10 @@ function App() {
 							rows={3}
 							value={heroPrompt}
 							onChange={(e) => setHeroPrompt(e.target.value)}
-							placeholder="Build a modern SaaS analytics dashboard with React, Tailwind CSS, charts, and dark mode…"
+							placeholder="Describe an app…"
 							className="block w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
 						<div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
-							<span className="text-xs text-zinc-500">
-								Opens Code &amp; Live Preview Studio
-							</span>
 							<Button
 								type="button"
 								disabled={quickStartProject.isPending || heroPrompt.trim() === ""}
@@ -321,7 +308,7 @@ function App() {
 								key={tpl.label}
 								type="button"
 								onClick={() => setHeroPrompt(tpl.prompt)}
-								className="rounded-full border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900 hover:text-white"
+								className="rounded-full border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-xs text-zinc-300 transition hover:border-indigo-500/50 hover:bg-zinc-900 hover:text-green-950"
 							>
 								{tpl.label}
 							</button>
@@ -332,12 +319,9 @@ function App() {
 				<section aria-labelledby="project-list-title" className="mt-16">
 					<div className="flex items-center justify-between gap-4">
 						<div>
-							<h2 id="project-list-title" className="text-base font-semibold text-white">
+							<h2 id="project-list-title" className="text-base font-semibold text-green-950">
 								Your projects
 							</h2>
-							<p className="mt-0.5 text-xs text-zinc-400">
-								Open any project in the Code &amp; Preview Studio.
-							</p>
 						</div>
 						<Button
 							type="button"
@@ -375,8 +359,7 @@ function App() {
 					{projects.isSuccess && projectList.length === 0 && (
 						<div className="mt-5 rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center">
 							<p className="text-sm text-zinc-400">
-								No projects yet. Type a prompt above to auto-create one and launch the studio, or
-								click New project.
+								No projects yet.
 							</p>
 						</div>
 					)}
@@ -388,7 +371,7 @@ function App() {
 									className="flex flex-col justify-between rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 transition hover:border-zinc-700"
 								>
 									<div>
-										<div className="font-medium text-white">{project.name}</div>
+										<div className="font-medium text-green-950">{project.name}</div>
 										{project.description && (
 											<p className="mt-1.5 line-clamp-2 text-xs leading-5 text-zinc-400">
 												{project.description}
@@ -405,7 +388,7 @@ function App() {
 										className="mt-5 inline-flex w-fit items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
 									>
 										<Code2 size={13} aria-hidden="true" />
-										Open Code &amp; Preview
+										Open
 									</button>
 								</li>
 							))}

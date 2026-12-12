@@ -18,7 +18,7 @@ export function WorkspaceSetup({ onCreated }: { onCreated: () => void }) {
 
 	return (
 		<section aria-labelledby="workspace-title" className="mt-10 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 shadow-2xl">
-			<h2 id="workspace-title" className="text-lg font-semibold text-white">
+			<h2 id="workspace-title" className="text-lg font-semibold text-green-950">
 				Create your workspace
 			</h2>
 			<p className="mt-1 text-sm text-zinc-400">

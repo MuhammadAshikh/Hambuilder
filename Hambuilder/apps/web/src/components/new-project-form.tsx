@@ -34,7 +34,7 @@ export function NewProjectForm({
 
 	return (
 		<section aria-labelledby="new-project-title" className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-6 shadow-xl">
-			<h2 id="new-project-title" className="text-lg font-semibold text-white">
+			<h2 id="new-project-title" className="text-lg font-semibold text-green-950">
 				New project
 			</h2>
 

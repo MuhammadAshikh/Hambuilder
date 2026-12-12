@@ -653,7 +653,7 @@ export function BuilderStudio({
 					<button
 						type="button"
 						onClick={onBack}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white"
+						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950"
 					>
 						<ArrowLeft size={14} aria-hidden="true" />
 						<span className="hidden sm:inline">Projects</span>
@@ -713,7 +713,7 @@ export function BuilderStudio({
 								aria-label="Desktop preview"
 								onClick={() => setDeviceMode("desktop")}
 								className={`rounded-md p-1.5 ${
-									deviceMode === "desktop" ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+									deviceMode === "desktop" ? "bg-green-600 text-white" : "text-zinc-400 hover:text-zinc-200"
 								}`}
 							>
 								<Monitor size={13} aria-hidden="true" />
@@ -723,7 +723,7 @@ export function BuilderStudio({
 								aria-label="Mobile preview"
 								onClick={() => setDeviceMode("mobile")}
 								className={`rounded-md p-1.5 ${
-									deviceMode === "mobile" ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+									deviceMode === "mobile" ? "bg-green-600 text-white" : "text-zinc-400 hover:text-zinc-200"
 								}`}
 							>
 								<Smartphone size={13} aria-hidden="true" />
@@ -747,7 +747,7 @@ export function BuilderStudio({
 						type="button"
 						disabled={!activeContent}
 						onClick={copyActiveCode}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950 disabled:opacity-40"
 					>
 						{copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
 						<span className="hidden md:inline">{copied ? "Copied" : "Copy"}</span>
@@ -757,7 +757,7 @@ export function BuilderStudio({
 						type="button"
 						disabled={filePaths.length === 0}
 						onClick={downloadBundle}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950 disabled:opacity-40"
 					>
 						<Download size={13} aria-hidden="true" />
 						<span className="hidden md:inline">Export</span>
@@ -783,7 +783,7 @@ export function BuilderStudio({
 							onClick={() => setLeftTab("build")}
 							className={`border-b-2 px-3 py-2 text-xs font-medium ${
 								leftTab === "build"
-									? "border-indigo-500 text-white"
+									? "border-indigo-500 text-green-950"
 									: "border-transparent text-zinc-400 hover:text-zinc-200"
 							}`}
 						>
@@ -794,7 +794,7 @@ export function BuilderStudio({
 							onClick={() => setLeftTab("database")}
 							className={`inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium ${
 								leftTab === "database"
-									? "border-indigo-500 text-white"
+									? "border-indigo-500 text-green-950"
 									: "border-transparent text-zinc-400 hover:text-zinc-200"
 							}`}
 						>
@@ -829,7 +829,7 @@ export function BuilderStudio({
 											onClick={() => setDatabaseSection(section.id)}
 											className={`border-b-2 px-2.5 py-1.5 text-[11px] font-medium ${
 												databaseSection === section.id
-													? "border-indigo-500 text-white"
+													? "border-indigo-500 text-green-950"
 													: "border-transparent text-zinc-400 hover:text-zinc-200"
 											}`}
 										>
@@ -1220,7 +1220,7 @@ export function BuilderStudio({
 											href={deployedUrl}
 											target="_blank"
 											rel="noreferrer"
-											className="underline hover:text-white"
+											className="underline hover:text-green-950"
 										>
 											{deployedUrl}
 										</a>
@@ -1332,7 +1332,7 @@ export function BuilderStudio({
 									onClick={() => setChatMode(mode)}
 									title={mode === "ask" && !database?.provisioned ? "Provision the database first" : undefined}
 									className={`rounded-md px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 ${
-										chatMode === mode ? "bg-zinc-800 text-white" : "text-zinc-400 hover:text-zinc-200"
+										chatMode === mode ? "bg-green-600 text-white" : "text-zinc-400 hover:text-zinc-200"
 									}`}
 								>
 									{mode === "build" ? "Build" : "Ask data"}
