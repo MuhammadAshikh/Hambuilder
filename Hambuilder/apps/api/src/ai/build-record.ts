@@ -21,7 +21,7 @@ export function createBuildRecorder(prompt: string) {
 		},
 		finish(summary: string, deletedPaths: string[]): BuildRecord {
 			for (const path of deletedPaths) push({ action: "deleted", path });
-			return { prompt: prompt.slice(0, 4000), summary: summary.slice(0, 240), steps };
+			return { prompt: prompt.slice(0, 4000), summary: summary.slice(0, 1200), steps };
 		},
 	};
 }

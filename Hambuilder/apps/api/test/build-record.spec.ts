@@ -28,10 +28,10 @@ describe("build recorder", () => {
 	it("caps the stored steps and clips long text", () => {
 		const build = createBuildRecorder("x".repeat(5000));
 		for (let i = 0; i < 600; i++) build.file(`src/f${i}.ts`, "create");
-		const record = build.finish("y".repeat(500), []);
+		const record = build.finish("y".repeat(2000), []);
 
 		expect(record.steps).toHaveLength(500);
 		expect(record.prompt).toHaveLength(4000);
-		expect(record.summary).toHaveLength(240);
+		expect(record.summary).toHaveLength(1200);
 	});
 });

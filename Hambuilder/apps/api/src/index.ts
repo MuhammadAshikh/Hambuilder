@@ -120,6 +120,8 @@ import {
 import {
 	STARTER_TEMPLATES,
 	FULLSTACK_PROTECTED_PATHS,
+	FULLSTACK_AUTH_CONTRACTS,
+	enforceAuthContracts,
 	selectStackForPrompt,
 	type StarterTemplateId,
 } from "./templates/registry";
@@ -1278,7 +1280,8 @@ async function runProjectGeneration(
 		stage = "saving generated files";
 		onProgress?.("saving");
 		// A project's first generation saves the starter template and AI changes as one revision.
-		const safeDeletePaths = changes.deletePaths.filter((path) => !protectedPaths.includes(path));
+		const contractPaths = stack.auth && stack.templateId === "fullstack-cloudflare" ? Object.keys(FULLSTACK_AUTH_CONTRACTS) : [];
+		const safeDeletePaths = changes.deletePaths.filter((path) => !protectedPaths.includes(path) && !contractPaths.includes(path));
 			// Edits restore only protected and missing template files; a first build saves the whole template.
 			const baseFiles = head
 				? template.files.filter(
@@ -1289,6 +1292,7 @@ async function runProjectGeneration(
 		const upsertFiles = [
 			...new Map([...baseFiles, ...generatedFiles].map((f) => [f.path, f])).values(),
 		];
+		const checkedUpsertFiles = contractPaths.length > 0 ? enforceAuthContracts(upsertFiles, template.files) : upsertFiles;
 
 		const saveStartedAt = Date.now();
 		const { version } = await commitRevision(db, bucket, {
@@ -1297,7 +1301,7 @@ async function runProjectGeneration(
 			userId: context.get("userId"),
 			checkpointType: "post_ai",
 			message: changes.summary,
-			upsertFiles,
+			upsertFiles: checkedUpsertFiles,
 			deletePaths: safeDeletePaths,
 				build: build.finish(changes.summary, safeDeletePaths),
 		});

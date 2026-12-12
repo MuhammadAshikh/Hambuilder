@@ -170,7 +170,7 @@ export const buildStepSchema = z.object({
 // What one build did: the user's request, each step the generator took, and its final summary.
 export const buildRecordSchema = z.object({
 	prompt: z.string().max(4000),
-	summary: z.string().max(240),
+	summary: z.string().max(1200),
 	steps: z.array(buildStepSchema).max(600),
 });
 

@@ -26,16 +26,30 @@ const PINNED_VERSIONS = {
 
 // Files the template owns when the app has sign-in. The generator never writes these, and every build
 // restores them, so generated features cannot break or remove authentication.
+// Built-in cloud contract: never written or deleted by generated changes.
 export const FULLSTACK_PROTECTED_PATHS = [
 	"wrangler.jsonc",
 	"src/worker.ts",
 	"src/server/auth.ts",
-	"src/lib/api.ts",
-	"src/auth/AuthGate.tsx",
-	"src/App.tsx",
 	"migrations/0001_init.sql",
 	"migrations/0002_auth_storage.sql",
 ];
+
+// Client sign-in files the builder may edit. Each build must keep every marker below, or the template version is restored.
+export const FULLSTACK_AUTH_CONTRACTS: Record<string, string[]> = {
+	"src/auth/AuthGate.tsx": ["/api/auth/me", "/api/auth/login", "/api/auth/signup", "/api/auth/logout"],
+	"src/lib/api.ts": ["export async function call", "export class ApiError", "export type User"],
+	"src/App.tsx": ["AuthGate"],
+};
+
+// Swaps any contract file that lost a required marker back to the template version.
+export function enforceAuthContracts<T extends { path: string; content: string }>(files: T[], templateFiles: T[]): T[] {
+	return files.map((file) => {
+		const markers = FULLSTACK_AUTH_CONTRACTS[file.path];
+		if (!markers || markers.every((marker) => file.content.includes(marker))) return file;
+		return templateFiles.find((templateFile) => templateFile.path === file.path) ?? file;
+	});
+}
 
 // Tables the generic preview API must never expose: they hold credentials and sessions.
 export const RESERVED_TABLE_NAMES = ["users", "sessions", "files", "app_meta"];
@@ -449,7 +463,6 @@ export function AuthGate(props: AuthGateProps) {
 
 function SignInScreen(props: { onSignedIn: (user: User) => void }) {
   const [mode, setMode] = useState<"signin" | "signup">("signin");
-  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -463,7 +476,7 @@ function SignInScreen(props: { onSignedIn: (user: User) => void }) {
     try {
       const data = await call<{ user: User }>(signingUp ? "/api/auth/signup" : "/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ name, email, password }),
+        body: JSON.stringify({ email, password }),
       });
       props.onSignedIn(data.user);
     } catch (err) {
@@ -488,17 +501,6 @@ function SignInScreen(props: { onSignedIn: (user: User) => void }) {
           {signingUp ? "It takes a few seconds." : "Sign in to continue."}
         </p>
         <form className="mt-6 space-y-4" onSubmit={submit} noValidate>
-          {signingUp && (
-            <label className="block text-sm font-medium text-slate-700">
-              Name
-              <input
-                className={inputClass}
-                autoComplete="name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </label>
-          )}
           <label className="block text-sm font-medium text-slate-700">
             Email
             <input

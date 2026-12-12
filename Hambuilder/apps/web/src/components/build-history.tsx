@@ -73,7 +73,7 @@ export function BuildSteps(props: { steps: BuildStep[] }) {
 export function LiveBuild(props: { prompt: string; steps: BuildStep[] }) {
 	return (
 		<section className="rounded-xl border border-indigo-500/40 bg-indigo-950/20 p-3">
-			<div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-300">Building now</div>
+			<div className="text-[10px] font-semibold uppercase tracking-wider text-green-700">Building now</div>
 			<UserRequest prompt={props.prompt} />
 			<div className="mt-2">
 				<BuildSteps steps={props.steps} />
@@ -108,7 +108,7 @@ export function BuildHistory(props: {
 								Rev #{version.revisionNumber} · {formatWhen(version.createdAt)}
 							</span>
 							{isCurrent ? (
-								<span className="rounded-md bg-indigo-600/30 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200">
+								<span className="rounded-md bg-indigo-600/30 px-1.5 py-0.5 text-[10px] font-medium text-green-900">
 									Current
 								</span>
 							) : (
@@ -131,8 +131,8 @@ export function BuildHistory(props: {
 									<BuildSteps steps={build.steps} />
 								</div>
 								<div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-2.5">
-									<div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">Hambuilder</div>
-									<p className="mt-1 text-xs leading-5 text-emerald-100">{build.summary}</p>
+									<div className="text-[10px] font-semibold uppercase tracking-wider text-green-700">Hambuilder</div>
+									<p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-green-950">{build.summary}</p>
 									<p className="mt-1 text-[11px] text-zinc-500">
 										{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB
 									</p>
