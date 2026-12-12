@@ -5,7 +5,6 @@ import {
 	Check,
 	Cloud,
 	Code2,
-	Copy,
 	Download,
 	Eye,
 	FileCode2,
@@ -320,7 +319,6 @@ export function BuilderStudio({
 	const [viewMode, setViewMode] = useState<ViewMode>("preview");
 	const [deviceMode, setDeviceMode] = useState<DeviceMode>("desktop");
 	const [previewKey, setPreviewKey] = useState(0);
-	const [copied, setCopied] = useState(false);
 	const [selectedPath, setSelectedPath] = useState<string>("");
 	const [draftFiles, setDraftFiles] = useState<Record<string, string>>({});
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
@@ -620,32 +618,6 @@ export function BuilderStudio({
 	const hasStorageBinding = usesStorageBinding(draftFiles);
 	const previewHtml = buildMultiFilePreviewHtml(draftFiles);
 
-	async function copyActiveCode() {
-		if (!activeContent) return;
-		await navigator.clipboard.writeText(activeContent);
-		setCopied(true);
-		window.setTimeout(() => setCopied(false), 1800);
-	}
-
-	function downloadBundle() {
-		const payload = JSON.stringify(
-			{
-				projectId,
-				versionId: currentVersionId,
-				files: filePaths.map((path) => ({ path, content: draftFiles[path] })),
-			},
-			null,
-			2,
-		);
-		const blob = new Blob([payload], { type: "application/json" });
-		const url = URL.createObjectURL(blob);
-		const a = document.createElement("a");
-		a.href = url;
-		a.download = `hambuilder-${projectId.slice(0, 8)}.json`;
-		a.click();
-		URL.revokeObjectURL(url);
-	}
-
 	return (
 		<div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
 			<header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950 px-4">
@@ -745,19 +717,9 @@ export function BuilderStudio({
 
 					<button
 						type="button"
-						disabled={!activeContent}
-						onClick={copyActiveCode}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950 disabled:opacity-40"
-					>
-						{copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-						<span className="hidden md:inline">{copied ? "Copied" : "Copy"}</span>
-					</button>
-
-					<button
-						type="button"
-						disabled={filePaths.length === 0}
-						onClick={downloadBundle}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950 disabled:opacity-40"
+						aria-label="Export"
+						disabled
+						className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 opacity-40"
 					>
 						<Download size={13} aria-hidden="true" />
 						<span className="hidden md:inline">Export</span>
