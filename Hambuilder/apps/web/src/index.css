@@ -193,6 +193,15 @@ textarea::placeholder {
 	outline: none;
 }
 
+.studio-prompt:focus-within {
+	outline: 2px solid var(--color-green-600);
+	outline-offset: 2px;
+}
+
+.studio-prompt textarea:focus-visible {
+	outline: none;
+}
+
 @keyframes prompt-border-rotate {
 	to {
 		--prompt-border-angle: 1turn;

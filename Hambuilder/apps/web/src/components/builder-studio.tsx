@@ -1361,7 +1361,7 @@ export function BuilderStudio({
 								)}
 							</div>
 						)}
-						<div className="rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 focus-within:border-indigo-500">
+						<div className="studio-prompt rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 focus-within:border-indigo-500">
 							<textarea
 								aria-label="App prompt"
 								value={input}
