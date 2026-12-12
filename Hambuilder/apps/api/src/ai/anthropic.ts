@@ -366,6 +366,40 @@ async function readStructuredStream(
 }
 
 // Static rules shared by the single-call and per-file generators.
+export type GenerationMode = "frontend" | "fullstack";
+
+export type ImageInput = { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
+
+// Rules that only apply when the project has a backend, sign-in or the built-in cloud.
+const BACKEND_RULE_PREFIXES = [
+	"Protected template files",
+	"Sign-in uses the built-in cloud",
+	"File storage is built in",
+	"Backend data uses",
+	"Use this REST convention",
+	"When the app shows data",
+	"Frontend lists backed",
+	"When the user asks to connect",
+	"Never put secrets",
+];
+
+export function generationRules(mode: GenerationMode): string[] {
+	if (mode === "fullstack") return APP_GENERATION_RULES;
+	return [
+		...APP_GENERATION_RULES.filter((rule) => !BACKEND_RULE_PREFIXES.some((prefix) => rule.startsWith(prefix))),
+		"This project is a React, Vite and Tailwind frontend with no backend and no sign-in. src/App.tsx is the entry point: it has a default export and renders the whole feature, directly or through components it imports from src/components/. Every new component must be imported and rendered by a file reachable from src/App.tsx. Do not call /api routes, add sign-in, or store user data on a server.",
+	];
+}
+
+// Attached images go before the text so the model reads them as the reference for the request.
+export function userContent(text: string, images?: ImageInput[]): string | unknown[] {
+	if (!images?.length) return text;
+	return [
+		...images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mediaType, data: image.data } })),
+		{ type: "text", text },
+	];
+}
+
 export const APP_GENERATION_RULES: string[] = [
 		"Build a complete, polished product around the user's actual use case, not a generic dashboard or static mockup. Implement the main user journey end to end with working controls, realistic seeded content where appropriate, and useful loading, empty, success, and error states.",
 		"Use product-specific visual direction: a deliberate color palette, readable type hierarchy, consistent spacing, restrained shadows, clear navigation, and responsive layouts that feel designed for this product. Make primary actions obvious, provide hover/focus/disabled states, use accessible labels and semantic HTML, and avoid emoji as interface icons.",
@@ -394,6 +428,8 @@ export async function generateStructuredAppChanges(
 		prompt: string;
 		templateName: string;
 		existingPaths: string[];
+		mode?: GenerationMode;
+		images?: ImageInput[];
 		signal?: AbortSignal;
 		onFile?: (path: string, action: "edit" | "create") => void;
 	},
@@ -404,13 +440,13 @@ export async function generateStructuredAppChanges(
 		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
-			...APP_GENERATION_RULES,
+			...generationRules(input.mode ?? "fullstack"),
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
 
 	try {
-		const messages: { role: "user" | "assistant"; content: string }[] = [
-			{ role: "user", content: input.prompt },
+		const messages: { role: "user" | "assistant"; content: unknown }[] = [
+			{ role: "user", content: userContent(input.prompt, input.images) },
 		];
 		let output = "";
 		let continuationCount = 0;

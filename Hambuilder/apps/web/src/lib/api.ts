@@ -169,11 +169,17 @@ export async function generateProjectApp(
 	onProgress?: (stage: string) => void,
 	signal?: AbortSignal,
 	onActivity?: (activity: GenerationActivity) => void,
+	images?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[],
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-		body: JSON.stringify({ prompt, templateId, ...(plan ? { plan } : {}) }),
+		body: JSON.stringify({
+			prompt,
+			templateId,
+			...(plan ? { plan } : {}),
+			...(images?.length ? { images } : {}),
+		}),
 		signal,
 	});
 	if (!response.ok || !response.body) {

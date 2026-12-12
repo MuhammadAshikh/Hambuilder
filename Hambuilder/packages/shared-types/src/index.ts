@@ -216,6 +216,12 @@ export const versionDiffResponseSchema = z.object({
 	deleted: z.array(z.string()),
 });
 
+// A screenshot or mockup pasted into the build chat. Data is base64 without the data: prefix.
+export const imageAttachmentSchema = z.object({
+	mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+	data: z.string().min(1).max(7_000_000),
+});
+
 export const structuredGenerateRequestSchema = z
 	.object({
 		prompt: z.string().trim().min(1).max(8000),
@@ -223,6 +229,7 @@ export const structuredGenerateRequestSchema = z
 			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "hono-api"])
 			.default("auto"),
 		plan: z.string().trim().min(1).max(4000).optional(),
+		images: z.array(imageAttachmentSchema).max(4).optional(),
 	})
 	.strict();
 

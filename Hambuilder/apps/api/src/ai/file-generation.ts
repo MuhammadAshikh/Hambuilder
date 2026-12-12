@@ -3,11 +3,14 @@ import { z } from "zod";
 import {
 	ANTHROPIC_MESSAGES_URL,
 	ANTHROPIC_MODEL,
-	APP_GENERATION_RULES,
 	AiGenerationError,
 	anthropicHeaders,
 	assertOk,
 	generateStructuredAppChanges,
+	generationRules,
+	userContent,
+	type GenerationMode,
+	type ImageInput,
 } from "./anthropic";
 import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
 
@@ -65,6 +68,10 @@ type GenerationInput = {
 	existingPaths: string[];
 	// Template-owned files the model must not write or delete (for example, authentication).
 	protectedPaths?: string[];
+	// Frontend-only projects get rules without backend or sign-in; fullstack projects get the full set.
+	mode?: GenerationMode;
+	// Screenshots or mockups the user attached to the request.
+	images?: ImageInput[];
 	// Returns the current content of an existing project file, or null when it is unavailable.
 	readExisting: (path: string) => Promise<string | null>;
 	signal?: AbortSignal;
@@ -103,7 +110,7 @@ async function callModel(
 		model?: string;
 		effort?: "high";
 		system: string;
-		user: string;
+		user: string | unknown[];
 		maxTokens: number;
 		timeoutMs: number;
 		signal?: AbortSignal;
@@ -200,14 +207,14 @@ async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan>
 			"For a complex product, the summary must name the data model in one line per table and the journeys the app supports, so the file writers can keep every screen consistent with the same data.",
 		"For each file give: path; action (create for a new file, edit for an existing file that must change, delete for a file to remove); purpose (one sentence); and interface (the exports it provides, the props or types other files rely on, and the project files it imports). Files are written in parallel from this plan, so interfaces must match exactly across files.",
 		"List only files that must be created, changed, or deleted. Leave untouched files out.",
-			`Protected files (template-owned; never plan them): ${(input.protectedPaths ?? []).join(", ") || "none"}. Build the feature screens in src/Home.tsx and its components, and backend routes in src/server/routes.ts.`,
+			`Protected files (template-owned; never plan them): ${(input.protectedPaths ?? []).join(", ") || "none"}. ${input.mode === "frontend" ? "Build the feature in src/App.tsx and components under src/components/." : "Build the feature screens in src/Home.tsx and its components, and backend routes in src/server/routes.ts."}`,
 			"Before listing files, decide the design direction: palette, type scale, spacing, radius, and component style. Name it in the summary and make every file use the same tokens and classes so the app looks like one product.",
-		...APP_GENERATION_RULES,
+		...generationRules(input.mode ?? "fullstack"),
 		'Respond ONLY with valid JSON: {"summary": string, "files": [{"path": string, "action": "create" | "edit" | "delete", "purpose": string, "interface": string}]}.',
 	].join("\n");
 	const { text, truncated } = await callModel(apiKey, {
 		system,
-		user: input.prompt,
+		user: userContent(input.prompt, input.images),
 		model: PLANNER_MODEL,
 		maxTokens: PLAN_MAX_TOKENS,
 		timeoutMs: PLAN_TIMEOUT_MS,
@@ -239,7 +246,7 @@ async function writeFile(
 		`Target template: ${input.templateName}.`,
 		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define.",
 		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
-		...APP_GENERATION_RULES,
+		...generationRules(input.mode ?? "fullstack"),
 	].join("\n");
 	const planLines = plan.files
 		.filter((item) => item.action !== "delete")
@@ -262,7 +269,7 @@ async function writeFile(
 		.join("\n\n");
 	const { text, truncated } = await callModel(apiKey, {
 		system,
-		user,
+		user: userContent(user, input.images),
 		maxTokens: FILE_MAX_TOKENS,
 		timeoutMs: FILE_TIMEOUT_MS,
 		signal,
@@ -342,6 +349,93 @@ async function repairImportProblems(
 	return repaired;
 }
 
+const IMPORT_PATTERN = /(?:import|export)\s[^'"]*?from\s*["']([^"']+)["']|import\s*["']([^"']+)["']/g;
+
+function resolveProjectImport(from: string, spec: string, known: Set<string>): string | null {
+	let base: string;
+	if (spec.startsWith("./") || spec.startsWith("../")) {
+		const parts: string[] = [];
+		for (const segment of [...from.split("/").slice(0, -1), ...spec.split("/")]) {
+			if (segment === "..") parts.pop();
+			else if (segment !== "." && segment !== "") parts.push(segment);
+		}
+		base = parts.join("/");
+	} else if (spec.startsWith("@/")) {
+		base = `src/${spec.slice(2)}`;
+	} else {
+		return null;
+	}
+	for (const candidate of [base, `${base}.tsx`, `${base}.ts`, `${base}/index.tsx`, `${base}/index.ts`]) {
+		if (known.has(candidate)) return candidate;
+	}
+	return null;
+}
+
+// Finds new components that no entry screen reaches through imports, so the user would never see them.
+export async function findUnrenderedComponents(
+	input: GenerationInput,
+	plan: AppPlan,
+	files: { path: string; content: string }[],
+	knownPaths: Set<string>,
+): Promise<string[]> {
+	const contents = new Map<string, string | null>(files.map((file) => [file.path, file.content]));
+	const loadContent = async (path: string) => {
+		if (!contents.has(path)) contents.set(path, await input.readExisting(path));
+		return contents.get(path) ?? null;
+	};
+	const entries = input.mode === "frontend" ? ["src/App.tsx"] : ["src/App.tsx", "src/Home.tsx"];
+	const reached = new Set<string>();
+	const queue = entries.filter((entry) => knownPaths.has(entry));
+	while (queue.length > 0) {
+		const path = queue.shift() as string;
+		if (reached.has(path)) continue;
+		reached.add(path);
+		const text = await loadContent(path);
+		if (!text) continue;
+		for (const match of text.matchAll(IMPORT_PATTERN)) {
+			const target = resolveProjectImport(path, match[1] ?? match[2] ?? "", knownPaths);
+			if (target && !reached.has(target)) queue.push(target);
+		}
+	}
+	return plan.files
+		.filter((item) => item.action === "create" && /^src\/.+\.tsx$/.test(item.path))
+		.filter((item) => !entries.includes(item.path) && item.path !== "src/main.tsx" && !(input.protectedPaths ?? []).includes(item.path))
+		.filter((item) => knownPaths.has(item.path) && !reached.has(item.path))
+		.map((item) => item.path);
+}
+
+// Adds the components nothing renders to the entry screen, so every generated screen is visible.
+async function wireUnrenderedComponents(
+	apiKey: string,
+	input: GenerationInput,
+	plan: AppPlan,
+	files: { path: string; content: string }[],
+	deletePaths: string[],
+	signal: AbortSignal,
+): Promise<{ path: string; content: string }[]> {
+	const knownPaths = new Set([
+		...input.existingPaths.filter((path) => !deletePaths.includes(path)),
+		...files.map((file) => file.path),
+	]);
+	const unrendered = await findUnrenderedComponents(input, plan, files, knownPaths);
+	if (unrendered.length === 0) return files;
+	const entry = input.mode === "frontend" ? "src/App.tsx" : "src/Home.tsx";
+	const current = files.find((file) => file.path === entry)?.content ?? (await input.readExisting(entry));
+	if (current === null) return files;
+	input.onActivity?.({ kind: "repair", path: entry, message: "Rendering new components" });
+	const planned = plan.files.find((item) => item.path === entry) ?? { path: entry, action: "edit" as const, purpose: "", interface: "" };
+	const content = await writeFile(
+		apiKey,
+		input,
+		plan,
+		planned,
+		current,
+		signal,
+		`These new components are never rendered. Import each one and render it where it belongs in the feature so the user can see it: ${unrendered.join(", ")}.`,
+	);
+	return [...files.filter((file) => file.path !== entry), { path: entry, content }];
+}
+
 export async function generateAppChangesInParallel(apiKey: string, input: GenerationInput) {
 	const startedAt = Date.now();
 	let plan: AppPlan;
@@ -396,7 +490,8 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 		});
 		await Promise.all(workers);
 		const generatedFiles = slots.filter((file): file is { path: string; content: string } => file !== undefined);
-		const upsertFiles = await repairImportProblems(apiKey, input, plan, generatedFiles, deletePaths, controller.signal);
+		const importChecked = await repairImportProblems(apiKey, input, plan, generatedFiles, deletePaths, controller.signal);
+		const upsertFiles = await wireUnrenderedComponents(apiKey, input, plan, importChecked, deletePaths, controller.signal);
 		console.info(
 			JSON.stringify({
 				event: "app_generation_parallel_completed",

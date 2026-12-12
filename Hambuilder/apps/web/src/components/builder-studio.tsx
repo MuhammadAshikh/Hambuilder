@@ -16,8 +16,9 @@ import {
 	Smartphone,
 	Sparkles,
 	Square,
+	X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { BuildStep, ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
 import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
 import {
@@ -74,6 +75,27 @@ function describeActivity(activity: GenerationActivity): string {
 		case "retry":
 			return activity.message ?? "Retrying.";
 	}
+}
+
+type ChatImage = {
+	id: string;
+	mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+	data: string;
+	previewUrl: string;
+};
+
+const CHAT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const MAX_CHAT_IMAGES = 4;
+const MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024;
+
+// Reads a file as base64 without the data: URL prefix, which is the format the API expects.
+function readAsBase64(file: File): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+		reader.onerror = () => reject(reader.error);
+		reader.readAsDataURL(file);
+	});
 }
 
 const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
@@ -315,6 +337,8 @@ export function BuilderStudio({
 }) {
 	const queryClient = useQueryClient();
 	const [input, setInput] = useState(initialPrompt ?? "");
+	const [chatImages, setChatImages] = useState<ChatImage[]>([]);
+	const [imageNotice, setImageNotice] = useState("");
 	const [leftTab, setLeftTab] = useState<LeftTab>("build");
 	const [viewMode, setViewMode] = useState<ViewMode>("preview");
 	const [deviceMode, setDeviceMode] = useState<DeviceMode>("desktop");
@@ -474,7 +498,17 @@ export function BuilderStudio({
 	}, [bundleQuery.data]);
 
 	const generate = useMutation({
-		mutationFn: ({ prompt, plan, controller }: { prompt: string; plan?: string; controller: AbortController }) => {
+		mutationFn: ({
+			prompt,
+			plan,
+			controller,
+			images,
+		}: {
+			prompt: string;
+			plan?: string;
+			controller: AbortController;
+			images?: { mediaType: ChatImage["mediaType"]; data: string }[];
+		}) => {
 			setStreamedFiles([]);
 				setActivityLog([]);
 				setLiveSteps([]);
@@ -502,6 +536,7 @@ export function BuilderStudio({
 				},
 				controller.signal,
 				(activity) => appendActivity(activity),
+				images,
 			);
 		},
 		onSuccess: async () => {
@@ -550,7 +585,7 @@ export function BuilderStudio({
 
 	function run() {
 		const trimmed = input.trim();
-		if (!trimmed) return;
+		if (!trimmed && (chatMode === "ask" || chatImages.length === 0)) return;
 		if (chatMode === "ask") {
 			if (!askMutation.isPending) askMutation.mutate(trimmed);
 			return;
@@ -560,7 +595,11 @@ export function BuilderStudio({
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = trimmed;
 			setInput("");
-			generate.mutate({ prompt: trimmed, controller });
+			const promptText = trimmed || "Build the app shown in the attached image.";
+			const requestImages = chatImages.map(({ mediaType, data }) => ({ mediaType, data }));
+			chatImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+			setChatImages([]);
+			generate.mutate({ prompt: promptText, images: requestImages, controller });
 		}
 	}
 
@@ -602,6 +641,51 @@ export function BuilderStudio({
 		window.addEventListener("message", handlePreviewApiRequest);
 		return () => window.removeEventListener("message", handlePreviewApiRequest);
 	}, [projectId]);
+
+	async function attachImages(files: File[]) {
+		setImageNotice("");
+		let count = chatImages.length;
+		for (const file of files) {
+			if (!CHAT_IMAGE_TYPES.includes(file.type)) {
+				setImageNotice("Attach PNG, JPEG, WebP or GIF images.");
+				continue;
+			}
+			if (file.size > MAX_CHAT_IMAGE_BYTES) {
+				setImageNotice("Each image must be 5 MB or smaller.");
+				continue;
+			}
+			if (count >= MAX_CHAT_IMAGES) {
+				setImageNotice(`You can attach up to ${MAX_CHAT_IMAGES} images.`);
+				break;
+			}
+			const data = await readAsBase64(file);
+			count += 1;
+			const image: ChatImage = {
+				id: crypto.randomUUID(),
+				mediaType: file.type as ChatImage["mediaType"],
+				data,
+				previewUrl: URL.createObjectURL(file),
+			};
+			setChatImages((previous) => [...previous, image]);
+		}
+	}
+
+	// Screenshots pasted into the prompt become attachments. Plain text pastes keep the default behaviour.
+	function handlePromptPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+		const files = Array.from(event.clipboardData.items)
+			.filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+			.map((item) => item.getAsFile())
+			.filter((file): file is File => file !== null);
+		if (files.length === 0) return;
+		event.preventDefault();
+		void attachImages(files);
+	}
+
+	function removeChatImage(id: string) {
+		const image = chatImages.find((item) => item.id === id);
+		if (image) URL.revokeObjectURL(image.previewUrl);
+		setChatImages((previous) => previous.filter((item) => item.id !== id));
+	}
 
 	function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
 		if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -1324,11 +1408,50 @@ export function BuilderStudio({
 							</div>
 						)}
 						<div className="studio-prompt rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 focus-within:border-indigo-500">
+							{chatMode === "build" && generate.isPending && (
+								<div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-green-50 px-2.5 py-1.5 text-[11px] text-green-900">
+									<span className="flex items-center gap-1.5">
+										<span className="h-1.5 w-1.5 animate-pulse rounded-full bg-green-600" aria-hidden="true" />
+										{GENERATION_STAGES.find((stage) => stage.id === generationStage)?.label ?? "Building"}…
+									</span>
+									<span className="flex items-center gap-2">
+										<span>
+											Step {Math.max(generationStageIndex, 0) + 1} of {visibleGenerationStages.length}
+										</span>
+										<button type="button" onClick={stopBuild} className="font-semibold text-green-800 hover:text-green-950">
+											Stop
+										</button>
+									</span>
+								</div>
+							)}
+							{chatImages.length > 0 && (
+								<div className="mb-2 flex flex-wrap gap-2">
+									{chatImages.map((image) => (
+										<div key={image.id} className="relative">
+											<img src={image.previewUrl} alt="Attached image" className="h-14 w-14 rounded-lg border border-green-200 object-cover" />
+											<button
+												type="button"
+												aria-label="Remove image"
+												onClick={() => removeChatImage(image.id)}
+												className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-green-900 text-white"
+											>
+												<X size={11} aria-hidden="true" />
+											</button>
+										</div>
+									))}
+								</div>
+							)}
+							{imageNotice && (
+								<p role="alert" className="mb-2 text-[11px] text-rose-700">
+									{imageNotice}
+								</p>
+							)}
 							<textarea
 								aria-label="App prompt"
 								value={input}
 								onChange={(e) => setInput(e.target.value)}
 								onKeyDown={handleKeyDown}
+								onPaste={handlePromptPaste}
 								rows={3}
 								placeholder={
 									chatMode === "ask"
@@ -1338,11 +1461,11 @@ export function BuilderStudio({
 								className="block w-full resize-none bg-transparent text-xs leading-5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
 							<div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
-								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"}</span>
+								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"} · paste screenshots to attach</span>
 								<button
 									type="button"
 									disabled={
-										!input.trim() ||
+										(chatMode === "ask" ? !input.trim() : !input.trim() && chatImages.length === 0) ||
 										(chatMode === "ask" ? askMutation.isPending : generate.isPending)
 									}
 									onClick={run}

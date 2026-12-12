@@ -1228,6 +1228,8 @@ async function runProjectGeneration(
 		existingPaths = template.files.map((f) => f.path);
 	}
 		const generationInput = {
+			mode: stack.templateId === "react-vite-tailwind" ? ("frontend" as const) : ("fullstack" as const),
+			images: body.images,
 				protectedPaths,
 			prompt: authNote ? `${prompt}\n\n${authNote}` : prompt,
 			templateName: template.name,
