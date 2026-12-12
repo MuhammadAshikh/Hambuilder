@@ -60,10 +60,10 @@ function FullPageShell({ children }: { children: ReactNode }) {
 
 function LandingShell({ children }: { children: ReactNode }) {
 	return (
-		<div className="min-h-screen bg-zinc-950 text-zinc-100">
+		<div className="dot-grid min-h-screen bg-zinc-950 text-zinc-100">
 			<div className="relative">
 				<LandingHeader />
-				<main className="dot-grid relative mx-auto max-w-4xl px-5 py-16 sm:px-8 lg:py-24">{children}</main>
+				<main className="relative mx-auto max-w-4xl px-5 py-20 sm:px-8 lg:py-28">{children}</main>
 			</div>
 		</div>
 	);
