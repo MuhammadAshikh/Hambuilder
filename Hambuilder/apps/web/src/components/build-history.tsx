@@ -89,7 +89,7 @@ export function BuildHistory(props: {
 	onRestore: (versionId: string) => void;
 }) {
 	if (props.versions.length === 0) {
-		return <p className="text-xs text-zinc-500">No builds yet. Describe an app below to build it.</p>;
+		return ;
 	}
 	return (
 		<ol className="space-y-3">
