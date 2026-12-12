@@ -152,7 +152,7 @@ function App() {
 						What do you want to build?
 					</h1>
 					<form
-						className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-3 shadow-2xl focus-within:border-indigo-500"
+						className="prompt-chatbox mt-8 rounded-2xl p-3 shadow-2xl"
 						onSubmit={(event) => {
 							event.preventDefault();
 							setAuthRequired(true);

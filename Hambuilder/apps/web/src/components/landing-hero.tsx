@@ -21,7 +21,7 @@ export function LandingHeader() {
 					href="#builder-prompt"
 					className="rounded-lg bg-green-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-green-700"
 				>
-					Build
+					Start building
 				</a>
 			</div>
 		</header>

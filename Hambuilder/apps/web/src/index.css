@@ -163,8 +163,44 @@ textarea::placeholder {
 	animation: drift 6s ease-in-out infinite;
 }
 
+@property --prompt-border-angle {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0deg;
+}
+
+.prompt-chatbox {
+	--prompt-border-angle: 0deg;
+	border: 2px solid transparent;
+	background:
+		linear-gradient(#ffffff, #ffffff) padding-box,
+		conic-gradient(
+			from var(--prompt-border-angle),
+			var(--color-green-600) 0% 25%,
+			#ffffff 25% 35%,
+			var(--color-green-600) 35% 65%,
+			#ffffff 65% 75%,
+			var(--color-green-600) 75% 100%
+		) border-box;
+	animation: prompt-border-rotate 5s linear infinite;
+}
+
+.prompt-chatbox textarea:focus-visible {
+	outline: none;
+}
+
+@keyframes prompt-border-rotate {
+	to {
+		--prompt-border-angle: 1turn;
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.drift {
+		animation: none;
+	}
+
+	.prompt-chatbox {
 		animation: none;
 	}
 }
