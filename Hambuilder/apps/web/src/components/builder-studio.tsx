@@ -1473,7 +1473,57 @@ export function BuilderStudio({
 										<Editor
 											height="100%"
 											language={currentLanguage}
-											theme="vs-dark"
+											theme="hambuilder-green-white"
+											beforeMount={(monaco) =>
+												monaco.editor.defineTheme("hambuilder-green-white", {
+													base: "vs",
+													inherit: false,
+													rules: [{ token: "", foreground: "008000" }],
+													colors: {
+														"editor.background": "#FFFFFF",
+														"editor.foreground": "#008000",
+														"editorLineNumber.foreground": "#008000",
+														"editorLineNumber.activeForeground": "#008000",
+														"editorCursor.foreground": "#008000",
+														"editor.selectionBackground": "#008000",
+														"editor.selectionForeground": "#FFFFFF",
+														"editor.inactiveSelectionBackground": "#008000",
+														"editor.lineHighlightBackground": "#FFFFFF",
+														"editorGutter.background": "#FFFFFF",
+														"editorWhitespace.foreground": "#008000",
+														"editorIndentGuide.background1": "#008000",
+														"editorIndentGuide.activeBackground1": "#008000",
+														"editorWidget.background": "#FFFFFF",
+														"editorWidget.foreground": "#008000",
+														"editorWidget.border": "#008000",
+														"editorSuggestWidget.background": "#FFFFFF",
+														"editorSuggestWidget.foreground": "#008000",
+														"editorSuggestWidget.selectedBackground": "#008000",
+														"editorSuggestWidget.selectedForeground": "#FFFFFF",
+														"editorHoverWidget.background": "#FFFFFF",
+														"editorHoverWidget.foreground": "#008000",
+														"editorHoverWidget.border": "#008000",
+														"scrollbar.shadow": "#FFFFFF",
+														"scrollbarSlider.background": "#008000",
+														"scrollbarSlider.hoverBackground": "#008000",
+														"scrollbarSlider.activeBackground": "#008000",
+														"editorOverviewRuler.border": "#008000",
+														"editorOverviewRuler.errorForeground": "#008000",
+														"editorOverviewRuler.warningForeground": "#008000",
+														"editorOverviewRuler.infoForeground": "#008000",
+														"editorError.foreground": "#008000",
+														"editorWarning.foreground": "#008000",
+														"editorInfo.foreground": "#008000",
+														"editorHint.foreground": "#008000",
+														"editorBracketMatch.background": "#008000",
+														"editorBracketMatch.border": "#008000",
+														"editor.findMatchBackground": "#008000",
+														"editor.findMatchHighlightBackground": "#008000",
+														"editor.wordHighlightBackground": "#008000",
+														"editor.wordHighlightStrongBackground": "#008000",
+													},
+												})
+											}
 											value={activeContent}
 											onChange={(val) => {
 												if (!selectedPath) return;

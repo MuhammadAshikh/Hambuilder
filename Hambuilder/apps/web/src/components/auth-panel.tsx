@@ -13,6 +13,7 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 	const [name, setName] = useState("");
 	const [email, setEmail] = useState("");
 	const [password, setPassword] = useState("");
+	const [showPassword, setShowPassword] = useState(false);
 	const [pendingVerification, setPendingVerification] = useState<string | null>(null);
 
 	const submit = useMutation({
@@ -102,18 +103,31 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 						className={inputClass}
 					/>
 				</label>
-				<label className="block text-sm font-medium text-zinc-300">
-					Password
+				<div>
+					<div className="flex items-center justify-between">
+						<label htmlFor="auth-password" className="block text-sm font-medium text-zinc-300">
+							Password
+						</label>
+						<button
+							type="button"
+							className="text-sm text-indigo-400 hover:underline"
+							aria-label={showPassword ? "Hide password" : "Show password"}
+							onClick={() => setShowPassword(!showPassword)}
+						>
+							{showPassword ? "Hide" : "Show"}
+						</button>
+					</div>
 					<input
 						required
-						type="password"
+						id="auth-password"
+						type={showPassword ? "text" : "password"}
 						maxLength={128}
 						autoComplete={isSignUp ? "new-password" : "current-password"}
 						value={password}
 						onChange={(event) => setPassword(event.target.value)}
 						className={inputClass}
 					/>
-				</label>
+				</div>
 
 				{submit.isError && (
 					<div role="alert" className="rounded-lg bg-rose-950/70 px-3 py-2 text-sm text-rose-200">

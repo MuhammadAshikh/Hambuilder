@@ -96,7 +96,7 @@ export function LandingHeader() {
 				<div className="flex items-center gap-3 text-xs font-medium text-zinc-400">
 					<span className="hidden sm:inline">AI App Builder</span>
 					<a
-						href="#auth-title"
+						href="#builder-prompt"
 						className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
 					>
 						Start building

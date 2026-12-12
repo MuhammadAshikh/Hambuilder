@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Blocks, Code2, LogOut, Plus, Sparkles } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
-import { LandingHeader, LandingHero } from "./components/landing-hero";
+import { LandingHeader } from "./components/landing-hero";
 import { NewProjectForm } from "./components/new-project-form";
 import { Button } from "./components/ui/button";
 import { WorkspaceSetup } from "./components/workspace-setup";
@@ -61,19 +61,9 @@ function FullPageShell({ children }: { children: ReactNode }) {
 function LandingShell({ children }: { children: ReactNode }) {
 	return (
 		<div className="min-h-screen bg-zinc-950 text-zinc-100">
-			<div className="pointer-events-none fixed inset-x-0 top-0 h-[420px] bg-[radial-gradient(ellipse_at_top,rgba(99,102,241,0.18),transparent_70%)]" />
 			<div className="relative">
 				<LandingHeader />
-				<div className="px-5 py-12 sm:px-8 lg:py-20">
-					<div className="mx-auto grid max-w-6xl items-center gap-12 lg:grid-cols-12 lg:gap-12">
-						<div className="lg:col-span-7">
-							<LandingHero />
-						</div>
-						<div className="w-full max-w-md justify-self-center lg:col-span-5 lg:justify-self-end">
-							{children}
-						</div>
-					</div>
-				</div>
+				<main className="mx-auto max-w-4xl px-5 py-16 sm:px-8 lg:py-24">{children}</main>
 			</div>
 		</div>
 	);
@@ -83,6 +73,8 @@ function App() {
 	const queryClient = useQueryClient();
 	const [creatingProject, setCreatingProject] = useState(false);
 	const [heroPrompt, setHeroPrompt] = useState("");
+	const [authRequired, setAuthRequired] = useState(false);
+	const buildAfterAuth = useRef(false);
 	const [studioProjectId, setStudioProjectId] = useState<string | null>(null);
 	const [studioInitialPrompt, setStudioInitialPrompt] = useState<string | undefined>(undefined);
 	const [studioAutoRun, setStudioAutoRun] = useState(false);
@@ -130,8 +122,16 @@ function App() {
 			queryClient.setQueryData(["session"], null);
 			setCreatingProject(false);
 			setStudioProjectId(null);
+			buildAfterAuth.current = false;
 		},
 	});
+
+	useEffect(() => {
+		const prompt = heroPrompt.trim();
+		if (!buildAfterAuth.current || !organizationId || !prompt) return;
+		buildAfterAuth.current = false;
+		quickStartProject.mutate(prompt);
+	}, [heroPrompt, organizationId, quickStartProject]);
 
 	if (session.isPending) {
 		return <FullPageStatus message="Loading…" />;
@@ -144,7 +144,51 @@ function App() {
 	if (!signedIn) {
 		return (
 			<LandingShell>
-				<AuthPanel onSignedIn={() => void session.refetch()} />
+				<section aria-labelledby="guest-builder-title" className="mx-auto max-w-3xl">
+					<h1
+						id="guest-builder-title"
+						className="text-center text-4xl font-semibold tracking-tight text-white sm:text-5xl"
+					>
+						What do you want to build?
+					</h1>
+					<form
+						className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-3 shadow-2xl focus-within:border-indigo-500"
+						onSubmit={(event) => {
+							event.preventDefault();
+							setAuthRequired(true);
+							buildAfterAuth.current = true;
+						}}
+					>
+						<textarea
+							id="builder-prompt"
+							aria-label="Describe the app you want to build"
+							rows={4}
+							value={heroPrompt}
+							onChange={(event) => setHeroPrompt(event.target.value)}
+							placeholder="Describe your app idea..."
+							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+						/>
+						<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
+							<Button type="submit" disabled={heroPrompt.trim() === ""}>
+								Generate
+								<ArrowRight size={15} aria-hidden="true" />
+							</Button>
+						</div>
+					</form>
+					{authRequired && (
+						<div className="mx-auto mt-8 w-full max-w-md">
+							<p className="mb-4 text-center text-sm text-zinc-400">
+								Sign in or create an account to build your app.
+							</p>
+							<AuthPanel
+								onSignedIn={() => {
+									setAuthRequired(false);
+									void session.refetch();
+								}}
+							/>
+						</div>
+					)}
+				</section>
 			</LandingShell>
 		);
 	}
