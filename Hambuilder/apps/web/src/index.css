@@ -139,6 +139,10 @@ textarea::placeholder {
 	opacity: 1;
 }
 
+#auth-password::-ms-reveal {
+	display: none;
+}
+
 /* Decorative surfaces */
 .dot-grid {
 	background-image: radial-gradient(circle, var(--color-green-200) 1px, transparent 1.2px);

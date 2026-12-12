@@ -104,29 +104,29 @@ export function AuthPanel({ onSignedIn }: { onSignedIn: () => void }) {
 					/>
 				</label>
 				<div>
-					<div className="flex items-center justify-between">
-						<label htmlFor="auth-password" className="block text-sm font-medium text-zinc-300">
-							Password
-						</label>
+					<label htmlFor="auth-password" className="block text-sm font-medium text-zinc-300">
+						Password
+					</label>
+					<div className="relative">
+						<input
+							required
+							id="auth-password"
+							type={showPassword ? "text" : "password"}
+							maxLength={128}
+							autoComplete={isSignUp ? "new-password" : "current-password"}
+							value={password}
+							onChange={(event) => setPassword(event.target.value)}
+							className={`${inputClass} pr-20`}
+						/>
 						<button
 							type="button"
-							className="text-sm text-indigo-400 hover:underline"
+							className="absolute inset-y-0 right-3 text-sm font-bold text-indigo-400 hover:underline"
 							aria-label={showPassword ? "Hide password" : "Show password"}
-							onClick={() => setShowPassword(!showPassword)}
+							onClick={() => setShowPassword((visible) => !visible)}
 						>
 							{showPassword ? "Hide" : "Show"}
 						</button>
 					</div>
-					<input
-						required
-						id="auth-password"
-						type={showPassword ? "text" : "password"}
-						maxLength={128}
-						autoComplete={isSignUp ? "new-password" : "current-password"}
-						value={password}
-						onChange={(event) => setPassword(event.target.value)}
-						className={inputClass}
-					/>
 				</div>
 
 				{submit.isError && (

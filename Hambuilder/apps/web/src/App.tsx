@@ -247,9 +247,7 @@ function App() {
 	}
 
 	return (
-		<div className="min-h-screen bg-white text-green-950">
-			<div className="dot-grid pointer-events-none fixed inset-0 -z-10 opacity-70" />
-
+		<div className="dot-grid min-h-screen bg-white text-green-950">
 			<header className="relative border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur">
 				<div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-5 sm:px-8">
 					<div className="flex min-w-0 items-center gap-3">
@@ -280,35 +278,42 @@ function App() {
 				</div>
 			</header>
 
-			<main className="relative mx-auto max-w-5xl px-5 py-12 sm:px-8 sm:py-16">
+			<main className="relative mx-auto max-w-5xl px-5 py-20 sm:px-8 lg:py-28">
 				<section aria-labelledby="builder-hero-title" className="mx-auto max-w-3xl text-center">
 					<h1
 						id="builder-hero-title"
-						className="mt-4 text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
+						className="text-4xl font-semibold tracking-tight text-green-950 sm:text-5xl"
 					>
 						What do you want to build?
 					</h1>
 
-					<div className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/90 p-3 text-left shadow-2xl focus-within:border-indigo-500">
+					<form
+						className="prompt-chatbox mt-8 rounded-2xl p-3 text-left shadow-2xl"
+						onSubmit={(event) => {
+							event.preventDefault();
+							if (!quickStartProject.isPending && heroPrompt.trim()) {
+								quickStartProject.mutate(heroPrompt.trim());
+							}
+						}}
+					>
 						<textarea
 							aria-label="Describe the app you want to build"
-							rows={3}
+							rows={4}
 							value={heroPrompt}
 							onChange={(e) => setHeroPrompt(e.target.value)}
 							placeholder="Describe an app…"
-							className="block w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
-						<div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+						<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
 							<Button
-								type="button"
+								type="submit"
 								disabled={quickStartProject.isPending || heroPrompt.trim() === ""}
-								onClick={() => quickStartProject.mutate(heroPrompt.trim())}
 							>
 								{quickStartProject.isPending ? "Starting…" : "Generate"}
 								<ArrowRight size={15} aria-hidden="true" />
 							</Button>
 						</div>
-					</div>
+					</form>
 
 					{quickStartProject.isError && (
 						<div role="alert" className="mt-3 rounded-lg bg-rose-950/70 px-3 py-2 text-xs text-rose-200">
