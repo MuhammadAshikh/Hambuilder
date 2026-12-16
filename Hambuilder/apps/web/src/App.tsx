@@ -1,10 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Blocks, Code2, LogOut, Plus } from "lucide-react";
+import { ArrowRight, Blocks, Code2, LogOut } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
 import { LandingHeader } from "./components/landing-hero";
-import { NewProjectForm } from "./components/new-project-form";
 import { Button } from "./components/ui/button";
 import { WorkspaceSetup } from "./components/workspace-setup";
 import { createProject, getSession, listOrganizations, listProjects, signOut } from "./lib/api";
@@ -79,7 +78,6 @@ function LandingShell({
 
 function App() {
 	const queryClient = useQueryClient();
-	const [creatingProject, setCreatingProject] = useState(false);
 	const [heroPrompt, setHeroPrompt] = useState("");
 	const [authRequired, setAuthRequired] = useState(false);
 	const buildAfterAuth = useRef(false);
@@ -128,7 +126,6 @@ function App() {
 			queryClient.removeQueries({ queryKey: ["organizations"] });
 			queryClient.removeQueries({ queryKey: ["projects"] });
 			queryClient.setQueryData(["session"], null);
-			setCreatingProject(false);
 			setStudioProjectId(null);
 			buildAfterAuth.current = false;
 		},
@@ -255,9 +252,6 @@ function App() {
 							<Blocks size={17} aria-hidden="true" />
 						</span>
 						<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
-						<span className="hidden rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-400 sm:inline-block">
-							{organizations.data[0]?.name}
-						</span>
 					</div>
 
 					<div className="flex items-center gap-3">
@@ -336,31 +330,11 @@ function App() {
 				</section>
 
 				<section aria-labelledby="project-list-title" className="mt-16">
-					<div className="flex items-center justify-between gap-4">
-						<div>
-							<h2 id="project-list-title" className="text-base font-semibold text-green-950">
-								Your projects
-							</h2>
-						</div>
-						<Button
-							type="button"
-							size="sm"
-							aria-expanded={creatingProject}
-							onClick={() => setCreatingProject((open) => !open)}
-						>
-							<Plus size={15} aria-hidden="true" />
-							New project
-						</Button>
+					<div>
+						<h2 id="project-list-title" className="text-base font-semibold text-green-950">
+							Your projects
+						</h2>
 					</div>
-
-					{creatingProject && (
-						<div className="mt-5">
-							<NewProjectForm
-								organizationId={organizationId}
-								onDone={() => setCreatingProject(false)}
-							/>
-						</div>
-					)}
 
 					{projects.isPending && (
 						<p role="status" className="mt-5 text-sm text-zinc-400">
