@@ -182,7 +182,6 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 						<input
 							type="text"
 							aria-label="Custom domain"
-							placeholder="app.example.com"
 							value={customDomain}
 							onChange={(event) => setCustomDomain(event.target.value)}
 							className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"

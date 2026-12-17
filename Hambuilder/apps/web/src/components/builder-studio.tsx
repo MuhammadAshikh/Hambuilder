@@ -911,7 +911,6 @@ export function BuilderStudio({
 								type="text"
 								value={deployDomain}
 								onChange={(event) => setDeployDomain(event.target.value)}
-								placeholder="apps.askanz.app"
 								disabled={deploy.isPending}
 								className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
 							/>
