@@ -99,7 +99,8 @@ export function BuildHistory(props: {
 	}
 	return (
 		<ol className="space-y-3">
-			{props.versions.map((version) => {
+			{/* The API returns newest first; show the oldest revision at the top and the latest at the bottom. */}
+				{props.versions.map((version) => {
 				const isCurrent = version.id === props.currentVersionId;
 				const build = version.build ?? null;
 				return (

@@ -1741,7 +1741,7 @@ export function BuilderStudio({
 												key={`${selectedPath}-${previewKey}`}
 												ref={previewFrameRef}
 												title="Generated app preview"
-												sandbox="allow-scripts allow-forms"
+												sandbox="allow-scripts allow-forms allow-downloads"
 												srcDoc={previewHtml}
 												className={`h-full rounded-lg border border-zinc-800 bg-white shadow-xl transition-all ${
 													deviceMode === "mobile" ? "w-[375px]" : "w-full"
