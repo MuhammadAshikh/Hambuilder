@@ -27,9 +27,53 @@ describe("buildDeployableWorker", () => {
 			{ fetchModule: stubModules(requested) },
 		);
 		expect(script).toContain("/assets/app.js");
-		expect(script).toContain("cdn.tailwindcss.com");
+		expect(script).not.toContain("cdn.tailwindcss.com");
+		expect(script).toContain("/assets/app.css");
 		expect(script).toContain("/api");
 		expect(requested.some((url) => url.startsWith("https://esm.sh/react@19.3.1"))).toBe(true);
+	});
+
+	it("compiles Tailwind for the classes the app uses, without a CDN", async () => {
+		const script = await buildDeployableWorker(
+			[{ path: "src/App.tsx", content: "export default function App() { return <main className='p-4 hover:text-blue-600'>Hi</main>; }" }],
+			{ fetchModule: stubModules([]) },
+		);
+		expect(script).toContain("/assets/app.css");
+		expect(script).toContain(".p-4");
+		expect(script).toContain("hover\\\\:text-blue-600");
+		expect(script).not.toContain("cdn.tailwindcss.com");
+	});
+
+	it("uses the project's own Tailwind stylesheet and its theme", async () => {
+		const script = await buildDeployableWorker(
+			[
+				{ path: "src/index.css", content: '@import "tailwindcss";\n@theme { --color-brand: #ff5500; }' },
+				{ path: "src/main.tsx", content: "import './index.css';\nexport default function App() { return <main className='bg-brand'>Hi</main>; }" },
+			],
+			{ fetchModule: stubModules([]) },
+		);
+		expect(script).toContain("--color-brand");
+		expect(script).toContain(".bg-brand");
+	});
+
+	it("omits the stylesheet when the app uses no Tailwind classes", async () => {
+		const script = await buildDeployableWorker(
+			[{ path: "src/App.tsx", content: "export default function App() { return <main>Hi</main>; }" }],
+			{ fetchModule: stubModules([]) },
+		);
+		expect(script).not.toContain("/assets/app.css");
+	});
+
+	it("reports a stylesheet import the builder cannot load as a build failure", async () => {
+		await expect(
+			buildDeployableWorker(
+				[
+					{ path: "src/index.css", content: '@import "tailwindcss";\n@import "./other.css";' },
+					{ path: "src/App.tsx", content: "export default () => <main className='p-1' />;" },
+				],
+				{ fetchModule: stubModules([]) },
+			),
+		).rejects.toThrow(BuildFailedError);
 	});
 
 	it("maps bare package imports to pinned esm.sh URLs", async () => {

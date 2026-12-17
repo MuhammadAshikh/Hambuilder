@@ -5,13 +5,10 @@
 import * as esbuild from "../../vendor/esbuild-wasm/esm/browser";
 import esbuildWasm from "../../vendor/esbuild-wasm/esbuild.wasm";
 import { PINNED_VERSIONS } from "../templates/registry";
+import { BuildFailedError } from "./errors";
+import { compileStylesheet, usesTailwind } from "./tailwind";
 
-export class BuildFailedError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "BuildFailedError";
-	}
-}
+export { BuildFailedError };
 
 const CLIENT_ENTRY = "__client__.tsx";
 const WORKER_ENTRY = "__worker__.ts";
@@ -62,6 +59,8 @@ function resolveProjectPath(files: Map<string, string>, base: string): string | 
 }
 
 function loaderFor(path: string): esbuild.Loader {
+	// Stylesheets are compiled by Tailwind, so a client import of one contributes nothing to the script.
+	if (path.endsWith(".css")) return "empty";
 	if (path.endsWith(".tsx")) return "tsx";
 	if (path.endsWith(".ts")) return "ts";
 	if (path.endsWith(".jsx")) return "jsx";
@@ -165,15 +164,14 @@ createRoot(root).render(<StrictMode><App /></StrictMode>);
 `;
 }
 
-function indexHtml(files: Map<string, string>): string {
-	const usesTailwind = [...files.entries()].some(([path, content]) => /\.(tsx|jsx|css)$/.test(path) && /className=|class=/.test(content));
+function indexHtml(hasStylesheet: boolean): string {
 	return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>App</title>
-    ${usesTailwind ? '<script src="https://cdn.tailwindcss.com"></script>' : ""}
+    ${hasStylesheet ? '<link rel="stylesheet" href="/assets/app.css" />' : ""}
   </head>
   <body>
     <div id="root"></div>
@@ -213,6 +211,11 @@ export default {
 `;
 }
 
+async function minifyCss(css: string): Promise<string> {
+	const result = await esbuild.transform(css, { loader: "css", minify: true, logLevel: "silent" });
+	return result.code;
+}
+
 async function fetchModuleText(url: string): Promise<string> {
 	const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 	if (!res.ok) throw new BuildFailedError(`Could not load a package the app imports (HTTP ${res.status}).`);
@@ -238,10 +241,15 @@ export async function buildDeployableWorker(
 	const assets: Record<string, { type: string; body: string }> = {};
 	if (hasClient) {
 		const clientJs = await compile({ entryPoints: [clientEntry], platform: "browser", plugins });
-		const html = indexHtml(sourceFiles);
+		const hasStylesheet = usesTailwind(sourceFiles);
+		const html = indexHtml(hasStylesheet);
 		assets["/"] = { type: "text/html; charset=utf-8", body: html };
 		assets["/index.html"] = { type: "text/html; charset=utf-8", body: html };
 		assets["/assets/app.js"] = { type: "text/javascript; charset=utf-8", body: clientJs };
+		if (hasStylesheet) {
+			const css = await minifyCss(await compileStylesheet(sourceFiles));
+			assets["/assets/app.css"] = { type: "text/css; charset=utf-8", body: css };
+		}
 	}
 	const workerEntry = sourceFiles.has("src/worker.ts") ? "src/worker.ts" : sourceFiles.has("src/index.ts") ? "src/index.ts" : null;
 	virtual.set(WORKER_ENTRY, workerWrapperSource(workerEntry, assets));
