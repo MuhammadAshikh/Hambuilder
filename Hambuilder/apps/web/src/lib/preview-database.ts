@@ -5,6 +5,16 @@ import { prepareMigrations, applyPreparedMigrations, listTables, readRow, readTa
 import { localDatabase } from "./local-db/engine";
 import { LocalApiError } from "./local-db/errors";
 import { listKeys, readValue, writeValue, deleteValue } from "./local-db/store";
+import {
+	deleteVirtualFile,
+	deleteVirtualSecret,
+	listVirtualFiles,
+	listVirtualSecrets,
+	readVirtualFile,
+	saveVirtualFile,
+	saveVirtualSecret,
+	virtualUploadError,
+} from "./local-db/cloud";
 import type { TableRowsOptions } from "@hambuilder/sql-tools";
 
 const BACKUP_LIMIT = 20;
@@ -85,6 +95,41 @@ export async function previewSchemaForQuestions(projectId: string) {
 export async function runPreviewQuestion(projectId: string, sql: string) {
 	const database = await localDatabase(projectId);
 	return database.run((db) => runReadOnlySelect(db, sql));
+}
+
+// Virtual cloud: secrets and files kept in this browser for the preview.
+export async function listPreviewSecrets(projectId: string) {
+	return listVirtualSecrets(projectId);
+}
+
+export async function savePreviewSecret(projectId: string, name: string, value: string) {
+	return saveVirtualSecret(projectId, name, value);
+}
+
+export async function deletePreviewSecret(projectId: string, name: string) {
+	return deleteVirtualSecret(projectId, name);
+}
+
+export async function listPreviewFiles(projectId: string) {
+	return listVirtualFiles(projectId);
+}
+
+export async function uploadPreviewFile(projectId: string, file: File) {
+	const rejected = virtualUploadError(file.size, file.type);
+	if (rejected) throw new LocalApiError(rejected.status, rejected.message);
+	const bytes = new Uint8Array(await file.arrayBuffer());
+	const name = file.name.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 200) || "file";
+	return saveVirtualFile(projectId, { name, mimeType: file.type, bytes });
+}
+
+export async function downloadPreviewFile(projectId: string, id: string): Promise<{ name: string; blob: Blob }> {
+	const file = await readVirtualFile(projectId, id);
+	if (!file) throw new LocalApiError(404, "That file no longer exists in this browser.");
+	return { name: file.name, blob: new Blob([file.bytes as BlobPart], { type: file.mime_type }) };
+}
+
+export async function deletePreviewFile(projectId: string, id: string) {
+	if (!(await deleteVirtualFile(projectId, id))) throw new LocalApiError(404, "That file no longer exists in this browser.");
 }
 
 export async function listPreviewBackups(projectId: string): Promise<DatabaseBackup[]> {

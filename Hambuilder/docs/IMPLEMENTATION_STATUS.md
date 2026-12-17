@@ -52,7 +52,7 @@ This checklist tracks the requested system by implementation phase. A phase is o
 - Unverified against live Cloudflare: the response shapes of the Time Travel bookmark, restore, and polling export endpoints, and whether the API token has the required D1 permissions. Time Travel retention is limited (about 30 days), so bookmarks older than that cannot be restored.
 - Known gaps: the `SANDBOX` container build is not bound, so builds that need `dist/worker.js` cannot yet be produced; React source projects are not built into static assets, so they cannot run in production; the Time Travel restore is not atomic with respect to writes that happen during the restore.
 
-- Production email uses `no-reply@hamshake.com`, an address on the enabled `hamshake.com` Cloudflare Email Service domain. The Worker uses the native `send_email` binding with an allowed-sender-address restriction.
+- Production email uses `no-reply@askanz.app`, an address on the enabled `askanz.app` Cloudflare Email Service domain. The Worker uses the native `send_email` binding with an allowed-sender-address restriction.
 - `BETTER_AUTH_SECRET` is a required self-hosted Better Auth cryptographic secret, not a Better Auth API key.
 - Cloudflare account credentials, production origin, D1/R2 resources, AI provider credentials, domain configuration, and billing requirements are not available in this workspace.
 - Generated-code storage and file generation, file editing, sandboxing, previews, generated-app databases, deployment, billing, and administration remain unimplemented.

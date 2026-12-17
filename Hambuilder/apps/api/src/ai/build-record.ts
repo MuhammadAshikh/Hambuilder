@@ -21,7 +21,7 @@ export function createBuildRecorder(prompt: string) {
 		},
 		finish(summary: string, deletedPaths: string[]): BuildRecord {
 			for (const path of deletedPaths) push({ action: "deleted", path });
-			return { prompt: prompt.slice(0, 4000), summary: summary.slice(0, 1200), steps };
+			return { prompt: prompt.slice(0, 4000), summary: summary.slice(0, 4000), steps };
 		},
 	};
 }
@@ -29,13 +29,13 @@ export function createBuildRecorder(prompt: string) {
 export function stepFromActivity(activity: GenerationActivity): BuildStep | null {
 	switch (activity.kind) {
 		case "plan":
-			return { action: "planned", message: activity.message?.slice(0, 300) };
+			return { action: "planned", path: activity.path, message: activity.message?.slice(0, 4000) };
 		case "read":
 			return { action: "read", path: activity.path };
 		case "repair":
 			return { action: "fixed", path: activity.path };
 		case "retry":
-			return { action: "note", message: activity.message?.slice(0, 300) };
+			return { action: "note", message: activity.message?.slice(0, 4000) };
 		default:
 			return null;
 	}

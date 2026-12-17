@@ -17,11 +17,11 @@ export function LandingHeader({
 	return (
 		<header className="sticky top-0 z-10 border-b border-green-100 bg-white/90 backdrop-blur">
 			<div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
-				<a className="flex items-center gap-2.5" href="/" aria-label="Hambuilder home">
+				<a className="flex items-center gap-2.5" href="/" aria-label="Askanz home">
 					<span className="brand-mark flex size-8 items-center justify-center rounded-lg text-white">
 						<Blocks size={17} aria-hidden="true" />
 					</span>
-					<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
+					<span className="text-sm font-semibold tracking-tight text-green-950">Askanz</span>
 				</a>
 				{showSignIn && (
 					<button

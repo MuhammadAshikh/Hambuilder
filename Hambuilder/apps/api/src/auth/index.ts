@@ -56,7 +56,7 @@ export function createAuth(env: Env) {
 	const testMode = parsed.data.APP_ENV === "test";
 
 	return betterAuth({
-		appName: "Hambuilder",
+		appName: "Askanz",
 		baseURL: `${origin}/api/auth`,
 		secret: parsed.data.BETTER_AUTH_SECRET,
 		trustedOrigins: [origin],
@@ -72,7 +72,7 @@ export function createAuth(env: Env) {
 			sendResetPassword: async ({ user, url }) => {
 				await sendAuthEmail(env, {
 					to: user.email,
-					subject: "Reset your Hambuilder password",
+					subject: "Reset your Askanz password",
 					text: `Reset your password using this one-time link:\n\n${url}\n\nIf you did not request this, you can ignore this message.`,
 				});
 			},
@@ -83,7 +83,7 @@ export function createAuth(env: Env) {
 			sendVerificationEmail: async ({ user, url }) => {
 				await sendAuthEmail(env, {
 					to: user.email,
-					subject: "Verify your Hambuilder email",
+					subject: "Verify your Askanz email",
 					text: `Verify your email address using this one-time link:\n\n${url}\n\nIf you did not create an account, you can ignore this message.`,
 				});
 			},

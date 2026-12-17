@@ -164,13 +164,13 @@ export type ProjectFileMeta = z.infer<typeof projectFileMetaSchema>;
 export const buildStepSchema = z.object({
 	action: z.enum(["planned", "read", "created", "edited", "fixed", "deleted", "note"]),
 	path: z.string().max(1024).optional(),
-	message: z.string().max(300).optional(),
+	message: z.string().max(4000).optional(),
 });
 
 // What one build did: the user's request, each step the generator took, and its final summary.
 export const buildRecordSchema = z.object({
 	prompt: z.string().max(4000),
-	summary: z.string().max(1200),
+	summary: z.string().max(4000),
 	steps: z.array(buildStepSchema).max(600),
 });
 
@@ -245,13 +245,27 @@ export const projectPlanResponseSchema = z.object({
 
 export const deploymentEnvironmentSchema = z.enum(["preview", "production"]);
 
+// Lowercase DNS hostname such as app.example.com. Apex and wildcard hostnames are not accepted.
+const CUSTOM_DOMAIN_PATTERN = /^(?=.{4,253}$)(?!-)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$/;
+
+export const customDomainSchema = z
+	.string()
+	.trim()
+	.toLowerCase()
+	.regex(CUSTOM_DOMAIN_PATTERN, "Enter a hostname such as app.example.com.");
+
 export const deploymentCreateRequestSchema = z
 	.object({
 		environment: deploymentEnvironmentSchema,
 		versionId: identifierSchema.optional(),
-		customDomain: z.string().trim().min(3).max(253).optional(),
+		// Only production deployments can use a custom domain. Served from the generated-apps dispatch namespace.
+		customDomain: customDomainSchema.optional(),
 	})
-	.strict();
+	.strict()
+	.refine((body) => body.customDomain === undefined || body.environment === "production", {
+		message: "Custom domains are only available for production deployments.",
+		path: ["customDomain"],
+	});
 
 export const deploymentRollbackRequestSchema = z
 	.object({
@@ -271,6 +285,7 @@ export const projectDeploymentSchema = z.object({
 	environment: deploymentEnvironmentSchema,
 	status: z.enum(["queued", "building", "validating", "live", "failed", "rolled_back"]),
 	url: z.string().nullable(),
+	customDomain: z.string().nullable(),
 	workerName: z.string(),
 	errorMessage: z.string().nullable(),
 	createdAt: z.iso.datetime(),

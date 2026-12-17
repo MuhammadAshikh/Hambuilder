@@ -6,7 +6,7 @@ interface __BaseEnv_Env {
 	EMAIL: SendEmail;
 	APP_ENV: "development";
 	APP_ORIGIN: "http://127.0.0.1:5173";
-	EMAIL_FROM: "no-reply@hamshake.com";
+	EMAIL_FROM: "no-reply@askanz.app";
 	BETTER_AUTH_SECRET: string;
 }
 declare namespace Cloudflare {

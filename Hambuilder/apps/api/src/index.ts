@@ -128,6 +128,7 @@ import {
 	FULLSTACK_AUTH_CONTRACTS,
 	enforceAuthContracts,
 	selectStackForPrompt,
+	templateShellPaths,
 	type StarterTemplateId,
 } from "./templates/registry";
 import {
@@ -164,7 +165,13 @@ app.use("/api/*", async (context, next) => {
 	await next();
 });
 
-app.use("/api/*", bodyLimit({ maxSize: 512 * 1024 }));
+// Chat screenshots travel as base64 inside the generate request (up to 4 images of 5 MB each),
+// so the generate routes allow a larger body. Every other API route keeps the 512 KB limit.
+const defaultBodyLimit = bodyLimit({ maxSize: 512 * 1024 });
+const generateBodyLimit = bodyLimit({ maxSize: 30 * 1024 * 1024 });
+app.use("/api/*", (context, next) =>
+	(/\/generate(\/stream)?$/.test(context.req.path) ? generateBodyLimit : defaultBodyLimit)(context, next),
+);
 
 app.get("/api/health", (context) => {
 	const response = healthResponseSchema.parse({
@@ -1232,6 +1239,13 @@ async function runProjectGeneration(
 	} else {
 		existingPaths = template.files.map((f) => f.path);
 	}
+		// A project built from another template lacks this template's shell. Its files are restored from the
+		// template first, so the generated screens render inside the right app shell instead of a stale starter.
+		const switchingTemplate =
+			head !== null && templateShellPaths(stack.templateId).some((path) => !existingPaths.includes(path));
+		if (switchingTemplate) {
+			existingPaths = [...new Set([...existingPaths, ...template.files.map((f) => f.path)])];
+		}
 		const generationInput = {
 			mode: stack.templateId === "react-vite-tailwind" ? ("frontend" as const) : ("fullstack" as const),
 			images: body.images,
@@ -1254,7 +1268,9 @@ async function runProjectGeneration(
 						onActivity?.(activity);
 					},
 				readExisting: async (path) => {
-					if (!head) return template.files.find((file) => file.path === path)?.content ?? null;
+					if (!head || (switchingTemplate && template.files.some((file) => file.path === path))) {
+						return template.files.find((file) => file.path === path)?.content ?? null;
+					}
 					try {
 						return (await getFileContent(db, bucket, projectId, head.currentVersionId, path)).content;
 					} catch {
@@ -1290,7 +1306,9 @@ async function runProjectGeneration(
 		const contractPaths = stack.auth && stack.templateId === "fullstack-cloudflare" ? Object.keys(FULLSTACK_AUTH_CONTRACTS) : [];
 		const safeDeletePaths = changes.deletePaths.filter((path) => !protectedPaths.includes(path) && !contractPaths.includes(path));
 			// Edits restore only protected and missing template files; a first build saves the whole template.
-			const baseFiles = head
+			const baseFiles = switchingTemplate
+				? template.files
+				: head
 				? template.files.filter(
 						(f) => protectedPaths.includes(f.path) || (protectedPaths.length > 0 && !existingPaths.includes(f.path)),
 					)
@@ -1558,6 +1576,9 @@ app.post(
 				environment: body.environment,
 				versionId: body.versionId,
 				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
+				customDomain: body.customDomain,
+				dispatchNamespace: context.env.CLOUDFLARE_DISPATCH_NAMESPACE,
+				saasZoneId: context.env.CLOUDFLARE_SAAS_ZONE_ID,
 			});
 			await recordUsage(db, {
 				organizationId: access.project.organizationId,
@@ -1565,7 +1586,11 @@ app.post(
 				userId: context.get("userId"),
 				kind: "deployment",
 				quantity: 1,
-				metadata: { environment: body.environment, deploymentId: deployment.id },
+				metadata: {
+					environment: body.environment,
+					deploymentId: deployment.id,
+					customDomain: deployment.customDomain ?? undefined,
+				},
 			});
 			await recordAuditLog(db, {
 				organizationId: access.project.organizationId,
@@ -1613,6 +1638,8 @@ app.post(
 				targetDeploymentId: body.targetDeploymentId,
 				restoreDatabase: body.restoreDatabase,
 				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
+				dispatchNamespace: context.env.CLOUDFLARE_DISPATCH_NAMESPACE,
+				saasZoneId: context.env.CLOUDFLARE_SAAS_ZONE_ID,
 			});
 			await recordAuditLog(db, {
 				organizationId: access.project.organizationId,

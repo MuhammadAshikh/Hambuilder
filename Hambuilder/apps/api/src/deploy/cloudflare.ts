@@ -37,6 +37,7 @@ function toDeploymentDto(row: typeof projectDeployment.$inferSelect): ProjectDep
 		environment: row.environment,
 		status: row.status,
 		url: row.url,
+		customDomain: row.customDomain,
 		workerName: row.workerName,
 		errorMessage: row.errorMessage,
 		createdAt: row.createdAt.toISOString(),
@@ -81,12 +82,21 @@ type WorkerBinding =
 	| { type: "r2_bucket"; name: string; bucket_name: string }
 	| { type: "secret_text"; name: string; text: string };
 
+// Custom-domain production Workers live in this Workers for Platforms dispatch namespace.
+export const DEFAULT_DISPATCH_NAMESPACE = "generated-apps-production";
+
+export function resolveDispatchNamespace(configured: string | undefined): string {
+	const value = configured?.trim();
+	return value ? value : DEFAULT_DISPATCH_NAMESPACE;
+}
+
 async function uploadWorkerToCloudflare(input: {
 	accountId: string;
 	apiToken: string;
 	workerName: string;
 	workerModuleContent: string;
 	bindings: WorkerBinding[];
+	dispatchNamespace?: string;
 }): Promise<{ id: string; url: string }> {
 	const form = new FormData();
 	const metadata = {
@@ -102,8 +112,11 @@ async function uploadWorkerToCloudflare(input: {
 		"worker.js",
 	);
 
+	const scriptPath = input.dispatchNamespace
+		? `workers/dispatch/namespaces/${encodeURIComponent(input.dispatchNamespace)}/scripts/${encodeURIComponent(input.workerName)}`
+		: `workers/scripts/${encodeURIComponent(input.workerName)}`;
 	const res = await fetch(
-		`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(input.accountId)}/workers/scripts/${encodeURIComponent(input.workerName)}`,
+		`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(input.accountId)}/${scriptPath}`,
 		{
 			method: "PUT",
 			headers: { Authorization: `Bearer ${input.apiToken}` },
@@ -133,6 +146,79 @@ async function uploadWorkerToCloudflare(input: {
 		id: json.result?.id ?? input.workerName,
 		url: `https://${input.workerName}.workers.dev`,
 	};
+}
+
+type CustomHostnameRecord = {
+	id: string;
+	hostname: string;
+	custom_metadata?: Record<string, string>;
+};
+
+async function zoneCustomHostnamesRequest<T>(
+	input: { apiToken: string; zoneId: string },
+	path: string,
+	init: { method: "GET" | "POST" | "PATCH"; body?: unknown },
+): Promise<T> {
+	const res = await fetch(
+		`https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(input.zoneId)}/custom_hostnames${path}`,
+		{
+			method: init.method,
+			headers: {
+				Authorization: `Bearer ${input.apiToken}`,
+				"content-type": "application/json",
+			},
+			body: init.body === undefined ? undefined : JSON.stringify(init.body),
+			signal: AbortSignal.timeout(30_000),
+		},
+	);
+	const json = (await res.json().catch(() => null)) as {
+		success: boolean;
+		result: T;
+		errors?: { message: string }[];
+	} | null;
+	if (!res.ok || !json?.success) {
+		throw new DeploymentFailedError(
+			`Cloudflare custom hostname API returned HTTP ${res.status}: ${json?.errors?.[0]?.message ?? "request failed"}`,
+		);
+	}
+	return json.result;
+}
+
+// Registers the hostname as a Cloudflare for SaaS custom hostname. Its traffic is routed by the
+// dispatcher Worker, which reads workerName and dispatchNamespace from custom_metadata.
+// A hostname already attached to a different project's Worker is rejected, never reassigned.
+export async function attachCustomHostname(input: {
+	apiToken: string;
+	zoneId: string;
+	hostname: string;
+	workerName: string;
+	dispatchNamespace: string;
+}): Promise<{ id: string }> {
+	const metadata = { workerName: input.workerName, dispatchNamespace: input.dispatchNamespace };
+	const existing = await zoneCustomHostnamesRequest<CustomHostnameRecord[]>(input, `?hostname=${encodeURIComponent(input.hostname)}`, {
+		method: "GET",
+	});
+	const current = existing.find((record) => record.hostname === input.hostname);
+	if (current) {
+		const owner = current.custom_metadata?.workerName;
+		if (owner && owner !== input.workerName) {
+			throw new DeploymentConfigError(`${input.hostname} is already attached to another app. Choose a different domain.`);
+		}
+		await zoneCustomHostnamesRequest(input, `/${encodeURIComponent(current.id)}`, {
+			method: "PATCH",
+			body: { custom_metadata: metadata },
+		});
+		return { id: current.id };
+	}
+	const created = await zoneCustomHostnamesRequest<CustomHostnameRecord>(input, "", {
+		method: "POST",
+		body: {
+			hostname: input.hostname,
+			ssl: { method: "http", type: "dv", settings: { min_tls_version: "1.2" } },
+			custom_metadata: metadata,
+		},
+	});
+	return { id: created.id };
 }
 
 function buildStaticSiteScript(html: string): string {
@@ -203,6 +289,10 @@ export async function deployProjectVersion(
 		versionId?: string;
 		restoreDatabaseBookmark?: string;
 		secretsKey?: string;
+		// Custom-domain deployments (production only) upload to the dispatch namespace and register the hostname.
+		customDomain?: string;
+		dispatchNamespace?: string;
+		saasZoneId?: string;
 	},
 ): Promise<ProjectDeployment> {
 	if (!input.accountId || !input.apiToken) {
@@ -210,11 +300,22 @@ export async function deployProjectVersion(
 			"Cloudflare deployment credentials (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN) are not configured.",
 		);
 	}
+	if (input.customDomain) {
+		if (input.environment !== "production") {
+			throw new DeploymentConfigError("Custom domains are only available for production deployments.");
+		}
+		if (!input.saasZoneId) {
+			throw new DeploymentConfigError(
+				"Custom domains are not configured. Set CLOUDFLARE_SAAS_ZONE_ID to the zone that hosts custom hostnames.",
+			);
+		}
+	}
 
 	const bundle = await exportProjectBundle(db, bucket, input.projectId, input.versionId);
 	const plan = resolveDeploymentPlan(bundle.files);
 
 	const workerName = buildWorkerName(input.projectSlug, input.projectId, input.environment);
+	const dispatchNamespace = input.customDomain ? resolveDispatchNamespace(input.dispatchNamespace) : undefined;
 	const deploymentId = crypto.randomUUID();
 	const now = new Date();
 
@@ -227,6 +328,8 @@ export async function deployProjectVersion(
 		url: null,
 		cfDeploymentId: null,
 		workerName,
+		customDomain: input.customDomain ?? null,
+		dispatchNamespace: dispatchNamespace ?? null,
 		errorMessage: null,
 		deployedBy: input.userId,
 		createdAt: now,
@@ -247,6 +350,7 @@ export async function deployProjectVersion(
 				workerName,
 				workerModuleContent: buildStaticSiteScript(plan.html),
 				bindings: [],
+				dispatchNamespace,
 			});
 		} else {
 			// Secrets are decrypted before any resource changes, so a missing or wrong key fails cleanly.
@@ -280,6 +384,7 @@ export async function deployProjectVersion(
 					workerName,
 					workerModuleContent: plan.script,
 					bindings,
+					dispatchNamespace,
 				});
 			} catch (uploadError) {
 				if (prepared.changed) {
@@ -294,6 +399,17 @@ export async function deployProjectVersion(
 				throw uploadError;
 			}
 			dbBookmark = prepared.bookmark;
+		}
+
+		if (input.customDomain && dispatchNamespace && input.saasZoneId) {
+			await attachCustomHostname({
+				apiToken: input.apiToken,
+				zoneId: input.saasZoneId,
+				hostname: input.customDomain,
+				workerName,
+				dispatchNamespace,
+			});
+			result = { id: result.id, url: `https://${input.customDomain}` };
 		}
 
 		const updatedAt = new Date();
@@ -367,6 +483,8 @@ export async function rollbackDeployment(
 		targetDeploymentId: string;
 		restoreDatabase?: boolean;
 		secretsKey?: string;
+		dispatchNamespace?: string;
+		saasZoneId?: string;
 	},
 ): Promise<ProjectDeployment> {
 	const [target] = await db
@@ -402,5 +520,9 @@ export async function rollbackDeployment(
 		versionId: target.versionId,
 		restoreDatabaseBookmark: input.restoreDatabase ? (target.dbBookmark ?? undefined) : undefined,
 		secretsKey: input.secretsKey,
+		// A custom-domain target keeps its hostname, so rollback returns the domain to the same version.
+		customDomain: target.customDomain ?? undefined,
+		dispatchNamespace: input.dispatchNamespace,
+		saasZoneId: input.saasZoneId,
 	});
 }

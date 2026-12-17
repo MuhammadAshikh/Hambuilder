@@ -292,6 +292,9 @@ export const projectDeployment = sqliteTable(
 		url: text("url"),
 		cfDeploymentId: text("cf_deployment_id"),
 		workerName: text("worker_name").notNull(),
+		// Set only for custom-domain deployments, which run from a Workers for Platforms dispatch namespace.
+		customDomain: text("custom_domain"),
+		dispatchNamespace: text("dispatch_namespace"),
 		errorMessage: text("error_message"),
 		// D1 Time Travel bookmark of the database state after this deployment's migrations.
 		dbBookmark: text("db_bookmark"),

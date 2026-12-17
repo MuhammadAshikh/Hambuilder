@@ -1,0 +1,16 @@
+{
+	"$schema": "../../node_modules/wrangler/config-schema.json",
+	"name": "hb-dispatcher",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-02",
+	"observability": { "enabled": true },
+	"routes": [
+		{ "pattern": "fallback.askanz.app/*", "zone_name": "askanz.app" }
+	],
+	"dispatch_namespaces": [
+		{
+			"binding": "DISPATCHER",
+			"namespace": "generated-apps-production"
+		}
+	]
+}

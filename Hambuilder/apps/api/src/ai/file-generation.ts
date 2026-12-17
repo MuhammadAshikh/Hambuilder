@@ -24,18 +24,28 @@ const PLANNER_MODEL = "claude-haiku-5-5";
 const PLAN_MAX_TOKENS = 16000;
 const FILE_MAX_TOKENS = 64000;
 const PLAN_TIMEOUT_MS = 240_000;
+const PLAN_HEARTBEAT_MS = 10_000;
 const FILE_TIMEOUT_MS = 300_000;
 const FILE_CONCURRENCY = 20;
 const MAX_PLANNED_FILES = 60;
+const MAX_SUMMARY_CHARS = 6000;
+// Template placeholder text that must never reach a finished app.
+const PLACEHOLDER_PATTERN = /Starter App|Starter item|Replace with your own data|lorem ipsum/i;
+// Shared quality bar for the planner and every file writer. It raises output quality without a bigger model.
+const QUALITY_BAR = [
+	"Quality bar: build a finished product for this exact use case, not a starter or demo. Use realistic domain content and sample data instead of placeholders. Every screen handles loading, empty, error and success states. The layout is responsive for phones and desktops, with clear navigation, consistent spacing and accessible labels.",
+	"Never leave template placeholder text in the app (for example \"Starter App\", \"Starter item\" or lorem ipsum).",
+];
 const MAX_ATTEMPTS = 4;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 529]);
 const MAX_RETRY_DELAY_MS = 20_000;
 
+// Long descriptions are trimmed rather than rejected: one verbose field must not discard the whole plan.
 const plannedFileSchema = z.object({
 	path: z.string().min(1).max(1024),
 	action: z.enum(["create", "edit", "delete"]),
-	purpose: z.string().max(600).default(""),
-	interface: z.string().max(800).default(""),
+	purpose: z.string().default("").transform((text) => text.slice(0, 600)),
+	interface: z.string().default("").transform((text) => text.slice(0, 2000)),
 });
 
 const planSchema = z.object({
@@ -43,14 +53,20 @@ const planSchema = z.object({
 		.string()
 		.trim()
 		.min(1)
-		.transform((summary) => summary.slice(0, 240)),
-	files: z.array(plannedFileSchema).max(MAX_PLANNED_FILES),
+		.transform((summary) => summary.slice(0, MAX_SUMMARY_CHARS)),
+	files: z.array(plannedFileSchema).transform((files) => files.slice(0, MAX_PLANNED_FILES)),
 });
 
 const messageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
 	stop_reason: z.string().nullable(),
 });
+
+function placeholderProblems(path: string, content: string): string[] {
+	return PLACEHOLDER_PATTERN.test(content)
+		? [`${path} still contains template placeholder text. Replace it with real content for this app.`]
+		: [];
+}
 
 export type PlannedFile = z.infer<typeof plannedFileSchema>;
 export type AppPlan = z.infer<typeof planSchema>;
@@ -170,7 +186,7 @@ function toPublicError(error: unknown): Error {
 	return new AiGenerationError("The AI service returned an unexpected response. Please retry.");
 }
 
-function parsePlan(text: string): AppPlan {
+export function parsePlan(text: string): AppPlan {
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
 	if (start === -1 || end <= start) {
@@ -184,6 +200,10 @@ function parsePlan(text: string): AppPlan {
 	}
 	const parsed = planSchema.safeParse(json);
 	if (!parsed.success) {
+		const issue = parsed.error.issues[0];
+		console.error(
+			JSON.stringify({ event: "app_plan_invalid", field: issue?.path.join("."), message: issue?.message?.slice(0, 200) }),
+		);
 		throw new AiGenerationError("AI returned an unexpected plan. Try again.");
 	}
 	// Reject unsafe paths here so no generated file is requested under a path that cannot be saved.
@@ -208,7 +228,8 @@ async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan>
 		"For each file give: path; action (create for a new file, edit for an existing file that must change, delete for a file to remove); purpose (one sentence); and interface (the exports it provides, the props or types other files rely on, and the project files it imports). Files are written in parallel from this plan, so interfaces must match exactly across files.",
 		"List only files that must be created, changed, or deleted. Leave untouched files out.",
 			`Protected files (template-owned; never plan them): ${(input.protectedPaths ?? []).join(", ") || "none"}. ${input.mode === "frontend" ? "Build the feature in src/App.tsx and components under src/components/." : "Build the feature screens in src/Home.tsx and its components, and backend routes in src/server/routes.ts."}`,
-			"Before listing files, decide the design direction: palette, type scale, spacing, radius, and component style. Name it in the summary and make every file use the same tokens and classes so the app looks like one product.",
+			...QUALITY_BAR,
+		"Before listing files, decide the design direction: palette, type scale, spacing, radius, and component style. Name it in the summary and make every file use the same tokens and classes so the app looks like one product.",
 		...generationRules(input.mode ?? "fullstack"),
 		'Respond ONLY with valid JSON: {"summary": string, "files": [{"path": string, "action": "create" | "edit" | "delete", "purpose": string, "interface": string}]}.',
 	].join("\n");
@@ -245,6 +266,7 @@ async function writeFile(
 		"You are Hambuilder's code generator. You write exactly one file of a web app. Other files are being written in parallel from the same plan, so use the interfaces exactly as planned.",
 		`Target template: ${input.templateName}.`,
 		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define.",
+		...QUALITY_BAR,
 		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
 		...generationRules(input.mode ?? "fullstack"),
 	].join("\n");
@@ -270,6 +292,7 @@ async function writeFile(
 	const { text, truncated } = await callModel(apiKey, {
 		system,
 		user: userContent(user, input.images),
+		effort: "high",
 		maxTokens: FILE_MAX_TOKENS,
 		timeoutMs: FILE_TIMEOUT_MS,
 		signal,
@@ -291,13 +314,17 @@ async function generateFile(apiKey: string, input: GenerationInput, plan: AppPla
 	}
 	input.onActivity?.({ kind: "write", path: file.path });
 	let content = await writeFile(apiKey, input, plan, file, current, signal);
-	let errors = findSyntaxErrors([{ path: file.path, content }]);
+	const problemsIn = (text: string) => [
+		...findSyntaxErrors([{ path: file.path, content: text }]),
+		...placeholderProblems(file.path, text),
+	];
+	let errors = problemsIn(content);
 	if (errors.length > 0) {
 		input.onActivity?.({ kind: "repair", path: file.path });
 		content = await writeFile(apiKey, input, plan, file, current, signal, errors.join("\n"));
-		errors = findSyntaxErrors([{ path: file.path, content }]);
+		errors = problemsIn(content);
 		if (errors.length > 0) {
-			throw new AiGenerationError(`Generated code has syntax errors. ${errors[0]}`);
+			throw new AiGenerationError(`Generated code has problems. ${errors[0]}`);
 		}
 	}
 	input.onActivity?.({ kind: "done", path: file.path });
@@ -438,10 +465,17 @@ async function wireUnrenderedComponents(
 
 export async function generateAppChangesInParallel(apiKey: string, input: GenerationInput) {
 	const startedAt = Date.now();
+	// Show progress at once and keep it moving while the planner works, instead of waiting for the first plan.
+	input.onActivity?.({ kind: "plan", message: "Reading your request and designing the app." });
+	const heartbeat = setInterval(() => {
+		const seconds = Math.round((Date.now() - startedAt) / 1000);
+		input.onActivity?.({ kind: "plan", message: `Still planning the app files (${seconds}s).` });
+	}, PLAN_HEARTBEAT_MS);
 	let plan: AppPlan;
 	try {
 		plan = await planApp(apiKey, input);
 	} catch (error) {
+		clearInterval(heartbeat);
 		if (input.signal?.aborted) throw error;
 		console.error(
 			JSON.stringify({
@@ -451,6 +485,7 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 			}),
 		);
 		// A failed plan falls back to the single-call generator, so the build still finishes.
+		input.onActivity?.({ kind: "plan", message: "Planning was unavailable, so the app is written in one pass." });
 		return generateStructuredAppChanges(apiKey, {
 			prompt: input.prompt,
 			templateName: input.templateName,
@@ -459,6 +494,7 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 			onFile: input.onFile,
 		});
 	}
+	clearInterval(heartbeat);
 	const planMs = Date.now() - startedAt;
 
 	const existing = new Set(input.existingPaths);
@@ -472,8 +508,12 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 		.filter((file) => file.action === "delete" && existing.has(file.path))
 		.map((file) => file.path);
 
-	// Show every planned file right away, before any content is written.
+	// Show the plan before any content is written: the design and data model, then each file's purpose.
 	input.onActivity?.({ kind: "plan", message: `Planned ${writes.length} file${writes.length === 1 ? "" : "s"}.` });
+	input.onActivity?.({ kind: "plan", message: plan.summary });
+	for (const file of writes) {
+		input.onActivity?.({ kind: "plan", path: file.path, message: file.purpose || undefined });
+	}
 	for (const file of writes) input.onFile?.(file.path, file.action);
 
 	const controller = new AbortController();

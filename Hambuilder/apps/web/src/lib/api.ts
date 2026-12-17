@@ -578,10 +578,11 @@ export async function deployProject(
 	projectId: string,
 	environment: "preview" | "production",
 	versionId?: string,
+	customDomain?: string,
 ): Promise<ProjectDeployment> {
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/deployments`,
-		{ method: "POST", body: JSON.stringify({ environment, versionId }) },
+		{ method: "POST", body: JSON.stringify({ environment, versionId, customDomain }) },
 		"Deployment failed.",
 	);
 	return projectDeploymentSchema.parse(body);

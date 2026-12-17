@@ -38,7 +38,6 @@ import {
 	listProjectSecrets,
 	provisionProjectDatabase,
 	syncPreviewDatabase,
-	provisionProjectStorage,
 	restoreProjectVersion,
 	askProjectDatabase,
 	deleteProjectSecret,
@@ -51,12 +50,24 @@ import {
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
 import { CloudDeployPanel } from "./cloud-deploy-panel";
-import { requiredSecretNames, usesAuthRoutes, usesStorageBinding } from "../lib/cloud-requirements";
+import { VirtualStoragePanel } from "./virtual-storage-panel";
+import { requiredSecretNames, usesAuthRoutes } from "../lib/cloud-requirements";
+import {
+	deletePreviewSecret,
+	insertPreviewRow,
+	listPreviewFiles,
+	runPreviewQuestion,
+	listPreviewSecrets,
+	savePreviewSecret,
+} from "../lib/preview-database";
+import { answerPreviewFilesRequest } from "../lib/preview-files";
+import { getProjectEnvironments } from "../lib/api";
 
 type ViewMode = "preview" | "code";
 type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage" | "deploy";
+type CloudEnvironment = "preview" | "production";
 type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
 
@@ -100,7 +111,6 @@ function readAsBase64(file: File): Promise<string> {
 }
 
 const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
-	{ id: "starting", label: "Preparing your project" },
 	{ id: "reviewing", label: "Reviewing existing project files" },
 	{ id: "generating", label: "Building app files" },
 	{ id: "saving", label: "Saving your build" },
@@ -116,6 +126,9 @@ const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "storage", label: "Storage" },
 	{ id: "deploy", label: "Deploy" },
 ];
+
+// Production runs on Cloudflare only for these sections. The rest of the cloud is in the Preview environment.
+const PRODUCTION_CLOUD_SECTIONS: DatabaseSection[] = ["overview", "secret", "deploy"];
 
 type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
 
@@ -159,6 +172,46 @@ async function answerPreviewAuthRequest(
 	}
 }
 
+// Nested routes such as /api/rooms/:id/messages list or add the child rows whose <parent>_id column holds :id.
+// The preview runs no server code, so this covers the parent-child shape generated routes use.
+const SAFE_PREVIEW_COLUMN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+async function answerPreviewNestedRequest(
+	projectId: string,
+	method: string,
+	pathname: string,
+	segments: string[],
+	body: string | null,
+): Promise<{ status: number; body: unknown }> {
+	const [parent, parentId, child] = segments;
+	const notFound = { status: 404, body: { error: `No preview route for ${pathname}.` } };
+	const database = await getProjectDatabase(projectId);
+	const childTable = database.provisioned
+		? resolvePreviewTableName(child, database.tables.map((table) => table.name))
+		: null;
+	if (!childTable || RESERVED_PREVIEW_TABLES.includes(childTable)) return notFound;
+	const foreignKey = `${parent.replace(/ies$/, "y").replace(/s$/, "")}_id`;
+	if (!SAFE_PREVIEW_COLUMN.test(foreignKey)) return notFound;
+	const table = await getProjectDatabaseTable(projectId, childTable);
+	if (!table.columns.includes(foreignKey)) return notFound;
+
+	if (method === "GET") {
+		const result = await runPreviewQuestion(
+			projectId,
+			`SELECT * FROM "${childTable}" WHERE "${foreignKey}" = '${parentId.replace(/'/g, "''")}' LIMIT 100`,
+		);
+		return { status: 200, body: result.rows };
+	}
+	if (method === "POST") {
+		const parsed: unknown = body ? JSON.parse(body) : {};
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return { status: 400, body: { error: "Request body must be a JSON object." } };
+		}
+		const row = await insertPreviewRow(projectId, childTable, { ...(parsed as Record<string, unknown>), [foreignKey]: parentId });
+		return { status: 201, body: row };
+	}
+	return { status: 405, body: { error: `${method} is not supported for ${pathname}.` } };
+}
+
 // Answers a request from the generated app's preview from the project's preview database.
 // /api/health is always ok; /api/<table>[/<rowKey>] maps to that table's rows.
 async function answerPreviewApiRequest(
@@ -171,6 +224,9 @@ async function answerPreviewApiRequest(
 	if (segments.length === 1 && segments[0] === "health" && method === "GET") {
 		return { status: 200, body: { status: "ok" } };
 	}
+	if (segments.length === 3) {
+		return answerPreviewNestedRequest(projectId, method, pathname, segments, body);
+	}
 	if (segments.length === 0 || segments.length > 2) {
 		return { status: 404, body: { error: `No preview route for ${pathname}.` } };
 	}
@@ -180,10 +236,7 @@ async function answerPreviewApiRequest(
 		return answerPreviewAuthRequest(projectId, method, rowKey, body);
 	}
 	if (resource === "files") {
-		return {
-			status: 501,
-			body: { error: "/api/files runs in the deployed app only. Deploy the project to test file storage." },
-		};
+		return answerPreviewFilesRequest(projectId, method, rowKey, body);
 	}
 	const database = await getProjectDatabase(projectId);
 	const tableName = database.provisioned
@@ -355,7 +408,8 @@ export function BuilderStudio({
 	function appendActivity(activity: GenerationActivity) {
 		const text = describeActivity(activity);
 		const id = ++activityCounterRef.current;
-		const step = stepFromActivity(activity);
+		// Plan lines stay in the build progress panel; the Building card shows the files as they are written.
+		const step = activity.kind === "plan" ? null : stepFromActivity(activity);
 		if (step) setLiveSteps((items) => [...items, step]);
 		setActivityLog((items) => [...items.slice(-199), { id, text }]);
 	}
@@ -373,7 +427,8 @@ export function BuilderStudio({
 	const visibleGenerationStages = currentVersionId
 		? GENERATION_STAGES
 		: GENERATION_STAGES.filter((stage) => stage.id !== "reviewing");
-	const generationStageIndex = visibleGenerationStages.findIndex((stage) => stage.id === generationStage);
+	// While the build is starting, the first visible step is the active one.
+	const generationStageIndex = Math.max(0, visibleGenerationStages.findIndex((stage) => stage.id === generationStage));
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -426,15 +481,32 @@ export function BuilderStudio({
 		},
 	});
 
+	// Cloud environment: Preview is the virtual cloud in this browser; Production is the deployed Cloudflare environment.
+	const [cloudEnvironment, setCloudEnvironment] = useState<CloudEnvironment>("preview");
+	const isPreviewCloud = cloudEnvironment === "preview";
+	const environmentsQuery = useQuery({
+		queryKey: ["project-environments", projectId],
+		queryFn: () => getProjectEnvironments(projectId),
+		enabled: Boolean(projectId),
+	});
+	const previewFilesQuery = useQuery({
+		queryKey: ["preview-files", projectId],
+		queryFn: () => listPreviewFiles(projectId),
+		enabled: Boolean(projectId) && isPreviewCloud,
+	});
+
 	const [secretName, setSecretName] = useState("");
 	const [secretValue, setSecretValue] = useState("");
 	const secretsQuery = useQuery({
-		queryKey: ["project-secrets", projectId],
-		queryFn: () => listProjectSecrets(projectId),
+		queryKey: ["project-secrets", projectId, cloudEnvironment],
+		queryFn: () => (isPreviewCloud ? listPreviewSecrets(projectId) : listProjectSecrets(projectId)),
 		enabled: Boolean(projectId),
 	});
 	const saveSecretMutation = useMutation({
-		mutationFn: () => saveProjectSecret(projectId, secretName.trim(), secretValue),
+		mutationFn: () =>
+			isPreviewCloud
+				? savePreviewSecret(projectId, secretName.trim(), secretValue)
+				: saveProjectSecret(projectId, secretName.trim(), secretValue),
 		onSuccess: () => {
 			setSecretName("");
 			setSecretValue("");
@@ -442,12 +514,9 @@ export function BuilderStudio({
 		},
 	});
 	const deleteSecretMutation = useMutation({
-		mutationFn: (name: string) => deleteProjectSecret(projectId, name),
+		mutationFn: (name: string) =>
+			isPreviewCloud ? deletePreviewSecret(projectId, name) : deleteProjectSecret(projectId, name),
 		onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["project-secrets", projectId] }),
-	});
-	const provisionStorageMutation = useMutation({
-		mutationFn: () => provisionProjectStorage(projectId),
-		onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["project-backend", projectId] }),
 	});
 
 	const [chatMode, setChatMode] = useState<"build" | "ask">("build");
@@ -703,7 +772,6 @@ export function BuilderStudio({
 	const currentLanguage = selectedPath ? languageForPath(selectedPath) : "typescript";
 	const requiredSecrets = requiredSecretNames(draftFiles);
 	const hasAuthRoutes = usesAuthRoutes(draftFiles);
-	const hasStorageBinding = usesStorageBinding(draftFiles);
 	const previewHtml = buildMultiFilePreviewHtml(draftFiles);
 
 	return (
@@ -869,23 +937,54 @@ export function BuilderStudio({
 									<p className="text-[11px] text-zinc-500">Applying migrations…</p>
 								)}
 
-								<div role="tablist" aria-label="Database sections" className="flex flex-wrap gap-1 border-b border-zinc-800">
-									{DATABASE_SECTIONS.map((section) => (
+								<div role="group" aria-label="Cloud environment" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+									{(["preview", "production"] as const).map((environment) => (
 										<button
-											key={section.id}
+											key={environment}
 											type="button"
-											role="tab"
-											aria-selected={databaseSection === section.id}
-											onClick={() => setDatabaseSection(section.id)}
-											className={`border-b-2 px-2.5 py-1.5 text-[11px] font-medium ${
-												databaseSection === section.id
-													? "border-indigo-500 text-green-950"
-													: "border-transparent text-zinc-400 hover:text-zinc-200"
+											aria-pressed={cloudEnvironment === environment}
+											onClick={() => {
+												setCloudEnvironment(environment);
+												if (environment === "production" && !PRODUCTION_CLOUD_SECTIONS.includes(databaseSection)) {
+													setDatabaseSection("overview");
+												}
+											}}
+											className={`rounded-md px-2.5 py-1 font-medium ${
+												cloudEnvironment === environment ? "bg-indigo-600 text-white" : "text-zinc-400 hover:text-zinc-200"
 											}`}
 										>
-											{section.label}
+											{environment === "preview" ? "Preview" : "Production"}
 										</button>
 									))}
+								</div>
+								<p className="text-[11px] text-zinc-500">
+									{isPreviewCloud
+										? "Preview runs in this browser: database, auth, storage and secrets. Nothing is sent to the server."
+										: "Production runs on Cloudflare after you deploy. Tables, SQL, auth and storage are available in Preview."}
+								</p>
+
+								<div role="tablist" aria-label="Database sections" className="flex flex-wrap gap-1 border-b border-zinc-800">
+									{DATABASE_SECTIONS.map((section) => {
+										const unavailable = !isPreviewCloud && !PRODUCTION_CLOUD_SECTIONS.includes(section.id);
+										return (
+											<button
+												key={section.id}
+												type="button"
+												role="tab"
+												aria-selected={databaseSection === section.id}
+												disabled={unavailable}
+												title={unavailable ? "Available in the Preview environment" : undefined}
+												onClick={() => setDatabaseSection(section.id)}
+												className={`border-b-2 px-2.5 py-1.5 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
+													databaseSection === section.id
+														? "border-indigo-500 text-green-950"
+														: "border-transparent text-zinc-400 hover:text-zinc-200"
+												}`}
+											>
+												{section.label}
+											</button>
+										);
+									})}
 								</div>
 
 								{databaseSection === "overview" && (
@@ -893,17 +992,37 @@ export function BuilderStudio({
 										<div className="grid grid-cols-3 gap-2">
 											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
 												<div className="text-[10px] uppercase text-zinc-500">Database</div>
-												<div className="mt-0.5 text-xs text-zinc-200">{database?.provisioned ? "Ready" : "Not created"}</div>
+												<div className="mt-0.5 text-xs text-zinc-200">{isPreviewCloud
+													? database?.provisioned ? "Ready" : "Not created"
+													: environmentsQuery.data?.production.provisioned ? "Ready" : "Not created"}</div>
 											</div>
 											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
 												<div className="text-[10px] uppercase text-zinc-500">Tables</div>
-												<div className="mt-0.5 text-xs text-zinc-200">{database?.tables.length ?? 0}</div>
+												<div className="mt-0.5 text-xs text-zinc-200">{isPreviewCloud ? (database?.tables.length ?? 0) : "—"}</div>
 											</div>
 											<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
 												<div className="text-[10px] uppercase text-zinc-500">API routes</div>
 												<div className="mt-0.5 text-xs text-zinc-200">{backendQuery.data?.routes.length ?? 0}</div>
 											</div>
 										</div>
+										{isPreviewCloud && (
+											<div className="grid grid-cols-3 gap-2">
+												<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+													<div className="text-[10px] uppercase text-zinc-500">Files</div>
+													<div className="mt-0.5 text-xs text-zinc-200">{previewFilesQuery.data?.length ?? 0}</div>
+												</div>
+												<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+													<div className="text-[10px] uppercase text-zinc-500">Secrets</div>
+													<div className="mt-0.5 text-xs text-zinc-200">{secretsQuery.data?.length ?? 0}</div>
+												</div>
+												<div className="rounded-md border border-zinc-800 bg-zinc-900/60 p-2">
+													<div className="text-[10px] uppercase text-zinc-500">Users</div>
+													<div className="mt-0.5 text-xs text-zinc-200">
+														{database?.tables.find((table) => table.name === "users")?.rowCount ?? 0}
+													</div>
+												</div>
+											</div>
+										)}
 										{backendQuery.data && backendQuery.data.migrations.length === 0 ? (
 											<p className="text-xs text-zinc-500">
 												No database yet. Ask the builder for stored data (for example, &quot;save messages&quot;). It adds migrations/*.sql, and the database is created automatically.
@@ -996,7 +1115,9 @@ export function BuilderStudio({
 								{databaseSection === "secret" && (
 									<div className="space-y-2">
 										<p className="text-[11px] text-zinc-500">
-											Values are encrypted and attached to the app on each deploy. Read one in the backend code as c.env.NAME. The preview cannot read secret values.
+											{isPreviewCloud
+													? "Preview secrets stay in this browser and are never sent to the server. Deploy uses your production secrets."
+													: "Values are encrypted and attached to the app on each deploy. Read one in the backend code as c.env.NAME."}
 										</p>
 								{requiredSecrets.length > 0 && (
 									<div className="space-y-1">
@@ -1117,42 +1238,7 @@ export function BuilderStudio({
 								)}
 
 								{databaseSection === "deploy" && <CloudDeployPanel projectId={projectId} />}
-								{databaseSection === "storage" && <p className="text-[11px] text-zinc-500">{hasStorageBinding ? "Your code reads the STORAGE binding, so uploads go to R2 on deploy." : "Your code does not use file storage yet. Ask the builder to add uploads."}</p>}
-								{databaseSection === "storage" && (
-									<FeatureStatusPanel
-										title="Storage"
-										enabled={Boolean(backendQuery.data?.features.storage)}
-										description="File uploads go to R2 and are tracked in the files table. Only the owner can list, download, or delete a file, and downloads are served as attachments."
-										rowLabel="files"
-										rowCount={database?.tables.find((table) => table.name === "files")?.rowCount}
-										routes={(backendQuery.data?.routes ?? []).filter((route) => route.path.startsWith("/api/files"))}
-										snippet={`const form = new FormData();\nform.append("file", file);\nawait fetch("/api/files", { method: "POST", body: form });`}
-										missingHint="Storage is not in this app yet. Ask the builder to add file uploads, for example: add file storage."
-										previewNote="File uploads run only in the deployed app. The preview answers /api/files with a notice."
-										footer={
-											<div className="flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5">
-												<span className="text-[10px] uppercase text-zinc-500">Bucket</span>
-												{backendQuery.data?.storageBucket ? (
-													<span className="min-w-0 flex-1 break-all font-mono text-[11px] text-zinc-200">
-														{backendQuery.data.storageBucket}
-													</span>
-												) : (
-													<>
-														<span className="min-w-0 flex-1 text-xs text-zinc-500">Not created yet</span>
-														<button
-															type="button"
-															onClick={() => provisionStorageMutation.mutate()}
-															disabled={provisionStorageMutation.isPending}
-															className="shrink-0 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
-														>
-															{provisionStorageMutation.isPending ? "Creating…" : "Create bucket"}
-														</button>
-													</>
-												)}
-											</div>
-										}
-									/>
-								)}
+								{databaseSection === "storage" && isPreviewCloud && <VirtualStoragePanel projectId={projectId} />}
 
 								{databaseSection === "tables" && database?.provisioned && (
 									<div className="space-y-1.5">
@@ -1655,7 +1741,7 @@ export function BuilderStudio({
 												key={`${selectedPath}-${previewKey}`}
 												ref={previewFrameRef}
 												title="Generated app preview"
-												sandbox="allow-scripts"
+												sandbox="allow-scripts allow-forms"
 												srcDoc={previewHtml}
 												className={`h-full rounded-lg border border-zinc-800 bg-white shadow-xl transition-all ${
 													deviceMode === "mobile" ? "w-[375px]" : "w-full"

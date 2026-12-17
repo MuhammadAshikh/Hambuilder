@@ -49,7 +49,7 @@ function FullPageShell({ children }: { children: ReactNode }) {
 					<span className="flex size-9 items-center justify-center rounded-xl bg-indigo-600 text-white">
 						<Blocks size={19} aria-hidden="true" />
 					</span>
-					<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
+					<span className="text-sm font-semibold tracking-tight text-green-950">Askanz</span>
 				</div>
 				{children}
 			</div>
@@ -108,7 +108,7 @@ function App() {
 			const created = await createProject({
 				organizationId,
 				name: promptText.slice(0, 60).trim() || "New app",
-				description: "Created from Hambuilder prompt studio",
+				description: "Created from Askanz prompt studio",
 			});
 			await queryClient.invalidateQueries({ queryKey: ["projects"] });
 			return { projectId: created.id, promptText };
@@ -251,7 +251,7 @@ function App() {
 						<span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white">
 							<Blocks size={17} aria-hidden="true" />
 						</span>
-						<span className="text-sm font-semibold tracking-tight text-green-950">Hambuilder</span>
+						<span className="text-sm font-semibold tracking-tight text-green-950">Askanz</span>
 					</div>
 
 					<div className="flex items-center gap-3">

@@ -11,12 +11,14 @@
 	},
 	"vars": {
 		"APP_ENV": "production",
-		"EMAIL_FROM": "no-reply@hamshake.com"
+		"EMAIL_FROM": "no-reply@askanz.app",
+		"CLOUDFLARE_DISPATCH_NAMESPACE": "generated-apps-production",
+		"CLOUDFLARE_SAAS_ZONE_ID": "f8d76993805b1654efbdcc79b6d895b9"
 	},
 	"send_email": [
 		{
 			"name": "EMAIL",
-			"allowed_sender_addresses": ["no-reply@hamshake.com"]
+			"allowed_sender_addresses": ["no-reply@askanz.app"]
 		}
 	],
 	"d1_databases": [

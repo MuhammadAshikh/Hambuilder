@@ -216,6 +216,40 @@ const PREVIEW_BRIDGE_SCRIPT = `
     pending[data.id](data);
     delete pending[data.id];
   });
+  function bytesToBase64(buffer) {
+    var bytes = new Uint8Array(buffer);
+    var binary = "";
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  }
+  function base64ToBytes(base64) {
+    var binary = atob(base64);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  // FormData (file uploads) is sent to the parent as JSON with each file's bytes in base64.
+  function encodeBody(body) {
+    if (typeof body === "string") return Promise.resolve(body);
+    if (typeof FormData === "undefined" || !(body instanceof FormData)) return Promise.resolve(null);
+    var entries = [];
+    body.forEach(function (value, key) { entries.push({ key: key, value: value }); });
+    return Promise.all(entries.map(function (entry) {
+      if (typeof entry.value === "string") return { key: entry.key, entry: { value: entry.value } };
+      return entry.value.arrayBuffer().then(function (buffer) {
+        return {
+          key: entry.key,
+          entry: { file: true, name: entry.value.name || "file", type: entry.value.type, size: entry.value.size, base64: bytesToBase64(buffer) }
+        };
+      });
+    })).then(function (encoded) {
+      var fields = {};
+      encoded.forEach(function (item) { fields[item.key] = item.entry; });
+      return JSON.stringify({ __formData: fields });
+    });
+  }
   window.fetch = function (input, init) {
     var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
     var pathname = "";
@@ -226,20 +260,35 @@ const PREVIEW_BRIDGE_SCRIPT = `
     }
     if (pathname.indexOf("/api/") !== 0) return nativeFetch.apply(window, arguments);
     var id = ++nextId;
-    return new Promise(function (resolve) {
-      pending[id] = function (reply) {
-        resolve(new Response(JSON.stringify(reply.body), {
-          status: reply.status,
-          headers: { "Content-Type": "application/json" }
-        }));
-      };
-      window.parent.postMessage({
-        type: "hambuilder-preview-api",
-        id: id,
-        method: method,
-        pathname: pathname,
-        body: init && typeof init.body === "string" ? init.body : null
-      }, "*");
+    return encodeBody(init && init.body).then(function (body) {
+      return new Promise(function (resolve) {
+        pending[id] = function (reply) {
+          if (reply.body && reply.body.__binary) {
+            var bytes = base64ToBytes(reply.body.base64);
+            resolve(new Response(bytes, {
+              status: reply.status,
+              headers: {
+                "Content-Type": reply.body.mimeType,
+                "Content-Disposition": 'attachment; filename="' + reply.body.name + '"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff"
+              }
+            }));
+            return;
+          }
+          resolve(new Response(JSON.stringify(reply.body), {
+            status: reply.status,
+            headers: { "Content-Type": "application/json" }
+          }));
+        };
+        window.parent.postMessage({
+          type: "hambuilder-preview-api",
+          id: id,
+          method: method,
+          pathname: pathname,
+          body: body
+        }, "*");
+      });
     });
   };
 })();`;

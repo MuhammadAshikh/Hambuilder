@@ -906,6 +906,19 @@ export default app;`,
 	},
 };
 
+// Files that make up a template's app shell. A project that lacks any of them was built from another
+// template (for example the React starter), so the shell must be restored before new screens are generated.
+export function templateShellPaths(templateId: StarterTemplateId): string[] {
+	switch (templateId) {
+		case "fullstack-cloudflare":
+			return ["src/worker.ts", "src/auth/AuthGate.tsx", "src/lib/api.ts"];
+		case "hono-api":
+			return ["src/index.ts"];
+		case "react-vite-tailwind":
+			return ["index.html", "src/App.tsx"];
+	}
+}
+
 export function selectStackForPrompt(
 	prompt: string,
 	requestedTemplate: StarterTemplateId | "auto" = "auto",
@@ -917,7 +930,7 @@ export function selectStackForPrompt(
 			lower,
 		);
 	const needsDb =
-		needsAuth || /\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm)\b/.test(lower);
+		needsAuth || /\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm|messag(?:e|es|ing)|chat|inbox|conversations?|social|forum|blog|comments?|shop|cart|orders?|products?|customers?|members?|tickets?|invoices?|expenses?|journal|recipes?|notes?|tasks?|contacts?|users?)\b/.test(lower);
 	const needsPostgres = /\b(postgres|postgresql|hyperdrive)\b/.test(lower);
 	const needsStorage = /\b(upload|file|image|avatar|pdf|bucket|r2|attachment)\b/.test(lower);
 	const apiOnly = /\b(rest api|api only|backend only|webhook|microservice)\b/.test(lower) &&

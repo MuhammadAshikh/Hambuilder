@@ -1,4 +1,4 @@
-import type { DatabaseBackup, ProjectDeployment } from "@hambuilder/shared-types";
+import { customDomainSchema, type DatabaseBackup, type ProjectDeployment } from "@hambuilder/shared-types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
@@ -35,6 +35,7 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 	const queryClient = useQueryClient();
 	const [restoreDatabase, setRestoreDatabase] = useState(false);
 	const [backupEnvironment, setBackupEnvironment] = useState<"preview" | "production">("production");
+	const [customDomain, setCustomDomain] = useState("");
 
 	const deploymentsQuery = useQuery({
 		queryKey: ["project-deployments", projectId],
@@ -67,7 +68,7 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 	};
 
 	const deployMutation = useMutation({
-		mutationFn: () => deployProject(projectId, "production"),
+		mutationFn: (domain: string | undefined) => deployProject(projectId, "production", undefined, domain),
 		onSuccess: refreshDeployments,
 	});
 	const rollbackMutation = useMutation({
@@ -92,6 +93,8 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 	const currentLive = deployments.find((deployment) => deployment.status === "live");
 	const backups: DatabaseBackup[] = backupsQuery.data ?? [];
 	const busy = deployMutation.isPending || rollbackMutation.isPending || restoreMutation.isPending;
+	const domainCheck = customDomainSchema.safeParse(customDomain);
+	const domainError = customDomain.trim() !== "" && !domainCheck.success ? domainCheck.error.issues[0]?.message : undefined;
 	const error =
 		deployMutation.error ??
 		rollbackMutation.error ??
@@ -168,11 +171,35 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 					<button
 						type="button"
 						disabled={busy}
-						onClick={() => deployMutation.mutate()}
+						onClick={() => deployMutation.mutate(undefined)}
 						className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
 					>
 						{deployMutation.isPending ? "Deploying…" : "Deploy to production"}
 					</button>
+				</div>
+				<div className="space-y-1">
+					<div className="flex items-center gap-2">
+						<input
+							type="text"
+							aria-label="Custom domain"
+							placeholder="app.example.com"
+							value={customDomain}
+							onChange={(event) => setCustomDomain(event.target.value)}
+							className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+						/>
+						<button
+							type="button"
+							disabled={busy || !domainCheck.success}
+							onClick={() => deployMutation.mutate(domainCheck.success ? domainCheck.data : undefined)}
+							className="shrink-0 rounded-md border border-indigo-500/50 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-950 disabled:opacity-40"
+						>
+							Deploy to custom domain
+						</button>
+					</div>
+					{domainError && <p className="text-[11px] text-rose-300">{domainError}</p>}
+					<p className="text-[10px] text-zinc-500">
+						After deploying, add a CNAME record for this hostname pointing to fallback.askanz.app. The certificate is issued once DNS resolves.
+					</p>
 				</div>
 				<label className="flex items-center gap-2 text-[11px] text-zinc-400">
 					<input

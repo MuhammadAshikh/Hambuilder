@@ -1,15 +1,18 @@
 // Browser storage for preview databases and their backups. IndexedDB is available in Chrome, Edge, Firefox and
 // Safari. If it cannot be opened (some private windows), data is kept in memory for this tab only.
 
-export type StoreName = "databases" | "backups";
+export type StoreName = "databases" | "backups" | "secrets" | "files";
 
 const DB_NAME = "hambuilder-local";
-const DB_VERSION = 1;
-const STORES: StoreName[] = ["databases", "backups"];
+// Version 2 added the secrets and files stores for the virtual cloud.
+const DB_VERSION = 2;
+const STORES: StoreName[] = ["databases", "backups", "secrets", "files"];
 
 const memory: Record<StoreName, Map<string, unknown>> = {
 	databases: new Map(),
 	backups: new Map(),
+	secrets: new Map(),
+	files: new Map(),
 };
 
 let opening: Promise<IDBDatabase | null> | null = null;

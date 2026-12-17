@@ -25,7 +25,7 @@ export function validateSecretName(name: string): string | null {
 		return "Secret names use uppercase letters, digits, and underscores, and start with a letter.";
 	}
 	if (RESERVED_SECRET_NAMES.has(name)) {
-		return `${name} is reserved by Hambuilder. Choose another name.`;
+		return `${name} is reserved by Askanz. Choose another name.`;
 	}
 	return null;
 }
