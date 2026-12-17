@@ -40,3 +40,14 @@ export function stepFromActivity(activity: GenerationActivity): BuildStep | null
 			return null;
 	}
 }
+
+// Revision messages are limited to one short line. The full summary stays in the build record.
+const REVISION_MESSAGE_MAX = 240;
+
+export function revisionMessage(summary: string): string {
+	const oneLine = summary.replace(/\s+/g, " ").trim();
+	if (oneLine.length <= REVISION_MESSAGE_MAX) return oneLine;
+	const cut = oneLine.slice(0, REVISION_MESSAGE_MAX - 1);
+	const boundary = cut.lastIndexOf(" ");
+	return `${(boundary > 120 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+}

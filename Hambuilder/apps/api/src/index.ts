@@ -68,6 +68,7 @@ import {
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
 import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
+import { revisionMessage } from "./ai/build-record";
 import { createBuildRecorder } from "./ai/build-record";
 import { nextMigrationPath } from "./database/migrations";
 import {
@@ -1325,7 +1326,7 @@ async function runProjectGeneration(
 			projectId,
 			userId: context.get("userId"),
 			checkpointType: "post_ai",
-			message: changes.summary,
+			message: revisionMessage(changes.summary),
 			upsertFiles: checkedUpsertFiles,
 			deletePaths: safeDeletePaths,
 				build: build.finish(changes.summary, safeDeletePaths),
