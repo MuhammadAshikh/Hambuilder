@@ -19,7 +19,7 @@ import {
 	X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
-import type { BuildStep, ProjectDatabaseAskResult, ProjectResponse } from "@hambuilder/shared-types";
+import { customDomainSchema, type BuildStep, type ProjectDatabaseAskResult, type ProjectResponse } from "@hambuilder/shared-types";
 import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
 import {
 	ApiError,
@@ -649,10 +649,17 @@ export function BuilderStudio({
 		},
 	});
 
+	const [deployDialogOpen, setDeployDialogOpen] = useState(false);
+	const [deployDomain, setDeployDomain] = useState("");
+	const deployDomainCheck = customDomainSchema.safeParse(deployDomain);
+	const deployDomainError = deployDomain.trim() !== "" && !deployDomainCheck.success ? deployDomainCheck.error.issues[0]?.message : undefined;
 	const deploy = useMutation({
-		mutationFn: () => deployProject(projectId, "production", currentVersionId ?? undefined),
+		mutationFn: (customDomain: string | undefined) =>
+			deployProject(projectId, "production", currentVersionId ?? undefined, customDomain),
 		onSuccess: (res) => {
 			if (res.url) setDeployedUrl(res.url);
+			setDeployDialogOpen(false);
+			setDeployDomain("");
 		},
 	});
 
@@ -884,7 +891,7 @@ export function BuilderStudio({
 					<button
 						type="button"
 						disabled={filePaths.length === 0 || deploy.isPending}
-						onClick={() => deploy.mutate()}
+						onClick={() => setDeployDialogOpen(true)}
 						className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
 					>
 						<Rocket size={13} aria-hidden="true" />
@@ -892,6 +899,37 @@ export function BuilderStudio({
 					</button>
 				</div>
 			</header>
+
+			{deployDialogOpen && (
+				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="presentation" onClick={() => !deploy.isPending && setDeployDialogOpen(false)}>
+					<div role="dialog" aria-modal="true" aria-labelledby="deploy-dialog-title" className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-5 text-zinc-100 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+						<h2 id="deploy-dialog-title" className="text-sm font-semibold">Deploy to production</h2>
+						<p className="mt-1 text-xs text-zinc-400">Deploy this version to the default address, or enter your own domain to publish it there.</p>
+						<label className="mt-4 block text-xs font-medium text-zinc-300">
+							Custom domain <span className="font-normal text-zinc-500">(optional)</span>
+							<input
+								type="text"
+								value={deployDomain}
+								onChange={(event) => setDeployDomain(event.target.value)}
+								placeholder="apps.askanz.app"
+								disabled={deploy.isPending}
+								className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+							/>
+						</label>
+						{deployDomainError && <p className="mt-1.5 text-[11px] text-rose-300">{deployDomainError}</p>}
+						{deploy.error && <p role="alert" className="mt-3 rounded-md bg-rose-950/60 px-2.5 py-1.5 text-xs text-rose-200">{deploy.error.message}</p>}
+						<div className="mt-5 flex flex-wrap justify-end gap-2">
+							<button type="button" disabled={deploy.isPending} onClick={() => setDeployDialogOpen(false)} className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:text-zinc-100 disabled:opacity-40">Cancel</button>
+							<button type="button" disabled={deploy.isPending} onClick={() => deploy.mutate(undefined)} className="rounded-md border border-indigo-500/50 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-950 disabled:opacity-40">
+								{deploy.isPending && !deployDomain.trim() ? "Deploying…" : "Deploy to default address"}
+							</button>
+							<button type="button" disabled={deploy.isPending || !deployDomainCheck.success} onClick={() => deployDomainCheck.success && deploy.mutate(deployDomainCheck.data)} className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40">
+								{deploy.isPending && deployDomain.trim() ? "Deploying…" : "Deploy to custom domain"}
+							</button>
+						</div>
+					</div>
+				</div>
+			)}
 
 			<div className="flex min-h-0 flex-1 flex-col lg:flex-row">
 				<aside className="flex w-full shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:w-[340px] lg:border-b-0 lg:border-r xl:w-[380px]">
