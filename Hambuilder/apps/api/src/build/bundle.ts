@@ -4,7 +4,13 @@
 // esm.sh builds, the same sources the preview uses, so the deployed app matches the preview.
 import * as esbuild from "../../vendor/esbuild-wasm/esm/browser";
 import esbuildWasm from "../../vendor/esbuild-wasm/esbuild.wasm";
-import { PINNED_VERSIONS } from "../templates/registry";
+import {
+	DependencyError,
+	type ResolvedDependency,
+	packageNameOf,
+	requirePinnedVersion,
+	resolveDependencyVersions,
+} from "@hambuilder/shared-types";
 import { BuildFailedError } from "./errors";
 import { compileStylesheet, usesTailwind } from "./tailwind";
 
@@ -15,16 +21,49 @@ const WORKER_ENTRY = "__worker__.ts";
 const CDN = "https://esm.sh";
 const MAX_SCRIPT_BYTES = 9 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 20_000;
+// Resource limits per build: the number and size of package files a single build may load.
+const MAX_MODULES = 400;
+const MAX_MODULE_BYTES = 20 * 1024 * 1024;
+const MAX_MODULE_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+// Package files may only come from these origins. Every URL, including redirect targets, is checked against this list.
+export const TRUSTED_PACKAGE_ORIGINS = ["https://esm.sh"];
+// Options that change the bytes esbuild emits. They are recorded in every lock.
+export const BUILD_OPTIONS = {
+	format: "esm",
+	target: "es2022",
+	minify: true,
+	jsx: "automatic",
+	define: { "process.env.NODE_ENV": '"production"' },
+} as const;
 
-// Versions shared by every import so that react, react-dom and the router use one copy of React.
-const PACKAGE_VERSIONS: Record<string, string> = {
-	react: PINNED_VERSIONS.react,
-	"react-dom": PINNED_VERSIONS.reactDom,
-	"react-router-dom": PINNED_VERSIONS.reactRouterDom,
-	"lucide-react": PINNED_VERSIONS.lucideReact,
-	hono: PINNED_VERSIONS.hono,
-	zod: PINNED_VERSIONS.zod,
+// Records the complete dependency graph of a build: the resolved direct versions, every package file the
+// bundler walked (direct and transitive) with its SHA-256, the build options, and the hash of the output.
+export type DependencyLock = {
+	lockfileVersion: 2;
+	toolchain: { esbuild: string; buildOptions: typeof BUILD_OPTIONS };
+	dependencies: Record<string, ResolvedDependency>;
+	modules: Record<string, { sha256: string; bytes: number }>;
+	scriptSha256: string;
 };
+
+// Stores package files by URL so a rebuild does not depend on the CDN being reachable.
+export type ModuleCache = {
+	get(url: string): Promise<string | undefined>;
+	put(url: string, text: string): Promise<void>;
+};
+
+export type BuildOptions = {
+	fetchModule?: (url: string) => Promise<string>;
+	moduleCache?: ModuleCache;
+	// The lock from an earlier build of the same project. Package files must still match its hashes.
+	previousLock?: DependencyLock;
+};
+
+export async function sha256Hex(text: string): Promise<string> {
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 let esbuildReady: Promise<void> | undefined;
 function ensureEsbuild(): Promise<void> {
@@ -67,20 +106,23 @@ function loaderFor(path: string): esbuild.Loader {
 	return "js";
 }
 
-// Bare package names become pinned esm.sh URLs. Absolute and relative esm.sh imports resolve against their URL.
-function packageUrl(spec: string): string {
-	const parts = spec.split("/");
-	const name = spec.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+// Bare package names become esm.sh URLs at the exact version the project resolves to. Absolute and relative
+// esm.sh imports resolve against their URL. A package without a pinned version fails the build; it never
+// falls back to whatever esm.sh serves as latest.
+function packageUrl(spec: string, resolved: Map<string, ResolvedDependency>): string {
+	const name = packageNameOf(spec);
 	const subpath = spec.slice(name.length);
-	const version = PACKAGE_VERSIONS[name];
-	const deps = `react@${PINNED_VERSIONS.react},react-dom@${PINNED_VERSIONS.reactDom}`;
-	return `${CDN}/${name}${version ? `@${version}` : ""}${subpath}?target=es2022&deps=${deps}`;
+	const version = requirePinnedVersion(resolved, name);
+	const react = requirePinnedVersion(resolved, "react");
+	const deps = `react@${react},react-dom@${react}`;
+	return `${CDN}/${name}@${version}${subpath}?target=es2022&deps=${deps}`;
 }
 
 type SourceSet = {
 	files: Map<string, string>;
 	virtual: Map<string, string>;
 	fetchModule: (url: string) => Promise<string>;
+	resolved: Map<string, ResolvedDependency>;
 };
 
 function sourcePlugin(sources: SourceSet): esbuild.Plugin {
@@ -107,7 +149,7 @@ function sourcePlugin(sources: SourceSet): esbuild.Plugin {
 					if (sources.virtual.has(base)) return { path: base, namespace: "virtual" };
 					return undefined;
 				}
-				return { path: packageUrl(args.path), namespace: "cdn" };
+				return { path: packageUrl(args.path, sources.resolved), namespace: "cdn" };
 			});
 			build.onLoad({ filter: /.*/, namespace: "project" }, (args) => ({
 				contents: sources.files.get(args.path),
@@ -134,11 +176,7 @@ async function compile(options: esbuild.BuildOptions): Promise<string> {
 		const result = await esbuild.build({
 			bundle: true,
 			write: false,
-			format: "esm",
-			target: "es2022",
-			minify: true,
-			jsx: "automatic",
-			define: { "process.env.NODE_ENV": '"production"' },
+			...BUILD_OPTIONS,
 			logLevel: "silent",
 			...options,
 		});
@@ -216,26 +254,134 @@ async function minifyCss(css: string): Promise<string> {
 	return result.code;
 }
 
+// Throws unless the URL is https and on a trusted origin.
+export function assertTrustedPackageUrl(url: string): string {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		throw new BuildFailedError("The app imports a malformed package URL.");
+	}
+	if (parsed.protocol !== "https:" || !TRUSTED_PACKAGE_ORIGINS.includes(parsed.origin)) {
+		throw new BuildFailedError(`The app imports a package from an untrusted origin (${parsed.origin}).`);
+	}
+	return parsed.href;
+}
+
+// Reads a response body, stopping as soon as it exceeds the per-file limit.
+async function readLimitedText(res: Response): Promise<string> {
+	const declared = Number(res.headers.get("content-length") ?? "0");
+	if (declared > MAX_MODULE_FILE_BYTES) throw new BuildFailedError("A package file is too large to build.");
+	if (!res.body) return "";
+	const reader = res.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		total += value.byteLength;
+		if (total > MAX_MODULE_FILE_BYTES) {
+			await reader.cancel();
+			throw new BuildFailedError("A package file is too large to build.");
+		}
+		chunks.push(value);
+	}
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return new TextDecoder().decode(bytes);
+}
+
+// Fetches one package file. Redirects are followed by hand so that every hop is checked against the trusted origins.
 async function fetchModuleText(url: string): Promise<string> {
-	const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-	if (!res.ok) throw new BuildFailedError(`Could not load a package the app imports (HTTP ${res.status}).`);
-	return res.text();
+	let current = assertTrustedPackageUrl(url);
+	for (let hop = 0; ; hop++) {
+		const res = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+		if (res.status >= 300 && res.status < 400) {
+			const location = res.headers.get("location");
+			if (!location || hop >= MAX_REDIRECTS) throw new BuildFailedError("A package URL redirected too many times.");
+			current = assertTrustedPackageUrl(new URL(location, current).href);
+			continue;
+		}
+		if (!res.ok) throw new BuildFailedError(`Could not load a package the app imports (HTTP ${res.status}).`);
+		return readLimitedText(res);
+	}
+}
+
+// True when a stored script is the one the lock recorded. Rollbacks use this before reusing stored output.
+export async function verifyStoredBuild(script: string, lock: DependencyLock): Promise<boolean> {
+	return lock.lockfileVersion === 2 && (await sha256Hex(script)) === lock.scriptSha256;
+}
+
+// Reads package.json's dependencies (a project without one gets only the catalog versions).
+function manifestDependencies(sourceFiles: Map<string, string>): Record<string, string> {
+	const raw = sourceFiles.get("package.json");
+	if (raw === undefined) return {};
+	let parsed: { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new BuildFailedError("package.json is not valid JSON.");
+	}
+	return { ...parsed.devDependencies, ...parsed.dependencies };
 }
 
 // Returns the Worker module that deploys the project. Throws BuildFailedError with a message the user can act on.
-export async function buildDeployableWorker(
+export async function buildDeployableWorker(files: { path: string; content: string }[], options: BuildOptions = {}): Promise<string> {
+	return (await buildDeployableWorkerWithLock(files, options)).script;
+}
+
+// Builds the Worker module and the lock manifest that records the exact versions and package file hashes used.
+export async function buildDeployableWorkerWithLock(
 	files: { path: string; content: string }[],
-	options: { fetchModule?: (url: string) => Promise<string> } = {},
-): Promise<string> {
+	options: BuildOptions = {},
+): Promise<{ script: string; lock: DependencyLock }> {
 	await ensureEsbuild();
 	const sourceFiles = new Map(files.map((file) => [normalizePath(file.path), file.content]));
+	let resolved: Map<string, ResolvedDependency>;
+	try {
+		resolved = resolveDependencyVersions(manifestDependencies(sourceFiles));
+	} catch (error) {
+		if (error instanceof DependencyError) throw new BuildFailedError(error.message);
+		throw error;
+	}
+
+	const modules: DependencyLock["modules"] = {};
+	let loadedBytes = 0;
+	const network = options.fetchModule ?? fetchModuleText;
+	const loadModule = async (url: string): Promise<string> => {
+		assertTrustedPackageUrl(url);
+		const cached = await options.moduleCache?.get(url).catch(() => undefined);
+		let text = cached;
+		if (text === undefined) {
+			text = await network(url);
+			await options.moduleCache?.put(url, text).catch(() => undefined);
+		}
+		const sha256 = await sha256Hex(text);
+		const bytes = new TextEncoder().encode(text).byteLength;
+		const expected = options.previousLock?.modules[url];
+		if (expected && expected.sha256 !== sha256) {
+			throw new BuildFailedError(`A package file changed since the last build (${url}). Rebuild from the locked versions.`);
+		}
+		if (!modules[url] && Object.keys(modules).length >= MAX_MODULES) {
+			throw new BuildFailedError("The app loads too many package files to build.");
+		}
+		if (!modules[url]) loadedBytes += bytes;
+		if (loadedBytes > MAX_MODULE_BYTES) throw new BuildFailedError("The app's packages are too large to build.");
+		modules[url] = { sha256, bytes };
+		return text;
+	};
+
 	const virtual = new Map<string, string>();
 	// A project without a screen (for example an API-only app) deploys only its Worker routes.
 	const hasClient = sourceFiles.has("src/main.tsx") || sourceFiles.has("src/App.tsx");
 	const clientEntry = sourceFiles.has("src/main.tsx") ? "src/main.tsx" : CLIENT_ENTRY;
 	if (hasClient && clientEntry === CLIENT_ENTRY) virtual.set(CLIENT_ENTRY, clientEntrySource());
 
-	const sources: SourceSet = { files: sourceFiles, virtual, fetchModule: options.fetchModule ?? fetchModuleText };
+	const sources: SourceSet = { files: sourceFiles, virtual, fetchModule: loadModule, resolved };
 	const plugins = [sourcePlugin(sources)];
 
 	const assets: Record<string, { type: string; body: string }> = {};
@@ -258,5 +404,12 @@ export async function buildDeployableWorker(
 	if (new TextEncoder().encode(script).byteLength > MAX_SCRIPT_BYTES) {
 		throw new BuildFailedError("The built app is too large to deploy.");
 	}
-	return script;
+	const lock: DependencyLock = {
+		lockfileVersion: 2,
+		toolchain: { esbuild: esbuild.version, buildOptions: BUILD_OPTIONS },
+		scriptSha256: await sha256Hex(script),
+		dependencies: Object.fromEntries([...resolved].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+		modules: Object.fromEntries(Object.entries(modules).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+	};
+	return { script, lock };
 }

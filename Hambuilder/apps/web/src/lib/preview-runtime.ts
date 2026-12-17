@@ -11,7 +11,8 @@
 
 export type PreviewRuntimeConfig = {
 	files: Record<string, string>;
-	dependencies: Record<string, string>;
+	// Exact version of every package the app may import, resolved from package.json the same way the build does.
+	pinned: Record<string, string>;
 	// Module entry paths to load, in order. Empty with mountApp set means "render the App component".
 	entries: string[];
 	// Path of a component module to render into #root when the project has no main entry.
@@ -35,7 +36,7 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 	}
 
 	const files = config.files;
-	const deps = config.dependencies;
+	const pinned = config.pinned;
 	const CDN = "https://esm.sh/";
 	const SCRIPT_RE = /\.(tsx|ts|jsx|js|mjs|cjs)$/;
 	const RESOLVE_SUFFIXES = [
@@ -75,14 +76,7 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 	];
 	const ROUTER_PACKAGES = ["react-router-dom", "react-router"];
 
-	function majorVersion(range: string | undefined): string {
-		if (!range) return "";
-		const match = /(\d+)\.(\d+)/.exec(range) ?? /(\d+)/.exec(range);
-		if (!match) return "";
-		// 0.x packages treat minor versions as breaking, so keep the minor for them.
-		return match[1] === "0" && match[2] !== undefined ? `0.${match[2]}` : match[1];
-	}
-	const reactVersion = majorVersion(deps.react) || "19";
+	const reactVersion = pinned.react;
 
 	function packageName(spec: string): string {
 		const parts = spec.split("/");
@@ -92,7 +86,9 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 	function cdnUrl(spec: string): string {
 		const name = packageName(spec);
 		const subpath = spec.slice(name.length);
-		const version = majorVersion(deps[name]);
+		const version = pinned[name];
+		// Never load an unpinned package: that would fetch whatever esm.sh serves as latest.
+		if (!version) throw new Error(`The app imports "${name}", which is not listed in package.json with an exact version.`);
 		return `${CDN}${name}${version ? `@${version}` : ""}${subpath}?external=react,react-dom`;
 	}
 

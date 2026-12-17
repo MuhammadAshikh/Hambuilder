@@ -1,3 +1,4 @@
+import { DependencyError, resolveDependencyVersions } from "@hambuilder/shared-types";
 import { previewRuntime, type PreviewRuntimeConfig } from "./preview-runtime";
 
 export type ExtractedCode = {
@@ -326,9 +327,20 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 		return indexHtml ? inlineStaticAssets(indexHtml, files) : null;
 	}
 
+	let pinned: Record<string, string>;
+	try {
+		pinned = Object.fromEntries([...resolveDependencyVersions(dependencies)].map(([name, dep]) => [name, dep.version]));
+	} catch (error) {
+		if (error instanceof DependencyError) {
+			const text = error.message.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" })[c] ?? c);
+			return `<!doctype html><html><body style="font-family:sans-serif;padding:16px;color:#b91c1c">${text}</body></html>`;
+		}
+		throw error;
+	}
+
 	const config: PreviewRuntimeConfig = {
 		files,
-		dependencies,
+		pinned,
 		entries: entryIsValid && entry ? [entry] : [],
 		mountApp: entryIsValid ? null : appComponent,
 	};

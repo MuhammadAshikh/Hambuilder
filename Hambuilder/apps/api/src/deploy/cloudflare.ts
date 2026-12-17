@@ -9,7 +9,8 @@ import {
 	restoreD1Bookmark,
 } from "../cloudflare/d1";
 import { ensureProjectBucket } from "../cloudflare/r2";
-import { BuildFailedError, buildDeployableWorker } from "../build/bundle";
+import { type DependencyLock, BuildFailedError, buildDeployableWorkerWithLock, type ModuleCache, verifyStoredBuild } from "../build/bundle";
+import { r2Keys, r2ModuleCache } from "../storage/r2";
 import { projectDeployment, projectResource } from "../db/schema";
 import { loadSecretBindings } from "../secrets/service";
 import { exportProjectBundle } from "../vcs/service";
@@ -89,9 +90,32 @@ export function resolveDeploymentPlan(files: { path: string; content: string }[]
 }
 
 // Builds the project's source into its Worker script. Build problems are shown to the user as-is.
-export async function compileProjectSource(files: { path: string; content: string }[]): Promise<string> {
+// Loads the script and lock a deployment stored. A script whose hash does not match its lock is discarded.
+async function loadStoredBuild(
+	bucket: R2Bucket,
+	projectId: string,
+	deploymentId: string,
+): Promise<{ script?: string; lock?: DependencyLock } | undefined> {
+	const lockObject = await bucket.get(r2Keys.deploymentLock(projectId, deploymentId));
+	if (!lockObject) return undefined;
+	let lock: DependencyLock;
 	try {
-		return await buildDeployableWorker(files);
+		lock = JSON.parse(await lockObject.text()) as DependencyLock;
+	} catch {
+		return undefined;
+	}
+	const scriptObject = await bucket.get(r2Keys.deploymentScript(projectId, deploymentId));
+	if (!scriptObject) return { lock };
+	const script = await scriptObject.text();
+	return (await verifyStoredBuild(script, lock)) ? { script, lock } : { lock };
+}
+
+export async function compileProjectSource(
+	files: { path: string; content: string }[],
+	options: { moduleCache?: ModuleCache; previousLock?: DependencyLock } = {},
+): Promise<{ script: string; lock: DependencyLock }> {
+	try {
+		return await buildDeployableWorkerWithLock(files, options);
 	} catch (error) {
 		if (error instanceof BuildFailedError) throw new DeploymentBuildError(error.message);
 		throw error;
@@ -310,6 +334,8 @@ export async function deployProjectVersion(
 		environment: "preview" | "production";
 		versionId?: string;
 		restoreDatabaseBookmark?: string;
+		// A rollback passes its target deployment so the stored build is reused instead of rebuilt.
+		reuseDeploymentId?: string;
 		secretsKey?: string;
 		// Custom-domain deployments (production only) upload to the dispatch namespace and register the hostname.
 		customDomain?: string;
@@ -335,14 +361,42 @@ export async function deployProjectVersion(
 
 	const bundle = await exportProjectBundle(db, bucket, input.projectId, input.versionId);
 	const resolvedPlan = resolveDeploymentPlan(bundle.files);
-	const plan: Exclude<DeploymentPlan, { kind: "source" }> =
-		resolvedPlan.kind === "source"
-			? { kind: "worker", script: await compileProjectSource(bundle.files) }
-			: resolvedPlan;
+	let dependencyLock: DependencyLock | undefined;
+	let compiledScript: string | undefined;
+	let plan: Exclude<DeploymentPlan, { kind: "source" }>;
+	if (resolvedPlan.kind === "source") {
+		// A rollback reuses the script the target deployment stored, after checking it against that deployment lock.
+		const stored = input.reuseDeploymentId
+			? await loadStoredBuild(bucket, input.projectId, input.reuseDeploymentId)
+			: undefined;
+		if (stored?.script && stored.lock) {
+			plan = { kind: "worker", script: stored.script };
+			dependencyLock = stored.lock;
+		} else {
+			const built = await compileProjectSource(bundle.files, {
+				moduleCache: r2ModuleCache(bucket),
+				previousLock: stored?.lock,
+			});
+			plan = { kind: "worker", script: built.script };
+			dependencyLock = built.lock;
+		}
+		compiledScript = plan.script;
+	} else {
+		plan = resolvedPlan;
+	}
 
 	const workerName = buildWorkerName(input.projectSlug, input.projectId, input.environment);
 	const dispatchNamespace = input.customDomain ? resolveDispatchNamespace(input.dispatchNamespace) : undefined;
 	const deploymentId = crypto.randomUUID();
+	if (dependencyLock && compiledScript !== undefined) {
+		// The lock and the script are stored per deployment, so a rollback can restore this exact build without esm.sh.
+		await bucket.put(r2Keys.deploymentLock(input.projectId, deploymentId), JSON.stringify(dependencyLock, null, 2), {
+			httpMetadata: { contentType: "application/json" },
+		});
+		await bucket.put(r2Keys.deploymentScript(input.projectId, deploymentId), compiledScript, {
+			httpMetadata: { contentType: "text/javascript; charset=utf-8" },
+		});
+	}
 	const now = new Date();
 
 	await db.insert(projectDeployment).values({
@@ -545,6 +599,7 @@ export async function rollbackDeployment(
 		userId: input.userId,
 		environment: target.environment,
 		versionId: target.versionId,
+		reuseDeploymentId: target.id,
 		restoreDatabaseBookmark: input.restoreDatabase ? (target.dbBookmark ?? undefined) : undefined,
 		secretsKey: input.secretsKey,
 		// A custom-domain target keeps its hostname, so rollback returns the domain to the same version.
