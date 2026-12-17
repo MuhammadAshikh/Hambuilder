@@ -9,6 +9,7 @@ import {
 	restoreD1Bookmark,
 } from "../cloudflare/d1";
 import { ensureProjectBucket } from "../cloudflare/r2";
+import { BuildFailedError, buildDeployableWorker } from "../build/bundle";
 import { projectDeployment, projectResource } from "../db/schema";
 import { loadSecretBindings } from "../secrets/service";
 import { exportProjectBundle } from "../vcs/service";
@@ -19,6 +20,14 @@ export class DeploymentConfigError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "DeploymentConfigError";
+	}
+}
+
+// The project's source did not build. The message says which file and line to fix.
+export class DeploymentBuildError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DeploymentBuildError";
 	}
 }
 
@@ -55,7 +64,9 @@ export function buildWorkerName(projectSlug: string, projectId: string, environm
 
 type DeploymentPlan =
 	| { kind: "static"; html: string }
-	| { kind: "worker"; script: string };
+	| { kind: "worker"; script: string }
+	// Source files that still need the build step (see compileProjectSource).
+	| { kind: "source" };
 
 // Only pre-built output is deployable. TypeScript sources cannot run as a Worker module,
 // so source-only projects are rejected before any deployment row is written.
@@ -71,9 +82,20 @@ export function resolveDeploymentPlan(files: { path: string; content: string }[]
 	if (indexHtml) {
 		return { kind: "static", html: indexHtml.content };
 	}
-	throw new DeploymentConfigError(
-		"No deployable build output found. Provide dist/worker.js (Worker with D1 binding) or index.html (static site). Source-only projects need a build step, which is not available yet.",
-	);
+	if (files.some((file) => file.path.startsWith("src/"))) {
+		return { kind: "source" };
+	}
+	throw new DeploymentConfigError("Nothing to deploy. The project has no source files under src/ and no built output.");
+}
+
+// Builds the project's source into its Worker script. Build problems are shown to the user as-is.
+export async function compileProjectSource(files: { path: string; content: string }[]): Promise<string> {
+	try {
+		return await buildDeployableWorker(files);
+	} catch (error) {
+		if (error instanceof BuildFailedError) throw new DeploymentBuildError(error.message);
+		throw error;
+	}
 }
 
 // Worker bindings replace the whole set on every upload, so callers must pass every binding.
@@ -312,7 +334,11 @@ export async function deployProjectVersion(
 	}
 
 	const bundle = await exportProjectBundle(db, bucket, input.projectId, input.versionId);
-	const plan = resolveDeploymentPlan(bundle.files);
+	const resolvedPlan = resolveDeploymentPlan(bundle.files);
+	const plan: Exclude<DeploymentPlan, { kind: "source" }> =
+		resolvedPlan.kind === "source"
+			? { kind: "worker", script: await compileProjectSource(bundle.files) }
+			: resolvedPlan;
 
 	const workerName = buildWorkerName(input.projectSlug, input.projectId, input.environment);
 	const dispatchNamespace = input.customDomain ? resolveDispatchNamespace(input.dispatchNamespace) : undefined;
@@ -355,50 +381,51 @@ export async function deployProjectVersion(
 		} else {
 			// Secrets are decrypted before any resource changes, so a missing or wrong key fails cleanly.
 			const secretBindings = await loadSecretBindings(db, input.secretsKey, input.projectId);
-			// The database and migrations are prepared before the upload. If the upload fails, the
-			// database is restored so the currently live Worker keeps matching its schema.
-			const database = await ensureProjectDatabase(db, credentials, {
-				projectId: input.projectId,
-				projectSlug: input.projectSlug,
-				environment: input.environment,
-			});
-			const bindings: WorkerBinding[] = [{ type: "d1", name: "DB", id: database.databaseId }];
-			if (/\benv\.STORAGE\b/.test(plan.script)) {
-				const bucketName = await ensureProjectBucket(db, credentials, {
-					projectId: input.projectId,
-					projectSlug: input.projectSlug,
-					environment: input.environment,
-				});
-				bindings.push({ type: "r2_bucket", name: "STORAGE", bucket_name: bucketName });
-			}
-			bindings.push(...secretBindings);
-			const prepared = await prepareWorkerDatabase(
-				credentials,
-				database.databaseId,
-				bundle.files,
-				input.restoreDatabaseBookmark,
-			);
-			try {
-				result = await uploadWorkerToCloudflare({
-					...credentials,
-					workerName,
-					workerModuleContent: plan.script,
-					bindings,
-					dispatchNamespace,
-				});
-			} catch (uploadError) {
-				if (prepared.changed) {
-					await restoreD1Bookmark(credentials, database.databaseId, prepared.rollbackPoint).catch(
-						() => {
-							throw new DeploymentFailedError(
-								`Worker upload failed and the database could not be restored. Restore manually to bookmark ${prepared.rollbackPoint}.`,
-							);
-						},
-					);
+				// Secrets are decrypted before any resource changes, so a missing or wrong key fails cleanly.
+				// A database is prepared only when the Worker code uses env.DB. If the upload fails, the
+				// database is restored so the currently live Worker keeps matching its schema.
+				const usesDatabase = /\benv\.DB\b/.test(plan.script);
+				const database = usesDatabase
+					? await ensureProjectDatabase(db, credentials, {
+							projectId: input.projectId,
+							projectSlug: input.projectSlug,
+							environment: input.environment,
+						})
+					: null;
+				const bindings: WorkerBinding[] = database ? [{ type: "d1", name: "DB", id: database.databaseId }] : [];
+				if (/\benv\.STORAGE\b/.test(plan.script)) {
+					const bucketName = await ensureProjectBucket(db, credentials, {
+						projectId: input.projectId,
+						projectSlug: input.projectSlug,
+						environment: input.environment,
+					});
+					bindings.push({ type: "r2_bucket", name: "STORAGE", bucket_name: bucketName });
 				}
-				throw uploadError;
-			}
-			dbBookmark = prepared.bookmark;
+				bindings.push(...secretBindings);
+				const prepared = database
+					? await prepareWorkerDatabase(credentials, database.databaseId, bundle.files, input.restoreDatabaseBookmark)
+					: null;
+				try {
+					result = await uploadWorkerToCloudflare({
+						...credentials,
+						workerName,
+						workerModuleContent: plan.script,
+						bindings,
+						dispatchNamespace,
+					});
+				} catch (uploadError) {
+					if (database && prepared?.changed) {
+						await restoreD1Bookmark(credentials, database.databaseId, prepared.rollbackPoint).catch(
+							() => {
+								throw new DeploymentFailedError(
+									`Worker upload failed and the database could not be restored. Restore manually to bookmark ${prepared.rollbackPoint}.`,
+								);
+							},
+						);
+					}
+					throw uploadError;
+				}
+				dbBookmark = prepared?.bookmark ?? null;
 		}
 
 		if (input.customDomain && dispatchNamespace && input.saasZoneId) {

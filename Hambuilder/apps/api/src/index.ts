@@ -72,6 +72,7 @@ import { revisionMessage } from "./ai/build-record";
 import { createBuildRecorder } from "./ai/build-record";
 import { nextMigrationPath } from "./database/migrations";
 import {
+	DeploymentBuildError,
 	DeploymentConfigError,
 	DeploymentFailedError,
 	deployProjectVersion,
@@ -929,6 +930,9 @@ function requireCloudflareCredentials(env: {
 }
 
 function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) {
+	if (error instanceof DeploymentBuildError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 422);
+	}
 	if (
 		error instanceof StorageUnavailableError ||
 		error instanceof DeploymentConfigError ||

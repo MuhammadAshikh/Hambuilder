@@ -10,7 +10,7 @@ export type StarterTemplate = {
 	files: { path: string; content: string }[];
 };
 
-const PINNED_VERSIONS = {
+export const PINNED_VERSIONS = {
 	react: "19.3.1",
 	reactDom: "19.3.1",
 	reactRouterDom: "7.5.0",
