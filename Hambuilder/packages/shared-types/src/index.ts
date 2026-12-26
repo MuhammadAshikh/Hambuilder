@@ -34,9 +34,52 @@ export type OrganizationResponse = z.infer<typeof organizationResponseSchema>;
 
 export type ApiErrorResponse = z.infer<typeof apiErrorResponseSchema>;
 
-const projectNameSchema = z.string().trim().min(1).max(80);
+const projectNameSchema = z
+	.string()
+	.trim()
+	.min(1, "Enter a project name.")
+	.max(80, "Project names can be up to 80 characters.");
 const projectDescriptionSchema = z.string().trim().max(500);
 const identifierSchema = z.string().trim().min(1).max(128);
+
+// Prompt limits. Lengths are counted in Unicode code points, so an emoji or accented letter counts once.
+// Prompts are never truncated: a prompt over the limit is rejected with the message below.
+export const MAX_PROMPT_CHARACTERS = 20_000;
+export const MAX_PLAN_CHARACTERS = 32_000;
+export const PROJECT_TITLE_MAX_CHARACTERS = 60;
+export const PROMPT_TOO_LONG_MESSAGE = `Prompts can be up to ${MAX_PROMPT_CHARACTERS.toLocaleString("en-US")} characters. Shorten the prompt or add the extra details in a follow-up message.`;
+
+export function countCharacters(value: string): number {
+	return [...value].length;
+}
+
+export const promptSchema = z
+	.string()
+	.trim()
+	.min(1, "Describe the app you want to build.")
+	.refine((value) => countCharacters(value) <= MAX_PROMPT_CHARACTERS, PROMPT_TOO_LONG_MESSAGE);
+
+// A short project title taken from the prompt's first line with content. It never depends on the full prompt
+// length, and the prompt itself is stored unchanged.
+export function deriveProjectTitle(prompt: string): string {
+	const firstLine = prompt
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.find((line) => /[\p{L}\p{N}]/u.test(line));
+	const plain = (firstLine ?? "")
+		.replace(/^#{1,6}\s+/, "")
+		.replace(/^(?:[-*+>]|\d+[.)])\s+/, "")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/[*_`~#]+/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!plain) return "New app";
+	const characters = [...plain];
+	if (characters.length <= PROJECT_TITLE_MAX_CHARACTERS) return plain;
+	const cut = characters.slice(0, PROJECT_TITLE_MAX_CHARACTERS - 1).join("");
+	const boundary = cut.lastIndexOf(" ");
+	return `${(boundary > 20 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
+}
 
 export const projectCreateRequestSchema = z
 	.object({
@@ -82,7 +125,7 @@ export const projectMemberResponseSchema = z.object({
 });
 
 export const projectAiRequestSchema = z.object({
-	prompt: z.string().trim().min(1).max(8000),
+	prompt: promptSchema,
 }).strict();
 
 export const projectAiResponseSchema = z.object({
@@ -94,9 +137,9 @@ export const MAX_AI_BATCH_PROMPTS = 10;
 
 export const projectAiBatchRequestSchema = z.object({
 	prompts: z
-		.array(z.string().trim().min(1).max(8000))
-		.min(1)
-		.max(MAX_AI_BATCH_PROMPTS),
+		.array(promptSchema)
+		.min(1, "Add at least one prompt.")
+		.max(MAX_AI_BATCH_PROMPTS, `A batch can have up to ${MAX_AI_BATCH_PROMPTS} prompts.`),
 }).strict();
 
 export const projectAiBatchItemSchema = z.discriminatedUnion("status", [
@@ -169,7 +212,8 @@ export const buildStepSchema = z.object({
 
 // What one build did: the user's request, each step the generator took, and its final summary.
 export const buildRecordSchema = z.object({
-	prompt: z.string().max(4000),
+	// The stored request is the trimmed prompt, so it is within the prompt limit. UTF-16 length is at most twice the code point count.
+	prompt: z.string().max(MAX_PROMPT_CHARACTERS * 2),
 	summary: z.string().max(4000),
 	steps: z.array(buildStepSchema).max(600),
 });
@@ -232,18 +276,24 @@ export const imageAttachmentSchema = z.object({
 
 export const structuredGenerateRequestSchema = z
 	.object({
-		prompt: z.string().trim().min(1).max(8000),
+		prompt: promptSchema,
 		templateId: z
 			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "hono-api"])
 			.default("auto"),
-		plan: z.string().trim().min(1).max(4000).optional(),
-		images: z.array(imageAttachmentSchema).max(4).optional(),
+		// The approved plan comes from the planner, so it may be longer than a typed prompt.
+		plan: z
+			.string()
+			.trim()
+			.min(1, "The approved plan is empty.")
+			.refine((value) => countCharacters(value) <= MAX_PLAN_CHARACTERS, "The approved plan is too long.")
+			.optional(),
+		images: z.array(imageAttachmentSchema).max(4, "Attach up to 4 images.").optional(),
 	})
 	.strict();
 
 export const projectPlanRequestSchema = z
 	.object({
-		prompt: z.string().trim().min(1).max(8000),
+		prompt: promptSchema,
 	})
 	.strict();
 

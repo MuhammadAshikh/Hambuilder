@@ -25,13 +25,14 @@ describe("build recorder", () => {
 		]);
 	});
 
-	it("caps the stored steps and clips long text", () => {
-		const build = createBuildRecorder("x".repeat(5000));
+	it("caps the stored steps and the model summary, but keeps the whole prompt", () => {
+		const prompt = "x".repeat(20_000);
+		const build = createBuildRecorder(prompt);
 		for (let i = 0; i < 600; i++) build.file(`src/f${i}.ts`, "create");
 		const record = build.finish("y".repeat(5000), []);
 
 		expect(record.steps).toHaveLength(500);
-		expect(record.prompt).toHaveLength(4000);
+		expect(record.prompt).toBe(prompt);
 		expect(record.summary).toHaveLength(4000);
 	});
 });

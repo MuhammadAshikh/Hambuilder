@@ -19,6 +19,7 @@ import {
 	X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import { PromptLengthHint, promptLengthOver } from "./prompt-length-hint";
 import { customDomainSchema, type BuildStep, type ProjectDatabaseAskResult, type ProjectResponse } from "@hambuilder/shared-types";
 import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
 import {
@@ -685,6 +686,8 @@ export function BuilderStudio({
 	function run() {
 		const trimmed = input.trim();
 		if (!trimmed && (chatMode === "ask" || chatImages.length === 0)) return;
+		// An over-limit prompt is not sent and is not cut down; the user shortens it.
+		if (chatMode === "build" && promptLengthOver(trimmed)) return;
 		if (chatMode === "ask") {
 			if (!askMutation.isPending) askMutation.mutate(trimmed);
 			return;
@@ -1649,11 +1652,13 @@ export function BuilderStudio({
 								className="block w-full resize-none bg-transparent text-xs leading-5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
 							<div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
+								<PromptLengthHint value={chatMode === "build" ? input : ""} />
 								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"} · paste screenshots to attach</span>
 								<button
 									type="button"
 									disabled={
 										(chatMode === "ask" ? !input.trim() : !input.trim() && chatImages.length === 0) ||
+										(chatMode === "build" && promptLengthOver(input)) ||
 										(chatMode === "ask" ? askMutation.isPending : generate.isPending)
 									}
 									onClick={run}

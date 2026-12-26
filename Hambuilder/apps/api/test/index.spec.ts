@@ -9,6 +9,7 @@ import {
 	normalizeProjectPath,
 } from "@hambuilder/virtual-fs";
 import { sendAuthEmail } from "../src/auth/email";
+import { PROMPT_TOO_LONG_MESSAGE, MAX_PROMPT_CHARACTERS } from "@hambuilder/shared-types";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -326,11 +327,63 @@ describe("API", () => {
 
 		expect(response.status).toBe(400);
 		await expect(response.json()).resolves.toEqual({
-			error: "Invalid request body.",
+			error: "name: Enter a project name.",
 		});
 	});
 
-	it("enforces project-member roles and organization membership", async () => {
+	it("explains prompt, body, and JSON problems with the field that failed", async () => {
+			const owner = await createAuthenticatedUser();
+			const jsonHeaders = {
+				"Content-Type": "application/json",
+				Origin: APP_ORIGIN,
+				Cookie: owner.cookie,
+			};
+			const created = await SELF.fetch(`${API_ORIGIN}/api/projects`, {
+				method: "POST",
+				headers: jsonHeaders,
+				body: JSON.stringify({ organizationId: owner.organizationId, name: "Prompt checks" }),
+			});
+			expect(created.status).toBe(201);
+			const { id: projectId } = (await created.json()) as { id: string };
+			const post = (path: string, body: string) =>
+				SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}${path}`, {
+					method: "POST",
+					headers: jsonHeaders,
+					body,
+				});
+			// Without ANTHROPIC_API_KEY, a request that passes validation stops at the configuration check.
+			const longPrompt = "🙂".repeat(MAX_PROMPT_CHARACTERS);
+			const accepted = await post("/ai", JSON.stringify({ prompt: longPrompt }));
+			expect(accepted.status).toBe(503);
+
+			const tooLong = await post("/ai", JSON.stringify({ prompt: `${longPrompt}🙂` }));
+			expect(tooLong.status).toBe(400);
+			await expect(tooLong.json()).resolves.toEqual({ error: `prompt: ${PROMPT_TOO_LONG_MESSAGE}` });
+
+			const batch = await post("/ai/batch", JSON.stringify({ prompts: ["short", "x".repeat(MAX_PROMPT_CHARACTERS + 1)] }));
+			expect(batch.status).toBe(400);
+			await expect(batch.json()).resolves.toEqual({ error: `prompts[1]: ${PROMPT_TOO_LONG_MESSAGE}` });
+
+			// Ten long emoji prompts are about 800 KB of UTF-8, which fits the batch limit but not the default one.
+			const fullBatch = await post("/ai/batch", JSON.stringify({ prompts: Array(10).fill(longPrompt) }));
+			expect(fullBatch.status).toBe(503);
+
+			const malformed = await post("/ai", "{not json");
+			expect(malformed.status).toBe(400);
+			await expect(malformed.json()).resolves.toEqual({ error: "Malformed JSON in request body." });
+
+			const unknownField = await post("/generate/stream", JSON.stringify({ prompt: "Build a page", extra: true }));
+			expect(unknownField.status).toBe(400);
+			await expect(unknownField.json()).resolves.toEqual({ error: "Unrecognized field: extra." });
+
+			const oversized = await post("/ai", JSON.stringify({ prompt: "x".repeat(600 * 1024) }));
+			expect(oversized.status).toBe(413);
+			await expect(oversized.json()).resolves.toEqual({
+				error: "This request is too large. Send less than 512 KB.",
+			});
+		});
+
+		it("enforces project-member roles and organization membership", async () => {
 		const owner = await createAuthenticatedUser();
 		const viewer = await createAuthenticatedUser();
 		const editor = await createAuthenticatedUser();
@@ -392,7 +445,7 @@ describe("API", () => {
 		expect((await aiRequest(viewer.cookie, "hello")).status).toBe(403);
 		expect((await aiRequest(owner.cookie, "hello", "https://attacker.example")).status).toBe(403);
 		expect((await aiRequest(owner.cookie, " ")).status).toBe(400);
-		expect((await aiRequest(owner.cookie, "x".repeat(8001))).status).toBe(400);
+		expect((await aiRequest(owner.cookie, "x".repeat(MAX_PROMPT_CHARACTERS + 1))).status).toBe(400);
 		const aiResponse = await aiRequest(editor.cookie, "Build a page");
 		expect(aiResponse.status).toBe(503);
 		await expect(aiResponse.json()).resolves.toEqual({

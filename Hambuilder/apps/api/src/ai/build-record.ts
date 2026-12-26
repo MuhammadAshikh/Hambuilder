@@ -21,7 +21,8 @@ export function createBuildRecorder(prompt: string) {
 		},
 		finish(summary: string, deletedPaths: string[]): BuildRecord {
 			for (const path of deletedPaths) push({ action: "deleted", path });
-			return { prompt: prompt.slice(0, 4000), summary: summary.slice(0, 4000), steps };
+			// The prompt is stored whole: it was validated against the prompt limit before the build started.
+				return { prompt, summary: summary.slice(0, 4000), steps };
 		},
 	};
 }

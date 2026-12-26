@@ -4,9 +4,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
 import { LandingHeader } from "./components/landing-hero";
+import { PromptLengthHint, promptLengthOver } from "./components/prompt-length-hint";
 import { Button } from "./components/ui/button";
 import { WorkspaceSetup } from "./components/workspace-setup";
 import { createProject, getSession, listOrganizations, listProjects, signOut } from "./lib/api";
+import { deriveProjectTitle, PROMPT_TOO_LONG_MESSAGE } from "@hambuilder/shared-types";
 
 const QUICK_TEMPLATES = [
 	{
@@ -105,9 +107,11 @@ function App() {
 
 	const quickStartProject = useMutation({
 		mutationFn: async (promptText: string) => {
+			// Checked before the project is created, so a rejected prompt does not leave an empty project behind.
+			if (promptLengthOver(promptText)) throw new Error(PROMPT_TOO_LONG_MESSAGE);
 			const created = await createProject({
 				organizationId,
-				name: promptText.slice(0, 60).trim() || "New app",
+				name: deriveProjectTitle(promptText),
 				description: "Created from Askanz prompt studio",
 			});
 			await queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -133,7 +137,7 @@ function App() {
 
 	useEffect(() => {
 		const prompt = heroPrompt.trim();
-		if (!buildAfterAuth.current || !organizationId || !prompt) return;
+		if (!buildAfterAuth.current || !organizationId || !prompt || promptLengthOver(prompt)) return;
 		buildAfterAuth.current = false;
 		quickStartProject.mutate(prompt);
 	}, [heroPrompt, organizationId, quickStartProject]);
@@ -188,8 +192,9 @@ function App() {
 								placeholder="Describe an app…"
 								className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
-							<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
-								<Button type="submit" disabled={heroPrompt.trim() === ""}>
+							<div className="flex items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+								<PromptLengthHint value={heroPrompt} />
+								<Button type="submit" disabled={heroPrompt.trim() === "" || promptLengthOver(heroPrompt)}>
 									Generate
 									<ArrowRight size={15} aria-hidden="true" />
 								</Button>
@@ -285,7 +290,7 @@ function App() {
 						className="prompt-chatbox mt-8 rounded-2xl p-3 text-left shadow-2xl"
 						onSubmit={(event) => {
 							event.preventDefault();
-							if (!quickStartProject.isPending && heroPrompt.trim()) {
+							if (!quickStartProject.isPending && heroPrompt.trim() && !promptLengthOver(heroPrompt)) {
 								quickStartProject.mutate(heroPrompt.trim());
 							}
 						}}
@@ -298,10 +303,11 @@ function App() {
 							placeholder="Describe an app…"
 							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
-						<div className="mt-2 flex justify-end border-t border-zinc-800/80 pt-3">
+						<div className="mt-2 flex items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+							<PromptLengthHint value={heroPrompt} />
 							<Button
 								type="submit"
-								disabled={quickStartProject.isPending || heroPrompt.trim() === ""}
+								disabled={quickStartProject.isPending || heroPrompt.trim() === "" || promptLengthOver(heroPrompt)}
 							>
 								{quickStartProject.isPending ? "Starting…" : "Generate"}
 								<ArrowRight size={15} aria-hidden="true" />

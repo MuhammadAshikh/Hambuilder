@@ -3,6 +3,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { and, desc, eq } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { HTTPException } from "hono/http-exception";
 import { createMiddleware } from "hono/factory";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
@@ -172,13 +173,35 @@ app.use("/api/*", async (context, next) => {
 	await next();
 });
 
+// Each limit returns a JSON error that says what to change, instead of a plain-text 413.
+function requestBodyLimit(maxBytes: number, message: string) {
+	return bodyLimit({
+		maxSize: maxBytes,
+		onError: (context) => context.json(apiErrorResponseSchema.parse({ error: message }), 413),
+	});
+}
+
 // Chat screenshots travel as base64 inside the generate request (up to 4 images of 5 MB each),
-// so the generate routes allow a larger body. Every other API route keeps the 512 KB limit.
-const defaultBodyLimit = bodyLimit({ maxSize: 512 * 1024 });
-const generateBodyLimit = bodyLimit({ maxSize: 30 * 1024 * 1024 });
-app.use("/api/*", (context, next) =>
-	(/\/generate(\/stream)?$/.test(context.req.path) ? generateBodyLimit : defaultBodyLimit)(context, next),
+// so the generate routes allow a larger body. A batch of MAX_AI_BATCH_PROMPTS long prompts can reach
+// about 800 KB of UTF-8, so batches get 1 MB. Every other API route keeps the 512 KB limit.
+const defaultBodyLimit = requestBodyLimit(512 * 1024, "This request is too large. Send less than 512 KB.");
+const promptBatchBodyLimit = requestBodyLimit(
+	1024 * 1024,
+	"This batch is too large. Shorten the prompts or send fewer of them.",
 );
+const generateBodyLimit = requestBodyLimit(
+	30 * 1024 * 1024,
+	"This build is too large. Attach fewer or smaller images.",
+);
+app.use("/api/*", (context, next) => {
+	const path = context.req.path;
+	const limit = /\/generate(\/stream)?$/.test(path)
+		? generateBodyLimit
+		: /\/ai\/batch(-jobs)?$/.test(path)
+			? promptBatchBodyLimit
+			: defaultBodyLimit;
+	return limit(context, next);
+});
 
 app.get("/api/health", (context) => {
 	const response = healthResponseSchema.parse({
@@ -276,9 +299,26 @@ function projectPayload(row: typeof project.$inferSelect) {
 	});
 }
 
-function invalidBodyResponse(context: Context) {
+// Names the first field that failed and why, e.g. "prompts[2]: Describe the app you want to build."
+type ValidationIssue = { code: string; message: string; path: ReadonlyArray<PropertyKey>; keys?: string[] };
+
+function describeInvalidBody(error: { issues: ReadonlyArray<ValidationIssue> } | undefined): string {
+	const issue = error?.issues[0];
+	if (!issue) return "Invalid request body.";
+	if (issue.code === "unrecognized_keys") {
+		const keys = issue.keys ?? [];
+		return `Unrecognized field${keys.length > 1 ? "s" : ""}: ${keys.join(", ")}.`;
+	}
+	let field = "";
+	for (const part of issue.path) {
+		field += typeof part === "number" ? `[${part}]` : field ? `.${String(part)}` : String(part);
+	}
+	return field ? `${field}: ${issue.message}` : issue.message;
+}
+
+function invalidBodyResponse(context: Context, error?: { issues: ReadonlyArray<ValidationIssue> }) {
 	return context.json(
-		apiErrorResponseSchema.parse({ error: "Invalid request body." }),
+		apiErrorResponseSchema.parse({ error: describeInvalidBody(error) }),
 		400,
 	);
 }
@@ -308,7 +348,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectCreateRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const userId = context.get("userId");
@@ -415,7 +455,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectAiRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const denied = await editorAccessError(context, context.req.param("projectId"));
@@ -492,7 +532,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectAiBatchRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const denied = await editorAccessError(context, context.req.param("projectId"));
@@ -517,7 +557,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectAiBatchRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -631,7 +671,7 @@ app.patch(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectUpdateRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const userId = context.get("userId");
@@ -695,7 +735,7 @@ app.put(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectMemberRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const userId = context.get("userId");
@@ -1048,7 +1088,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", commitRevisionRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1169,7 +1209,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", restoreVersionRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1453,7 +1493,7 @@ async function runProjectGeneration(
 }
 
 const generateRequestValidator = zValidator("json", structuredGenerateRequestSchema, (result, context) =>
-	result.success ? undefined : invalidBodyResponse(context),
+	result.success ? undefined : invalidBodyResponse(context, result.error),
 );
 
 app.post(
@@ -1547,7 +1587,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectPlanRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1581,7 +1621,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", dependencySyncRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1627,7 +1667,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", deploymentCreateRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1689,7 +1729,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", deploymentRollbackRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -1865,7 +1905,7 @@ app.put(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", projectSecretUpsertSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -2341,7 +2381,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", databaseBackupRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -2386,7 +2426,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", databaseRestoreRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -2431,7 +2471,7 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	zValidator("json", sandboxBuildRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context),
+		result.success ? undefined : invalidBodyResponse(context, result.error),
 	),
 	async (context) => {
 		const projectId = context.req.param("projectId");
@@ -2509,6 +2549,11 @@ app.notFound((context) =>
 );
 
 app.onError((error, context) => {
+	// Client errors thrown by Hono, such as a malformed JSON body, keep their 4xx status and message.
+	if (error instanceof HTTPException && error.status >= 400 && error.status < 500) {
+		const message = error.message.trim() || "Invalid request";
+		return context.json(apiErrorResponseSchema.parse({ error: message.endsWith(".") ? message : `${message}.` }), error.status);
+	}
 	console.error(
 		JSON.stringify({
 			event: "api_request_failed",
