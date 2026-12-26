@@ -2,6 +2,7 @@ import {
 	type BuildRecord,
 	type CheckpointType,
 	buildRecordSchema,
+	isSourceFilePath,
 	type ProjectFileMeta,
 	type ProjectVersion,
 } from "@hambuilder/shared-types";
@@ -25,6 +26,54 @@ export function chunkRows<T>(rows: T[], size: number): T[][] {
 	const chunks: T[][] = [];
 	for (let i = 0; i < rows.length; i += size) chunks.push(rows.slice(i, i + size));
 	return chunks;
+}
+
+// The head moved since the caller read it (another tab or a parallel save). The caller should reload and retry.
+export class RevisionConflictError extends Error {
+	constructor(message = "The project changed in another session. Reload it, then save again.") {
+		super(message);
+		this.name = "RevisionConflictError";
+	}
+}
+
+// True when a D1 write failed on a unique index (drizzle wraps the driver error, so the cause chain is checked).
+export function isUniqueViolation(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 4 && current; depth++) {
+		if (current instanceof Error && /UNIQUE constraint failed/i.test(current.message)) return true;
+		current = (current as { cause?: unknown }).cause;
+	}
+	return false;
+}
+
+// Removes a version that lost a race, with its file rows, so it never appears in history.
+async function discardVersion(db: Database, projectId: string, versionId: string): Promise<void> {
+	await db.delete(projectFile).where(and(eq(projectFile.projectId, projectId), eq(projectFile.versionId, versionId)));
+	await db.delete(projectVersion).where(and(eq(projectVersion.projectId, projectId), eq(projectVersion.id, versionId)));
+}
+
+// Text of a revision's source and manifest files, for checks that need the whole project (such as dependency sync).
+// Binary assets are not read.
+export async function readRevisionSourceFiles(
+	db: Database,
+	bucket: R2Bucket,
+	projectId: string,
+	versionId: string | null,
+): Promise<Map<string, string>> {
+	const texts = new Map<string, string>();
+	if (!versionId) return texts;
+	const rows = await db
+		.select()
+		.from(projectFile)
+		.where(and(eq(projectFile.projectId, projectId), eq(projectFile.versionId, versionId)));
+	const wanted = rows.filter((row) => isSourceFilePath(row.path) || row.path === "package.json");
+	await Promise.all(
+		wanted.map(async (row) => {
+			const object = await bucket.get(row.blobR2Key);
+			if (object) texts.set(row.path, await object.text());
+		}),
+	);
+	return texts;
 }
 
 export class VersionNotFoundError extends Error {
@@ -146,6 +195,9 @@ export async function commitRevision(
 		upsertFiles: { path: string; content: string }[];
 		build?: BuildRecord | null;
 		deletePaths: string[];
+		// The version the caller built this revision on. The commit fails with RevisionConflictError if the project
+		// has moved on since. Omit it to commit on top of whatever the head is.
+		expectedVersionId?: string | null;
 	},
 ): Promise<{ version: ProjectVersion; deduplicatedCount: number }> {
 	const head = await getCurrentHead(db, input.projectId);
@@ -158,6 +210,9 @@ export async function commitRevision(
 
 	const nextRevision = (latestRev?.revisionNumber ?? 0) + 1;
 	const parentVersionId = head?.currentVersionId ?? null;
+	if (input.expectedVersionId !== undefined && input.expectedVersionId !== parentVersionId) {
+		throw new RevisionConflictError();
+	}
 
 	const fileMap = new Map<
 		string,
@@ -245,21 +300,27 @@ export async function commitRevision(
 		customMetadata: { orgId: input.orgId, projectId: input.projectId, versionId, manifestHash },
 	});
 
-	await db.insert(projectVersion).values({
-		id: versionId,
-		projectId: input.projectId,
-		parentVersionId,
-		revisionNumber: nextRevision,
-		checkpointType: input.checkpointType,
-		message: input.message,
-		manifestHash,
-		manifestR2Key,
-		fileCount: entries.length,
-		totalBytes,
-		buildJson: input.build ? JSON.stringify(input.build) : null,
-		createdBy: input.userId,
-		createdAt: now,
-	});
+	// Two saves from the same base both pick the next revision number; the unique index lets only one of them in.
+	try {
+		await db.insert(projectVersion).values({
+			id: versionId,
+			projectId: input.projectId,
+			parentVersionId,
+			revisionNumber: nextRevision,
+			checkpointType: input.checkpointType,
+			message: input.message,
+			manifestHash,
+			manifestR2Key,
+			fileCount: entries.length,
+			totalBytes,
+			buildJson: input.build ? JSON.stringify(input.build) : null,
+			createdBy: input.userId,
+			createdAt: now,
+		});
+	} catch (error) {
+		if (isUniqueViolation(error)) throw new RevisionConflictError();
+		throw error;
+	}
 
 	if (entries.length > 0) {
 		// D1 allows 100 bound parameters per statement and each file row binds 8, so insert in chunks.
@@ -279,25 +340,44 @@ export async function commitRevision(
 		}
 	}
 
-	if (head) {
-		await db
-			.update(projectHead)
-			.set({
-				currentVersionId: versionId,
-				undoVersionId: head.currentVersionId,
-				redoVersionId: null,
-				updatedAt: now,
-			})
-			.where(eq(projectHead.projectId, input.projectId));
-	} else {
-		await db.insert(projectHead).values({
-			projectId: input.projectId,
-			currentVersionId: versionId,
-			undoVersionId: null,
-			redoVersionId: null,
-			updatedAt: now,
-		});
-	}
+		// The head moves only if nobody else moved it since this commit read it. A lost race removes the new version,
+		// so history never shows a revision that the project does not point at.
+		let advanced = true;
+		try {
+			if (head) {
+				const moved = await db
+					.update(projectHead)
+					.set({
+						currentVersionId: versionId,
+						undoVersionId: head.currentVersionId,
+						redoVersionId: null,
+						updatedAt: now,
+					})
+					.where(
+						and(
+							eq(projectHead.projectId, input.projectId),
+							eq(projectHead.currentVersionId, head.currentVersionId ?? ""),
+						),
+					)
+					.returning({ projectId: projectHead.projectId });
+				advanced = moved.length === 1;
+			} else {
+				await db.insert(projectHead).values({
+					projectId: input.projectId,
+					currentVersionId: versionId,
+					undoVersionId: null,
+					redoVersionId: null,
+					updatedAt: now,
+				});
+			}
+		} catch (error) {
+			if (!isUniqueViolation(error)) throw error;
+			advanced = false;
+		}
+		if (!advanced) {
+			await discardVersion(db, input.projectId, versionId);
+			throw new RevisionConflictError();
+		}
 
 	return {
 		version: {

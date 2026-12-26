@@ -199,6 +199,14 @@ export const commitRevisionRequestSchema = z
 		checkpointType: checkpointTypeSchema.default("manual"),
 		upsertFiles: z.array(projectFileInputSchema).max(100).default([]),
 		deletePaths: z.array(z.string().min(1).max(1024)).max(100).default([]),
+		// The version the edit was made on. Omitted by older clients; null means the project had no version yet.
+		expectedVersionId: identifierSchema.nullable().optional(),
+	})
+	.strict();
+
+export const dependencySyncRequestSchema = z
+	.object({
+		files: z.array(projectFileInputSchema).max(100),
 	})
 	.strict();
 

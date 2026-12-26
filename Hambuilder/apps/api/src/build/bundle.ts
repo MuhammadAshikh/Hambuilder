@@ -12,6 +12,7 @@ import {
 	resolveDependencyVersions,
 } from "@hambuilder/shared-types";
 import { BuildFailedError } from "./errors";
+import { type MetadataLookup, syncDependencies } from "./dependency-sync";
 import { compileStylesheet, usesTailwind } from "./tailwind";
 
 export { BuildFailedError };
@@ -58,6 +59,9 @@ export type BuildOptions = {
 	moduleCache?: ModuleCache;
 	// The lock from an earlier build of the same project. Package files must still match its hashes.
 	previousLock?: DependencyLock;
+	// Registry metadata used to choose versions for packages the code imports but package.json does not list.
+	// Without it, only the catalog versions can be added.
+	lookupPackage?: MetadataLookup;
 };
 
 export async function sha256Hex(text: string): Promise<string> {
@@ -343,7 +347,17 @@ export async function buildDeployableWorkerWithLock(
 	const sourceFiles = new Map(files.map((file) => [normalizePath(file.path), file.content]));
 	let resolved: Map<string, ResolvedDependency>;
 	try {
+		// Declares packages the code imports but package.json does not list, so the build and the preview agree.
+		const synced = await syncDependencies(
+			[...sourceFiles].map(([path, content]) => ({ path, content })),
+			{ lookup: options.lookupPackage },
+		);
+		if (synced.changed && synced.packageJson !== null) sourceFiles.set("package.json", synced.packageJson);
 		resolved = resolveDependencyVersions(manifestDependencies(sourceFiles));
+		// Catalog versions stay recorded as catalog in the lock, even though package.json now declares them.
+		for (const added of synced.added) {
+			if (added.source === "catalog") resolved.set(added.name, { version: added.version, source: "catalog" });
+		}
 	} catch (error) {
 		if (error instanceof DependencyError) throw new BuildFailedError(error.message);
 		throw error;

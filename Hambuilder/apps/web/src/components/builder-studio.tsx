@@ -24,6 +24,7 @@ import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
 import {
 	ApiError,
 	commitProjectRevision,
+	syncProjectDependencies,
 	createProjectDatabaseRow,
 	deleteProjectDatabaseRow,
 	deployProject,
@@ -566,6 +567,8 @@ export function BuilderStudio({
 				? prev
 				: (map["src/App.tsx"] ? "src/App.tsx" : Object.keys(map)[0] ?? ""),
 		);
+		// Packages the code imports but package.json does not list are declared before the preview loads.
+		void repairDependencies(map, `load:${currentVersionId ?? ""}`);
 	}, [bundleQuery.data]);
 
 	const generate = useMutation({
@@ -633,10 +636,26 @@ export function BuilderStudio({
 			return commitProjectRevision(projectId, {
 				message: `Edit ${upsertFiles.map((f) => f.path).join(", ")}`,
 				upsertFiles,
-			});
+				expectedVersionId: currentVersionId,
+			}).then((result) => ({ result, saved: upsertFiles }));
 		},
-		onSuccess: async () => {
-			setDirtyPaths(new Set());
+		onSuccess: async ({ result, saved }) => {
+			// Only the saved contents leave the unsaved list; an edit made while the save was running stays unsaved.
+			const savedContent = new Map(saved.map((file) => [file.path, file.content]));
+			const serverManifest = result.packageJson;
+			if (serverManifest !== null) {
+				// The server added the packages the saved code imports. The draft takes that package.json, and it is saved.
+				savedContent.set("package.json", serverManifest);
+				setDraftFiles((current) => ({ ...current, "package.json": serverManifest }));
+			}
+			setDirtyPaths((current) => {
+				const next = new Set(current);
+				for (const [path, content] of savedContent) {
+					if (path === "package.json" && serverManifest !== null) next.delete(path);
+					else if ((draftFilesRef.current[path] ?? "") === content) next.delete(path);
+				}
+				return next;
+			});
 			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
 		},
 	});
@@ -702,7 +721,44 @@ export function BuilderStudio({
 		}
 	}, [autoRun, initialPrompt, projectId, generate]);
 
+	// Dependency repairs already tried in this session, keyed by project and reason, so a repair never loops.
+	const dependencyRepairKeys = useRef(new Set<string>());
+	const draftFilesRef = useRef(draftFiles);
+	draftFilesRef.current = draftFiles;
+	// Declares the packages the files import but package.json omits. The fix goes into the draft as an unsaved
+	// package.json change; the preview reloads from the draft, and the next save keeps it.
+	async function repairDependencies(files: Record<string, string>, reason: string) {
+		const key = `${projectId}:${reason}`;
+		if (dependencyRepairKeys.current.has(key)) return;
+		dependencyRepairKeys.current.add(key);
+		try {
+			const result = await syncProjectDependencies(
+				projectId,
+				Object.entries(files).map(([path, content]) => ({ path, content })),
+			);
+			const manifest = result.upsertFiles.find((file) => file.path === "package.json");
+			if (!result.changed || !manifest) return;
+			setDraftFiles((current) => ({ ...current, [manifest.path]: manifest.content }));
+			setDirtyPaths((current) => new Set(current).add(manifest.path));
+		} catch {
+			// The preview keeps showing its error; the user can still edit package.json by hand.
+		}
+	}
+
 	const previewFrameRef = useRef<HTMLIFrameElement>(null);
+	useEffect(() => {
+		function handlePreviewError(event: MessageEvent) {
+			const frame = previewFrameRef.current;
+			const data = event.data as { type?: unknown; message?: unknown } | null;
+			if (!frame || event.source !== frame.contentWindow || data?.type !== "hambuilder-preview-error") return;
+			if (typeof data.message !== "string" || !/is not listed in package\.json with an exact version/.test(data.message)) return;
+			void repairDependencies(draftFilesRef.current, `error:${data.message}`);
+		}
+		window.addEventListener("message", handlePreviewError);
+		return () => window.removeEventListener("message", handlePreviewError);
+		// repairDependencies only reads refs and stable setters, so it is safe to keep from the first render.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [projectId]);
 	useEffect(() => {
 		async function handlePreviewApiRequest(event: MessageEvent) {
 			const frame = previewFrameRef.current;
@@ -876,6 +932,11 @@ export function BuilderStudio({
 							<Save size={13} aria-hidden="true" />
 							<span>{saveEdits.isPending ? "Saving…" : "Save"}</span>
 						</button>
+					)}
+					{saveEdits.isError && (
+						<span role="alert" className="max-w-[260px] truncate text-[11px] text-red-400" title={saveEdits.error.message}>
+							{saveEdits.error.message}
+						</span>
 					)}
 
 					<button

@@ -137,6 +137,19 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 		return URL.createObjectURL(new Blob([code], { type }));
 	}
 
+	// Replaces the router with a memory router: the iframe has no URL to route on.
+	function routerShimUrl(name: string): string {
+		const url = cdnUrl(name);
+		return blobUrl(
+			[
+				`export * from ${JSON.stringify(url)};`,
+				`import { MemoryRouter, createMemoryRouter } from ${JSON.stringify(url)};`,
+				"export { MemoryRouter as BrowserRouter, MemoryRouter as HashRouter };",
+				"export { createMemoryRouter as createBrowserRouter, createMemoryRouter as createHashRouter };",
+			].join("\n"),
+		);
+	}
+
 	function rewriteSpecifier(spec: string, importer: string, pending: string[]): string {
 		if (isLocal(spec)) {
 			const resolved = resolveLocal(spec, importer);
@@ -151,7 +164,12 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 			imports[spec] = `${CDN}${spec.replace(name, `${name}@${reactVersion}`)}?external=react,react-dom`;
 			return spec;
 		}
-		if (ROUTER_PACKAGES.includes(spec)) return SHIM_PREFIX + spec;
+		if (ROUTER_PACKAGES.includes(spec)) {
+			// The shim is made only for the router the app imports. A project that pins react-router-dom alone must
+			// not need a react-router pin just because the other name exists.
+			imports[SHIM_PREFIX + spec] ??= routerShimUrl(spec);
+			return SHIM_PREFIX + spec;
+		}
 		return cdnUrl(spec);
 	}
 
@@ -256,18 +274,6 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 	} catch (error) {
 		showError(error instanceof Error ? error.message : String(error));
 		return;
-	}
-
-	for (const name of ROUTER_PACKAGES) {
-		const url = cdnUrl(name);
-		imports[SHIM_PREFIX + name] = blobUrl(
-			[
-				`export * from ${JSON.stringify(url)};`,
-				`import { MemoryRouter, createMemoryRouter } from ${JSON.stringify(url)};`,
-				"export { MemoryRouter as BrowserRouter, MemoryRouter as HashRouter };",
-				"export { createMemoryRouter as createBrowserRouter, createMemoryRouter as createHashRouter };",
-			].join("\n"),
-		);
 	}
 
 	const importMap = document.createElement("script");

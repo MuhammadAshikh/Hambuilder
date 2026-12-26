@@ -301,6 +301,8 @@ window.__hbShowError = function (message) {
   pre.style.cssText = "color:#f87171;background:#111;padding:16px;margin:0;white-space:pre-wrap;font:13px/1.5 monospace;min-height:100vh";
   pre.textContent = "Preview error: " + message;
   root.replaceChildren(pre);
+  // Lets the builder repair a missing package declaration and reload the preview.
+  window.parent.postMessage({ type: "hambuilder-preview-error", message: String(message) }, "*");
 };
 window.addEventListener("error", function (event) {
   window.__hbShowError(event.message || "Unknown error");

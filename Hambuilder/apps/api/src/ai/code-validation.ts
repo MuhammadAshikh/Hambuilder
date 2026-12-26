@@ -1,4 +1,5 @@
 import { parse, type ParserPlugin } from "@babel/parser";
+import { importSpecifiersOf, isSourceFilePath, packageNameOfSpecifier } from "@hambuilder/shared-types";
 
 // Parses generated source files so syntax errors are caught before a revision is saved.
 export function findSyntaxErrors(files: { path: string; content: string }[]): string[] {
@@ -23,11 +24,8 @@ function syntaxPluginsFor(path: string): ParserPlugin[] | null {
 	return null;
 }
 
-const SOURCE_PATTERN = /\.(tsx?|jsx?|mjs)$/;
 const RESOLVE_EXTENSIONS = [".tsx", ".ts", ".jsx", ".js", ".mjs", ".css", ".json"];
 const RESOLVE_INDEX_FILES = ["index.tsx", "index.ts", "index.jsx", "index.js"];
-const IMPORT_SPECIFIER_PATTERN =
-	/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']([^"'\n]+)["']/g;
 
 function directoryOf(path: string): string {
 	const index = path.lastIndexOf("/");
@@ -42,14 +40,6 @@ function normalizePath(path: string): string {
 		else out.push(segment);
 	}
 	return out.join("/");
-}
-
-// Package name for a bare import such as "react-router-dom/x" or "@scope/pkg". Null for relative and alias paths.
-export function packageNameOfSpecifier(specifier: string): string | null {
-	if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("@/")) return null;
-	if (specifier.startsWith("node:")) return null;
-	const parts = specifier.split("/");
-	return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
 }
 
 // Names declared in a package.json's dependencies and devDependencies, or null when there is no package.json.
@@ -70,13 +60,14 @@ export function findImportProblems(
 	knownPaths: ReadonlySet<string>,
 	declaredPackages: ReadonlySet<string> | null,
 ): string[] {
-	if (!SOURCE_PATTERN.test(file.path)) return [];
+	if (!isSourceFilePath(file.path)) return [];
 	const problems: string[] = [];
 	const seen = new Set<string>();
-	for (const match of file.content.matchAll(IMPORT_SPECIFIER_PATTERN)) {
-		const specifier = match[1];
-		if (seen.has(specifier)) continue;
-		seen.add(specifier);
+	for (const { specifier, typeOnly } of importSpecifiersOf(file.content)) {
+		// A type-only import and a run-time import of the same specifier are checked separately.
+		const key = `${typeOnly ? "type" : "value"}:${specifier}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
 		if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("@/")) {
 			const base = specifier.startsWith("@/")
 				? normalizePath(`src/${specifier.slice(2)}`)
@@ -91,7 +82,8 @@ export function findImportProblems(
 			}
 			continue;
 		}
-		const name = packageNameOfSpecifier(specifier);
+		// Type-only imports are erased at compile time, so they never need a package at run time.
+		const name = typeOnly ? null : packageNameOfSpecifier(specifier);
 		if (name && declaredPackages && !declaredPackages.has(name)) {
 			problems.push(`${file.path}: "${name}" is imported but not listed in package.json dependencies.`);
 		}

@@ -12,6 +12,8 @@ import {
 	type GenerationMode,
 	type ImageInput,
 } from "./anthropic";
+import { DependencyError, importSpecifiersOf } from "@hambuilder/shared-types";
+import { syncDependencies, type MetadataLookup } from "../build/dependency-sync";
 import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
 
 // Parallel generation: one planning call decides the file set, then every file is written by its own
@@ -88,6 +90,8 @@ type GenerationInput = {
 	mode?: GenerationMode;
 	// Screenshots or mockups the user attached to the request.
 	images?: ImageInput[];
+	// Registry metadata for choosing versions of packages the generated code imports.
+	lookupPackage?: MetadataLookup;
 	// Returns the current content of an existing project file, or null when it is unavailable.
 	readExisting: (path: string) => Promise<string | null>;
 	signal?: AbortSignal;
@@ -331,6 +335,31 @@ async function generateFile(apiKey: string, input: GenerationInput, plan: AppPla
 	return { path: file.path, content };
 }
 
+// Declares the packages the generated code imports but package.json does not list, before the import check, so
+// a missing declaration never costs a model repair call. A failure keeps package.json as generated; the import
+// check and the preview then report the problem.
+async function syncGeneratedDependencies(
+	input: GenerationInput,
+	files: { path: string; content: string }[],
+): Promise<{ path: string; content: string }[]> {
+	const sources = files.filter((file) => file.path !== "package.json");
+	const packageJson = files.find((file) => file.path === "package.json")?.content ?? (await input.readExisting("package.json"));
+	const considered = packageJson === null || packageJson === undefined ? sources : [...sources, { path: "package.json", content: packageJson }];
+	try {
+		const synced = await syncDependencies(considered, { lookup: input.lookupPackage });
+		if (!synced.changed || synced.packageJson === null) return files;
+		input.onActivity?.({
+			kind: "plan",
+			message: `Added ${synced.added.map((dependency) => `${dependency.name}@${dependency.version}`).join(", ")} to package.json.`,
+		});
+		return [...sources, { path: "package.json", content: synced.packageJson }];
+	} catch (error) {
+		if (!(error instanceof DependencyError)) throw error;
+		console.warn(JSON.stringify({ event: "app_dependency_sync_failed", code: error.code, message: error.message.slice(0, 300) }));
+		return files;
+	}
+}
+
 // Checks imports across the finished project and repairs each file that has a broken one. A file is
 // repaired once; problems that remain are logged and left for the preview to show, so the build still saves.
 async function repairImportProblems(
@@ -376,8 +405,6 @@ async function repairImportProblems(
 	return repaired;
 }
 
-const IMPORT_PATTERN = /(?:import|export)\s[^'"]*?from\s*["']([^"']+)["']|import\s*["']([^"']+)["']/g;
-
 function resolveProjectImport(from: string, spec: string, known: Set<string>): string | null {
 	let base: string;
 	if (spec.startsWith("./") || spec.startsWith("../")) {
@@ -419,8 +446,8 @@ export async function findUnrenderedComponents(
 		reached.add(path);
 		const text = await loadContent(path);
 		if (!text) continue;
-		for (const match of text.matchAll(IMPORT_PATTERN)) {
-			const target = resolveProjectImport(path, match[1] ?? match[2] ?? "", knownPaths);
+		for (const { specifier } of importSpecifiersOf(text)) {
+			const target = resolveProjectImport(path, specifier, knownPaths);
 			if (target && !reached.has(target)) queue.push(target);
 		}
 	}
@@ -530,7 +557,8 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 		});
 		await Promise.all(workers);
 		const generatedFiles = slots.filter((file): file is { path: string; content: string } => file !== undefined);
-		const importChecked = await repairImportProblems(apiKey, input, plan, generatedFiles, deletePaths, controller.signal);
+		const dependencyChecked = await syncGeneratedDependencies(input, generatedFiles);
+		const importChecked = await repairImportProblems(apiKey, input, plan, dependencyChecked, deletePaths, controller.signal);
 		const upsertFiles = await wireUnrenderedComponents(apiKey, input, plan, importChecked, deletePaths, controller.signal);
 		console.info(
 			JSON.stringify({

@@ -10,6 +10,7 @@ import {
 } from "../cloudflare/d1";
 import { ensureProjectBucket } from "../cloudflare/r2";
 import { type DependencyLock, BuildFailedError, buildDeployableWorkerWithLock, type ModuleCache, verifyStoredBuild } from "../build/bundle";
+import { cachedMetadataLookup, fetchPackageMetadata, type MetadataLookup, r2MetadataCache } from "../build/dependency-sync";
 import { r2Keys, r2ModuleCache } from "../storage/r2";
 import { projectDeployment, projectResource } from "../db/schema";
 import { loadSecretBindings } from "../secrets/service";
@@ -112,7 +113,7 @@ async function loadStoredBuild(
 
 export async function compileProjectSource(
 	files: { path: string; content: string }[],
-	options: { moduleCache?: ModuleCache; previousLock?: DependencyLock } = {},
+	options: { moduleCache?: ModuleCache; previousLock?: DependencyLock; lookupPackage?: MetadataLookup } = {},
 ): Promise<{ script: string; lock: DependencyLock }> {
 	try {
 		return await buildDeployableWorkerWithLock(files, options);
@@ -376,6 +377,7 @@ export async function deployProjectVersion(
 			const built = await compileProjectSource(bundle.files, {
 				moduleCache: r2ModuleCache(bucket),
 				previousLock: stored?.lock,
+				lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
 			});
 			plan = { kind: "worker", script: built.script };
 			dependencyLock = built.lock;

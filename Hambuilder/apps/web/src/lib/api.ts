@@ -526,14 +526,31 @@ export async function planProjectApp(projectId: string, prompt: string, signal?:
 	return body.plan;
 }
 
+// Declares the packages the project code imports but package.json does not list. Returns the package.json to
+// apply to the draft; nothing is saved here.
+export async function syncProjectDependencies(
+	projectId: string,
+	files: { path: string; content: string }[],
+): Promise<{ changed: boolean; added: { name: string; version: string }[]; upsertFiles: { path: string; content: string }[] }> {
+	const body = (await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/dependencies/sync`,
+		{ method: "POST", body: JSON.stringify({ files }) },
+		"Could not check the project dependencies.",
+	)) as { changed: boolean; added: { name: string; version: string }[]; upsertFiles: { path: string; content: string }[] };
+	return body;
+}
+
+// Saves a revision. expectedVersionId is the version the edits were made on; the server refuses the save (409) if the
+// project has moved on. packageJson is set when the server changed package.json to match the imports it saved.
 export async function commitProjectRevision(
 	projectId: string,
 	input: {
 		message: string;
 		upsertFiles: { path: string; content: string }[];
 		deletePaths?: string[];
+		expectedVersionId?: string | null;
 	},
-): Promise<ProjectVersion> {
+): Promise<{ version: ProjectVersion; packageJson: string | null; added: { name: string; version: string }[] }> {
 	const body = (await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/versions`,
 		{
@@ -543,11 +560,19 @@ export async function commitProjectRevision(
 				checkpointType: "manual",
 				upsertFiles: input.upsertFiles,
 				deletePaths: input.deletePaths ?? [],
+				...(input.expectedVersionId === undefined ? {} : { expectedVersionId: input.expectedVersionId }),
 			}),
 		},
 		"Could not save revision.",
-	)) as { version: unknown };
-	return projectVersionSchema.parse(body.version);
+	)) as {
+		version: unknown;
+		dependencies?: { added?: { name: string; version: string }[]; packageJson?: string | null };
+	};
+	return {
+		version: projectVersionSchema.parse(body.version),
+		packageJson: body.dependencies?.packageJson ?? null,
+		added: body.dependencies?.added ?? [],
+	};
 }
 
 export async function restoreProjectVersion(

@@ -8,6 +8,8 @@ import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import {
 	apiErrorResponseSchema,
+	DependencyError,
+	dependencySyncRequestSchema,
 	commitRevisionRequestSchema,
 	deploymentCreateRequestSchema,
 	deploymentRollbackRequestSchema,
@@ -67,6 +69,8 @@ import {
 	submitAppCodeBatch,
 } from "./ai/anthropic";
 import { findSyntaxErrors } from "./ai/code-validation";
+import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache, syncDependencies } from "./build/dependency-sync";
+import { syncSavedDependencies } from "./build/revision-dependencies";
 import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
 import { revisionMessage } from "./ai/build-record";
 import { createBuildRecorder } from "./ai/build-record";
@@ -139,6 +143,7 @@ import {
 	diffVersions,
 	exportProjectBundle,
 	getCurrentHead,
+	RevisionConflictError,
 	getFileContent,
 	getVersionFiles,
 	initProjectFromTemplate,
@@ -930,6 +935,12 @@ function requireCloudflareCredentials(env: {
 }
 
 function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) {
+	if (error instanceof RevisionConflictError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 409);
+	}
+	if (error instanceof DependencyError) {
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 422);
+	}
 	if (error instanceof DeploymentBuildError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 422);
 	}
@@ -1053,14 +1064,31 @@ app.post(
 		try {
 			const bucket = requireStorageBucket(context.env.STORAGE);
 			const db = drizzle(context.env.DB);
+			const headVersionId = (await getCurrentHead(db, projectId))?.currentVersionId ?? null;
+			// The save was edited against expectedVersionId. A save from an older version is refused before any work is
+			// done; the commit repeats the check atomically, so a save that races another one still fails.
+			const expectedVersionId = body.expectedVersionId === undefined ? headVersionId : body.expectedVersionId;
+			if (expectedVersionId !== headVersionId) throw new RevisionConflictError();
+			// Keeps package.json in step with the imports of the source being saved. Fails with 422 on a manifest or
+			// import the builder cannot satisfy, rather than saving a revision that cannot build.
+			const synced = await syncSavedDependencies({
+				db,
+				bucket,
+				projectId,
+				baseVersionId: headVersionId,
+				upsertFiles: body.upsertFiles,
+				deletePaths: body.deletePaths,
+				lookup: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
+			});
 			const result = await commitRevision(db, bucket, {
 				orgId: access.project.organizationId,
 				projectId,
 				userId: context.get("userId"),
 				checkpointType: body.checkpointType,
 				message: body.message,
-				upsertFiles: body.upsertFiles,
+				upsertFiles: synced.upsertFiles,
 				deletePaths: body.deletePaths,
+				expectedVersionId,
 			});
 			await recordUsage(db, {
 				organizationId: access.project.organizationId,
@@ -1069,7 +1097,10 @@ app.post(
 				kind: "storage_bytes",
 				quantity: result.version.totalBytes,
 			});
-			return context.json(result, 201);
+			return context.json(
+				{ ...result, dependencies: { added: synced.added, packageJson: synced.packageJson } },
+				201,
+			);
 		} catch (error) {
 			return handleSubsystemError(context, error);
 		}
@@ -1252,6 +1283,7 @@ async function runProjectGeneration(
 			existingPaths = [...new Set([...existingPaths, ...template.files.map((f) => f.path)])];
 		}
 		const generationInput = {
+			lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
 			mode: stack.templateId === "react-vite-tailwind" ? ("frontend" as const) : ("fullstack" as const),
 			images: body.images,
 				protectedPaths,
@@ -1538,6 +1570,44 @@ app.post(
 				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
 			}
 			throw error;
+		}
+	},
+);
+
+// Declares the packages the project code imports but package.json does not list, and checks React peers. Nothing is
+// saved here: the client applies the returned package.json to its draft, and the next save or build keeps it.
+app.post(
+	"/api/projects/:projectId/dependencies/sync",
+	requireSession,
+	requireSameOrigin,
+	zValidator("json", dependencySyncRequestSchema, (result, context) =>
+		result.success ? undefined : invalidBodyResponse(context),
+	),
+	async (context) => {
+		const projectId = context.req.param("projectId");
+		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+		if (!access) {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		}
+		if (access.role !== "owner" && access.role !== "editor") {
+			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+		}
+		const body = context.req.valid("json");
+		const bucket = context.env.STORAGE;
+		try {
+			const synced = await syncDependencies(body.files, {
+				lookup: cachedMetadataLookup(fetchPackageMetadata, bucket ? r2MetadataCache(bucket) : undefined),
+			});
+			return context.json({
+				changed: synced.changed,
+				added: synced.added,
+				upsertFiles: synced.packageJson === null ? [] : [{ path: "package.json", content: synced.packageJson }],
+			});
+		} catch (error) {
+			if (error instanceof DependencyError) {
+				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 422);
+			}
+			return handleSubsystemError(context, error);
 		}
 	},
 );
