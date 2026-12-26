@@ -401,3 +401,124 @@ export const authSchema = {
 	user,
 	verification,
 };
+
+export const generationRun = sqliteTable(
+	"generation_run",
+	{
+		id: text("id").primaryKey(),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		organizationId: text("organization_id")
+			.notNull()
+			.references(() => organization.id, { onDelete: "cascade" }),
+		userId: text("user_id")
+			.notNull()
+			.references(() => user.id, { onDelete: "cascade" }),
+		promptSha256: text("prompt_sha256").notNull(),
+		baseVersionId: text("base_version_id"),
+		mode: text("mode", { enum: ["frontend", "fullstack"] }).notNull(),
+		complexity: text("complexity", { enum: ["simple", "standard", "complex"] }).notNull(),
+		templateId: text("template_id", {
+			enum: ["react-vite-tailwind", "fullstack-cloudflare", "hono-api"],
+		}).notNull(),
+		configJson: text("config_json").notNull(),
+		status: text("status", {
+			enum: ["queued", "running", "paused", "failed", "completed", "cancelled"],
+		}).notNull(),
+		currentStage: text("current_stage").notNull(),
+		failureReason: text("failure_reason"),
+		failedPhase: text("failed_phase"),
+		errorMessage: text("error_message"),
+		inputTokens: integer("input_tokens").notNull().default(0),
+		outputTokens: integer("output_tokens").notNull().default(0),
+		retryCount: integer("retry_count").notNull().default(0),
+		reservedInputTokens: integer("reserved_input_tokens").notNull().default(0),
+		reservedOutputTokens: integer("reserved_output_tokens").notNull().default(0),
+		reservedRetries: integer("reserved_retries").notNull().default(0),
+		splitCount: integer("split_count").notNull().default(0),
+		repairCount: integer("repair_count").notNull().default(0),
+		totalPlannedFiles: integer("total_planned_files").notNull().default(0),
+		completedFiles: integer("completed_files").notNull().default(0),
+		checkpointR2Key: text("checkpoint_r2_key").notNull(),
+		resultVersionId: text("result_version_id"),
+		expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("generation_run_project_id_idx").on(table.projectId, table.createdAt),
+		index("generation_run_status_idx").on(table.projectId, table.status),
+	],
+);
+
+export const generationPhase = sqliteTable(
+	"generation_phase",
+	{
+		id: text("id").primaryKey(),
+		runId: text("run_id")
+			.notNull()
+			.references(() => generationRun.id, { onDelete: "cascade" }),
+		phaseKey: text("phase_key").notNull(),
+		phaseOrder: integer("phase_order").notNull(),
+		status: text("status", {
+			enum: ["pending", "running", "completed", "failed", "split"],
+		}).notNull(),
+		attempt: integer("attempt").notNull().default(0),
+		artifactR2Key: text("artifact_r2_key"),
+		errorReason: text("error_reason"),
+		errorMessage: text("error_message"),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [uniqueIndex("generation_phase_run_key_unique").on(table.runId, table.phaseKey)],
+);
+
+export const generationFile = sqliteTable(
+	"generation_file",
+	{
+		id: text("id").primaryKey(),
+		runId: text("run_id")
+			.notNull()
+			.references(() => generationRun.id, { onDelete: "cascade" }),
+		projectId: text("project_id")
+			.notNull()
+			.references(() => project.id, { onDelete: "cascade" }),
+		path: text("path").notNull(),
+		wave: integer("wave").notNull().default(0),
+		action: text("action", { enum: ["create", "edit", "delete"] }).notNull(),
+		status: text("status", { enum: ["pending", "generating", "completed", "failed"] }).notNull(),
+		sha256: text("sha256"),
+		blobR2Key: text("blob_r2_key"),
+		attempt: integer("attempt").notNull().default(0),
+		errorMessage: text("error_message"),
+		updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [uniqueIndex("generation_file_run_path_unique").on(table.runId, table.path)],
+);
+
+export const projectGenerationLock = sqliteTable("project_generation_lock", {
+	projectId: text("project_id")
+		.primaryKey()
+		.references(() => project.id, { onDelete: "cascade" }),
+	runId: text("run_id").notNull(),
+	fencingToken: integer("fencing_token").notNull().default(1),
+	lockedBy: text("locked_by").notNull(),
+	lockedUntil: integer("locked_until", { mode: "timestamp_ms" }).notNull(),
+	updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const aiBudgetReservation = sqliteTable(
+	"ai_budget_reservation",
+	{
+		id: text("id").primaryKey(),
+		organizationId: text("organization_id").notNull(),
+		projectId: text("project_id").notNull(),
+		reservedTokens: integer("reserved_tokens").notNull(),
+		expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+		createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+	},
+	(table) => [
+		index("ai_budget_reservation_org_idx").on(table.organizationId, table.expiresAt),
+		index("ai_budget_reservation_proj_idx").on(table.projectId, table.expiresAt),
+	],
+);

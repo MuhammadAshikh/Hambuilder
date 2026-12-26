@@ -555,4 +555,111 @@ export const sandboxBuildResponseSchema = z.object({
 });
 
 export type SandboxBuildResponse = z.infer<typeof sandboxBuildResponseSchema>;
+
+export const aiFailureReasonSchema = z.enum([
+	"truncated",
+	"timeout",
+	"network",
+	"http",
+	"rate_limited",
+	"invalid_output",
+	"validation_failed",
+	"budget_exceeded",
+	"conflict",
+	"cancelled",
+	"unknown",
+]);
+
+export type AiFailureReason = z.infer<typeof aiFailureReasonSchema>;
+
+export const generationStageSchema = z.enum([
+	"analyzing_requirements",
+	"planning_architecture",
+	"planning_backend",
+	"planning_files",
+	"generating_files",
+	"validating_dependencies",
+	"checking_integration",
+	"repairing_errors",
+	"saving_app",
+	"completed",
+	"failed",
+	"cancelled",
+]);
+
+export type GenerationStage = z.infer<typeof generationStageSchema>;
+
+export const generationRunStatusSchema = z.enum([
+	"queued",
+	"running",
+	"paused",
+	"failed",
+	"completed",
+	"cancelled",
+]);
+
+export type GenerationRunStatus = z.infer<typeof generationRunStatusSchema>;
+
+export const generationRunSummarySchema = z.object({
+	id: identifierSchema,
+	projectId: identifierSchema,
+	baseVersionId: identifierSchema.nullable(),
+	status: generationRunStatusSchema,
+	currentStage: generationStageSchema,
+	complexity: z.enum(["simple", "standard", "complex"]),
+	mode: z.enum(["frontend", "fullstack"]),
+	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "hono-api"]),
+	failureReason: aiFailureReasonSchema.nullable(),
+	failedPhase: z.string().nullable(),
+	errorMessage: z.string().nullable(),
+	totalPlannedFiles: z.number().int().nonnegative(),
+	completedFiles: z.number().int().nonnegative(),
+	inputTokens: z.number().int().nonnegative(),
+	outputTokens: z.number().int().nonnegative(),
+	retryCount: z.number().int().nonnegative(),
+	splitCount: z.number().int().nonnegative(),
+	repairCount: z.number().int().nonnegative(),
+	resultVersionId: identifierSchema.nullable(),
+	resumable: z.boolean(),
+	expiresAt: z.iso.datetime(),
+	createdAt: z.iso.datetime(),
+	updatedAt: z.iso.datetime(),
+});
+
+export type GenerationRunSummary = z.infer<typeof generationRunSummarySchema>;
+
+export const generationRunListSchema = z.object({
+	runs: z.array(generationRunSummarySchema),
+});
+
+export type GenerationPhaseStatus = "started" | "completed" | "heartbeat" | "paused" | "cancelled" | "failed";
+
+export type GenerationProgressEvent = {
+	stage: GenerationStage;
+	phaseStatus?: GenerationPhaseStatus;
+	stageStartedAt?: number;
+	runStartedAt?: number;
+	currentItem?: string;
+	completedFiles?: number;
+	totalPlannedFiles?: number;
+	activeFiles?: string[];
+	waitingOnModel?: boolean;
+	requestLabel?: string;
+	heartbeat?: boolean;
+	reason?: AiFailureReason;
+	errorMessage?: string;
+	resumable?: boolean;
+	timestamp?: number;
+};
+
+export type GenerationActivity = {
+	kind: "plan" | "read" | "write" | "repair" | "done" | "retry" | "checkpoint" | "validate";
+	path?: string;
+	message?: string;
+	stage?: GenerationStage;
+	attempt?: number;
+	maxAttempts?: number;
+	timestamp?: number;
+};
+
 export * from "./dependencies";

@@ -22,6 +22,11 @@ import {
 	apiErrorResponseSchema,
 	databaseAskPlanResponseSchema,
 	databaseAskAnswerResponseSchema,
+	type GenerationActivity,
+	type GenerationProgressEvent,
+	generationRunListSchema,
+	generationRunSummarySchema,
+	type GenerationRunSummary,
 	projectDatabaseRowSchema,
 	projectEnvironmentsSchema,
 	type ProjectEnvironments,
@@ -178,11 +183,118 @@ export async function runAiBatch(projectId: string, prompts: string[]) {
 	return projectAiBatchResultsResponseSchema.parse(body).results;
 }
 
-export type GenerationActivity = {
-	kind: "plan" | "read" | "write" | "repair" | "done" | "retry";
-	path?: string;
-	message?: string;
+export type { GenerationActivity, GenerationProgressEvent };
+
+export class GenerationRequestError extends ApiError {
+	readonly runId?: string;
+	readonly reason?: string;
+	readonly resumable: boolean;
+
+	constructor(message: string, status: number, detail?: { runId?: string; reason?: string; resumable?: boolean }) {
+		super(message, status);
+		this.name = "GenerationRequestError";
+		this.runId = detail?.runId;
+		this.reason = detail?.reason;
+		this.resumable = Boolean(detail?.resumable);
+	}
+}
+
+export type GenerationStreamCallbacks = {
+	onRun?: (runId: string, startedAt?: number) => void;
+	onFile?: (path: string, action: "edit" | "create") => void;
+	onProgress?: (stage: string) => void;
+	onStage?: (event: GenerationProgressEvent) => void;
+	onActivity?: (activity: GenerationActivity) => void;
 };
+
+async function readGenerationSseStream(
+	response: Response,
+	callbacks: GenerationStreamCallbacks,
+): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
+	if (!response.ok || !response.body) {
+		throw await readError(response, "App generation failed.");
+	}
+
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let seenRunId: string | undefined;
+	let result: { status: number; body: unknown } | null = null;
+	const handleFrame = (frame: string) => {
+		let event = "message";
+		const dataLines: string[] = [];
+		for (const line of frame.split(/\r?\n/)) {
+			if (line.startsWith("event:")) event = line.slice(6).trim();
+			if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+		}
+		const rawData = dataLines.join("\n");
+		if (!rawData) return;
+		const data = JSON.parse(rawData) as GenerationProgressEvent & {
+			runId?: string;
+			startedAt?: number;
+			path?: string;
+			action?: "edit" | "create";
+			status?: number;
+			body?: unknown;
+		};
+		if (event === "run" && data.runId) {
+			seenRunId = data.runId;
+			callbacks.onRun?.(data.runId, data.startedAt);
+		}
+		if (event === "file" && data.path) callbacks.onFile?.(data.path, data.action === "edit" ? "edit" : "create");
+		if (event === "progress" && data.stage) {
+			callbacks.onProgress?.(data.stage);
+			callbacks.onStage?.(data);
+		}
+		if (event === "activity") callbacks.onActivity?.(JSON.parse(rawData) as GenerationActivity);
+		if (event === "result") result = { status: data.status ?? 500, body: data.body };
+	};
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			let boundary = buffer.match(/\r?\n\r?\n/);
+			while (boundary?.index !== undefined) {
+				handleFrame(buffer.slice(0, boundary.index));
+				buffer = buffer.slice(boundary.index + boundary[0].length);
+				boundary = buffer.match(/\r?\n\r?\n/);
+			}
+		}
+	} catch (error) {
+		if (error instanceof DOMException && error.name === "AbortError") throw error;
+		throw new GenerationRequestError(
+			"The connection was interrupted before generation finished. Completed phases and files are preserved.",
+			0,
+			{ runId: seenRunId, reason: "network", resumable: Boolean(seenRunId) },
+		);
+	}
+	buffer += decoder.decode();
+	if (buffer.trim()) handleFrame(buffer);
+
+	const finished = result as { status: number; body: unknown } | null;
+	if (!finished) {
+		throw new GenerationRequestError(
+			"The connection closed before generation finished. Completed phases and files are preserved.",
+			0,
+			{ runId: seenRunId, reason: "network", resumable: Boolean(seenRunId) },
+		);
+	}
+	if (finished.status >= 400) {
+		const errBody = finished.body as { error?: string; runId?: string; reason?: string; resumable?: boolean } | null;
+		throw new GenerationRequestError(errBody?.error ?? "App generation failed.", finished.status, {
+			runId: errBody?.runId ?? seenRunId,
+			reason: errBody?.reason,
+			resumable: errBody?.resumable,
+		});
+	}
+	const body = finished.body as { stack: unknown; version: unknown; summary: string };
+	return {
+		stack: stackSelectionSchema.parse(body.stack),
+		version: projectVersionSchema.parse(body.version),
+		summary: String(body.summary ?? ""),
+	};
+}
 
 export async function generateProjectApp(
 	projectId: string,
@@ -194,6 +306,7 @@ export async function generateProjectApp(
 	signal?: AbortSignal,
 	onActivity?: (activity: GenerationActivity) => void,
 	images?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[],
+	extra?: Pick<GenerationStreamCallbacks, "onRun" | "onStage">,
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
@@ -206,63 +319,57 @@ export async function generateProjectApp(
 		}),
 		signal,
 	});
-	if (!response.ok || !response.body) {
-		throw await readError(response, "App generation failed.");
-	}
+	return readGenerationSseStream(response, {
+		onFile,
+		onProgress,
+		onActivity,
+		onRun: extra?.onRun,
+		onStage: extra?.onStage,
+	});
+}
 
-	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
-	let result: { status: number; body: unknown } | null = null;
-	const handleFrame = (frame: string) => {
-		let event = "message";
-		const dataLines: string[] = [];
-		for (const line of frame.split(/\r?\n/)) {
-			if (line.startsWith("event:")) event = line.slice(6).trim();
-			if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-		}
-		const rawData = dataLines.join("\n");
-		if (!rawData) return;
-		const data = JSON.parse(rawData) as {
-			path?: string;
-			action?: "edit" | "create";
-			stage?: string;
-			status?: number;
-			body?: unknown;
-		};
-		if (event === "file" && data.path) onFile?.(data.path, data.action === "edit" ? "edit" : "create");
-		if (event === "progress" && data.stage) onProgress?.(data.stage);
-		if (event === "activity") onActivity?.(JSON.parse(rawData) as GenerationActivity);
-		if (event === "result") result = { status: data.status ?? 500, body: data.body };
-	};
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		buffer += decoder.decode(value, { stream: true });
-		let boundary = buffer.match(/\r?\n\r?\n/);
-		while (boundary?.index !== undefined) {
-			handleFrame(buffer.slice(0, boundary.index));
-			buffer = buffer.slice(boundary.index + boundary[0].length);
-			boundary = buffer.match(/\r?\n\r?\n/);
-		}
-	}
-	buffer += decoder.decode();
-	if (buffer.trim()) handleFrame(buffer);
+export async function listProjectGenerations(projectId: string): Promise<GenerationRunSummary[]> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/generations`,
+		{ method: "GET" },
+		"Could not load build runs.",
+	);
+	return generationRunListSchema.parse(body).runs;
+}
 
-	const finished = result as { status: number; body: unknown } | null;
-	if (!finished) {
-		throw new Error("The connection closed before generation finished. Check your project versions before retrying.");
-	}
-	if (finished.status >= 400) {
-		const message = (finished.body as { error?: string } | null)?.error;
-		throw new Error(message ?? "App generation failed.");
-	}
-	const body = finished.body as { stack: unknown; version: unknown; summary: string };
-	return {
-		stack: stackSelectionSchema.parse(body.stack),
-		version: projectVersionSchema.parse(body.version),
-		summary: String(body.summary ?? ""),
-	};
+export async function getProjectGeneration(projectId: string, runId: string): Promise<GenerationRunSummary> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/generations/${encodeURIComponent(runId)}`,
+		{ method: "GET" },
+		"Could not load build status.",
+	);
+	return generationRunSummarySchema.parse(body);
+}
+
+export async function resumeProjectGeneration(
+	projectId: string,
+	runId: string,
+	callbacks: GenerationStreamCallbacks & { signal?: AbortSignal } = {},
+): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
+	const response = await fetch(
+		`/api/projects/${encodeURIComponent(projectId)}/generations/${encodeURIComponent(runId)}/resume`,
+		{
+			method: "POST",
+			headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+			body: "{}",
+			signal: callbacks.signal,
+		},
+	);
+	return readGenerationSseStream(response, callbacks);
+}
+
+export async function cancelProjectGeneration(projectId: string, runId: string): Promise<GenerationRunSummary> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}/generations/${encodeURIComponent(runId)}/cancel`,
+		{ method: "POST", body: "{}" },
+		"Could not cancel the build.",
+	);
+	return generationRunSummarySchema.parse(body);
 }
 
 

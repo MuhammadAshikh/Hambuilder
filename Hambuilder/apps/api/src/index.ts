@@ -5,7 +5,6 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { createMiddleware } from "hono/factory";
-import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import {
 	apiErrorResponseSchema,
@@ -72,7 +71,24 @@ import {
 import { findSyntaxErrors } from "./ai/code-validation";
 import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache, syncDependencies } from "./build/dependency-sync";
 import { syncSavedDependencies } from "./build/revision-dependencies";
-import { generateAppChangesInParallel, type GenerationActivity } from "./ai/file-generation";
+import {
+	handleCancelGeneration,
+	handleGenerateProject,
+	handleGenerateProjectStream,
+	handleGetGeneration,
+	handleListGenerations,
+	handleResumeGeneration,
+	runAiBudgetCheck,
+	trackAiTokenUsage,
+} from "./ai/routes";
+import {
+	CheckpointIncompatibleError,
+	GenerationCancelledError,
+	GenerationConflictError,
+	reserveAiCallBudget,
+	settleAiCallBudget,
+	StaleGenerationExecutionError,
+} from "./ai/checkpoint-store";
 import { revisionMessage } from "./ai/build-record";
 import { createBuildRecorder } from "./ai/build-record";
 import { nextMigrationPath } from "./database/migrations";
@@ -471,13 +487,27 @@ app.post(
 		}
 
 		try {
-			const generated = await generateAppCode(apiKey, context.req.valid("json").prompt);
+			const aiAccess = await findProjectWithRole(context.env.DB, context.req.param("projectId"), context.get("userId"));
+			if (!aiAccess) return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+			const budgetBlocked = await runAiBudgetCheck(context, aiAccess.project.organizationId, aiAccess.project.id);
+			if (budgetBlocked) return budgetBlocked;
+			const generated = await generateAppCode(apiKey, context.req.valid("json").prompt, (usage) =>
+				trackAiTokenUsage(context, {
+					organizationId: aiAccess.project.organizationId,
+					projectId: aiAccess.project.id,
+					label: "ai",
+					inputTokens: usage.inputTokens,
+					outputTokens: usage.outputTokens,
+				}),
+			);
 			return context.json(generated);
 		} catch (error) {
 			if (error instanceof AiGenerationError) {
 				return context.json(
-					apiErrorResponseSchema.parse({ error: "AI generation failed." }),
-					502,
+					apiErrorResponseSchema.parse({
+						error: error.reason === "budget_exceeded" ? error.message : "AI generation failed.",
+					}),
+					error.reason === "budget_exceeded" ? 429 : 502,
 				);
 			}
 			throw error;
@@ -547,7 +577,33 @@ app.post(
 			);
 		}
 
-		const results = await generateAppCodeBatch(apiKey, context.req.valid("json").prompts);
+		const batchAccess = await findProjectWithRole(context.env.DB, context.req.param("projectId"), context.get("userId"));
+		if (!batchAccess) return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+		const budgetBlocked = await runAiBudgetCheck(context, batchAccess.project.organizationId, batchAccess.project.id);
+		if (budgetBlocked) return budgetBlocked;
+		const batchDb = drizzle(context.env.DB);
+		const results = await generateAppCodeBatch(apiKey, context.req.valid("json").prompts, {
+			reserveCall: async (info) => {
+				const reservation = await reserveAiCallBudget(batchDb, {
+					organizationId: batchAccess.project.organizationId,
+					projectId: batchAccess.project.id,
+					reserveInputTokens: info.estimatedInputTokens,
+					reserveOutputTokens: Math.min(info.maxOutputTokens, 16_000),
+					isRetry: info.isRetry,
+				});
+				return async (outcome) => {
+					await settleAiCallBudget(batchDb, reservation, {
+						userId: context.get("userId"),
+						inputTokens: outcome.inputTokens,
+						outputTokens: outcome.outputTokens,
+						usageSource: outcome.usageSource,
+						estimatedInputTokens: outcome.estimatedInputTokens,
+						consumedRetry: outcome.consumedRetry,
+						label: outcome.label ?? "ai_batch",
+					});
+				};
+			},
+		});
 		return context.json(projectAiBatchResultsResponseSchema.parse({ results }));
 	},
 );
@@ -575,6 +631,10 @@ app.post(
 
 		const { prompts } = context.req.valid("json");
 		try {
+			const batchJobAccess = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+			if (!batchJobAccess) return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+			const budgetBlocked = await runAiBudgetCheck(context, batchJobAccess.project.organizationId, projectId);
+			if (budgetBlocked) return budgetBlocked;
 			const submitted = await submitAppCodeBatch(apiKey, prompts);
 			const now = new Date();
 			const job = {
@@ -593,8 +653,10 @@ app.post(
 		} catch (error) {
 			if (error instanceof AiGenerationError) {
 				return context.json(
-					apiErrorResponseSchema.parse({ error: "AI generation failed." }),
-					502,
+					apiErrorResponseSchema.parse({
+						error: error.reason === "budget_exceeded" ? error.message : "AI generation failed.",
+					}),
+					error.reason === "budget_exceeded" ? 429 : 502,
 				);
 			}
 			throw error;
@@ -647,7 +709,18 @@ app.get(
 				throw new AiGenerationError("Batch ended without a results URL.");
 			}
 
-			const results = await fetchAppCodeBatchResults(apiKey, remote.results_url);
+			const jobAccess = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+			const results = await fetchAppCodeBatchResults(apiKey, remote.results_url, (usage) =>
+				jobAccess
+					? trackAiTokenUsage(context, {
+							organizationId: jobAccess.project.organizationId,
+							projectId,
+							label: "ai_batch_job",
+							inputTokens: usage.inputTokens,
+							outputTokens: usage.outputTokens,
+						})
+					: Promise.resolve(),
+			);
 			const updatedAt = new Date();
 			await db
 				.update(aiBatchJob)
@@ -975,7 +1048,13 @@ function requireCloudflareCredentials(env: {
 }
 
 function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) {
-	if (error instanceof RevisionConflictError) {
+	if (
+		error instanceof RevisionConflictError ||
+		error instanceof GenerationConflictError ||
+		error instanceof CheckpointIncompatibleError ||
+		error instanceof StaleGenerationExecutionError ||
+		error instanceof GenerationCancelledError
+	) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 409);
 	}
 	if (error instanceof DependencyError) {
@@ -997,7 +1076,18 @@ function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) 
 	if (error instanceof VersionNotFoundError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 404);
 	}
-	if (error instanceof AiGenerationError || error instanceof DeploymentFailedError || error instanceof D1ProvisioningError) {
+	if (error instanceof AiGenerationError) {
+		const status =
+			error.reason === "budget_exceeded" || error.reason === "rate_limited"
+				? 429
+				: error.reason === "validation_failed"
+					? 422
+					: error.reason === "conflict" || error.reason === "cancelled"
+						? 409
+						: 502;
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), status);
+	}
+	if (error instanceof DeploymentFailedError || error instanceof D1ProvisioningError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
 	}
 	if (error instanceof SecretError) {
@@ -1266,232 +1356,6 @@ app.get("/api/projects/:projectId/export", requireSession, async (context) => {
 	}
 });
 
-type ProjectGenerationRequest = z.infer<typeof structuredGenerateRequestSchema>;
-
-async function runProjectGeneration(
-	context: Context<AppEnvironment>,
-	projectId: string,
-	body: ProjectGenerationRequest,
-	onFile?: (path: string, action: "edit" | "create") => void,
-	onProgress?: (stage: string) => void,
-	onActivity?: (activity: GenerationActivity) => void,
-): Promise<Response> {
-	let stage = "checking project access";
-	try {
-		const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
-		if (!access) {
-			return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
-		}
-		if (access.role !== "owner" && access.role !== "editor") {
-			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
-		}
-		const apiKey = context.env.ANTHROPIC_API_KEY;
-		if (!apiKey) {
-			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
-		}
-
-		const prompt = body.plan ? `${body.prompt}\n\nApproved plan (follow it closely):\n${body.plan}` : body.prompt;
-		const stack = selectStackForPrompt(prompt, body.templateId);
-		const template = STARTER_TEMPLATES[stack.templateId];
-			// Sign-in files belong to the template: generated changes never touch them, and every build restores them.
-			const protectedPaths = stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
-			const build = createBuildRecorder(body.prompt);
-		const authNote =
-			stack.templateId !== "fullstack-cloudflare"
-				? ""
-				: stack.auth
-					? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
-					: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
-
-	stage = "loading project files";
-		const bucket = requireStorageBucket(context.env.STORAGE);
-		const db = drizzle(context.env.DB);
-		const head = await getCurrentHead(db, projectId);
-	let existingPaths: string[];
-	if (head) {
-		stage = "reviewing existing project files";
-		onProgress?.("reviewing");
-		existingPaths = (await getVersionFiles(db, projectId, head.currentVersionId)).map((f) => f.path);
-	} else {
-		existingPaths = template.files.map((f) => f.path);
-	}
-		// A project built from another template lacks this template's shell. Its files are restored from the
-		// template first, so the generated screens render inside the right app shell instead of a stale starter.
-		const switchingTemplate =
-			head !== null && templateShellPaths(stack.templateId).some((path) => !existingPaths.includes(path));
-		if (switchingTemplate) {
-			existingPaths = [...new Set([...existingPaths, ...template.files.map((f) => f.path)])];
-		}
-		const generationInput = {
-			lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
-			mode: stack.templateId === "react-vite-tailwind" ? ("frontend" as const) : ("fullstack" as const),
-			images: body.images,
-				protectedPaths,
-			prompt: authNote ? `${prompt}\n\n${authNote}` : prompt,
-			templateName: template.name,
-			existingPaths,
-			signal: context.req.raw.signal,
-			onFile: (path: string, action: "edit" | "create") => {
-					build.file(path, action);
-					onFile?.(path, action);
-				},
-		};
-		stage = "generating app";
-		onProgress?.("generating");
-		let changes = await generateAppChangesInParallel(apiKey, {
-				...generationInput,
-				onActivity: (activity) => {
-						build.activity(activity);
-						onActivity?.(activity);
-					},
-				readExisting: async (path) => {
-					if (!head || (switchingTemplate && template.files.some((file) => file.path === path))) {
-						return template.files.find((file) => file.path === path)?.content ?? null;
-					}
-					try {
-						return (await getFileContent(db, bucket, projectId, head.currentVersionId, path)).content;
-					} catch {
-						return null;
-					}
-				},
-			});
-		let syntaxErrors = findSyntaxErrors(changes.upsertFiles);
-		if (syntaxErrors.length > 0) {
-			stage = "repairing generated code";
-			changes = await generateStructuredAppChanges(apiKey, {
-				...generationInput,
-				prompt: `${prompt}\n\nYour previous answer had syntax errors. Fix them and return complete corrected files:\n${syntaxErrors.join("\n")}`,
-			});
-			syntaxErrors = findSyntaxErrors(changes.upsertFiles);
-			if (syntaxErrors.length > 0) {
-				return context.json(
-					apiErrorResponseSchema.parse({
-						error: `Generated code has syntax errors. ${syntaxErrors[0]}`,
-					}),
-					422,
-				);
-			}
-		}
-
-		if (context.req.raw.signal.aborted) {
-			throw new DOMException("Build cancelled.", "AbortError");
-		}
-
-		stage = "saving generated files";
-		onProgress?.("saving");
-		// A project's first generation saves the starter template and AI changes as one revision.
-		const contractPaths = stack.auth && stack.templateId === "fullstack-cloudflare" ? Object.keys(FULLSTACK_AUTH_CONTRACTS) : [];
-		const safeDeletePaths = changes.deletePaths.filter((path) => !protectedPaths.includes(path) && !contractPaths.includes(path));
-			// Edits restore only protected and missing template files; a first build saves the whole template.
-			const baseFiles = switchingTemplate
-				? template.files
-				: head
-				? template.files.filter(
-						(f) => protectedPaths.includes(f.path) || (protectedPaths.length > 0 && !existingPaths.includes(f.path)),
-					)
-				: template.files.filter((f) => !safeDeletePaths.includes(f.path));
-			const generatedFiles = changes.upsertFiles.filter((f) => !protectedPaths.includes(f.path));
-		const upsertFiles = [
-			...new Map([...baseFiles, ...generatedFiles].map((f) => [f.path, f])).values(),
-		];
-		const checkedUpsertFiles = contractPaths.length > 0 ? enforceAuthContracts(upsertFiles, template.files) : upsertFiles;
-
-		const saveStartedAt = Date.now();
-		const { version } = await commitRevision(db, bucket, {
-			orgId: access.project.organizationId,
-			projectId,
-			userId: context.get("userId"),
-			checkpointType: "post_ai",
-			message: revisionMessage(changes.summary),
-			upsertFiles: checkedUpsertFiles,
-			deletePaths: safeDeletePaths,
-				build: build.finish(changes.summary, safeDeletePaths),
-		});
-		console.info(
-			JSON.stringify({
-				event: "project_generation_files_saved",
-				projectId,
-				durationMs: Date.now() - saveStartedAt,
-				fileCount: version.fileCount,
-				totalBytes: version.totalBytes,
-			}),
-		);
-
-		stage = "finalizing generation";
-		onProgress?.("finalizing");
-		const postSaveTasks = [
-			{
-				name: "audit_log",
-				run: () =>
-					recordAuditLog(db, {
-						organizationId: access.project.organizationId,
-						projectId,
-						userId: context.get("userId"),
-						action: "ai.generate",
-						resourceType: "project_version",
-						resourceId: version.id,
-						ipAddress: context.req.header("cf-connecting-ip"),
-						metadata: { stack, fileCount: version.fileCount },
-					}),
-			},
-			{
-				name: "usage_record",
-				run: () =>
-					recordUsage(db, {
-						organizationId: access.project.organizationId,
-						projectId,
-						userId: context.get("userId"),
-						kind: "storage_bytes",
-						quantity: version.totalBytes,
-					}),
-			},
-		];
-		await Promise.all(
-			postSaveTasks.map(async (task) => {
-				try {
-					await task.run();
-				} catch (error) {
-					console.error(
-						JSON.stringify({
-							event: "project_generation_post_save_task_failed",
-							projectId,
-							versionId: version.id,
-							task: task.name,
-							errorName: error instanceof Error ? error.name : "UnknownError",
-							errorMessage:
-								(error instanceof Error ? error.message : String(error)).slice(0, 300),
-						}),
-					);
-				}
-			}),
-		);
-
-		return context.json({ stack, version, summary: changes.summary }, 201);
-	} catch (error) {
-		try {
-			return handleSubsystemError(context, error);
-		} catch {
-			const reference = crypto.randomUUID().slice(0, 8);
-			console.error(
-				JSON.stringify({
-					event: "project_generation_unexpected_failure",
-					projectId,
-					reference,
-					stage,
-					errorName: error instanceof Error ? error.name : "UnknownError",
-					errorMessage: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
-				}),
-			);
-			return context.json(
-				apiErrorResponseSchema.parse({
-					error: `Generation failed while ${stage}. Please retry. Reference ${reference}.`,
-				}),
-				500,
-			);
-		}
-	}
-}
-
 const generateRequestValidator = zValidator("json", structuredGenerateRequestSchema, (result, context) =>
 	result.success ? undefined : invalidBodyResponse(context, result.error),
 );
@@ -1501,85 +1365,31 @@ app.post(
 	requireSession,
 	requireSameOrigin,
 	generateRequestValidator,
-	(context) => runProjectGeneration(context, context.req.param("projectId"), context.req.valid("json")),
+	(context) => handleGenerateProject(context, { findProjectWithRole, handleSubsystemError }, context.req.valid("json")),
 );
 
-// Streams each generated file path as a "file" event, then one "result" event with the HTTP status and JSON body.
 app.post(
 	"/api/projects/:projectId/generate/stream",
 	requireSession,
 	requireSameOrigin,
 	generateRequestValidator,
-	(context) =>
-		streamSSE(context, async (stream) => {
-			let pendingWrites: Promise<void> = Promise.resolve();
-			const write = (event: string, data: unknown) => {
-				pendingWrites = pendingWrites.then(() =>
-					stream.writeSSE({ event, data: JSON.stringify(data) }),
-				);
-				return pendingWrites;
-			};
-			await write("progress", { stage: "starting" });
-			let response: Response | undefined;
-			let generationError: unknown;
-			let settled = false;
-			let stage = "starting";
-			const generation = runProjectGeneration(
-				context,
-				context.req.param("projectId"),
-				context.req.valid("json"),
-				(path, action) => {
-					void write("file", { path, action });
-				},
-				(nextStage) => {
-					stage = nextStage;
-					void write("progress", { stage });
-				},
-					(activity) => {
-						void write("activity", activity);
-					},
-			).then(
-				(result) => {
-					response = result;
-				},
-				(error: unknown) => {
-					generationError = error;
-				},
-			).finally(() => {
-				settled = true;
-			});
-			while (!settled) {
-				await Promise.race([
-					generation,
-					new Promise<void>((resolve) => setTimeout(resolve, 12_000)),
-				]);
-				if (!settled) await write("progress", { stage });
-			}
-			await pendingWrites;
-			if (generationError !== undefined || !response) {
-				console.error(
-					JSON.stringify({
-						event: "project_generation_stream_failed",
-						projectId: context.req.param("projectId"),
-						errorName: generationError instanceof Error ? generationError.name : "UnknownError",
-						errorMessage:
-							generationError instanceof Error ? generationError.message.slice(0, 300) : "No response returned.",
-					}),
-				);
-				await stream.writeSSE({
-					event: "result",
-					data: JSON.stringify({
-						status: 500,
-						body: { error: "App generation could not finish. Please retry." },
-					}),
-				});
-				return;
-			}
-			await stream.writeSSE({
-				event: "result",
-				data: JSON.stringify({ status: response.status, body: await response.json() }),
-			});
-		}),
+	(context) => handleGenerateProjectStream(context, { findProjectWithRole, handleSubsystemError }, context.req.valid("json")),
+);
+
+app.get("/api/projects/:projectId/generations", requireSession, (context) =>
+	handleListGenerations(context, { findProjectWithRole, handleSubsystemError }),
+);
+
+app.get("/api/projects/:projectId/generations/:runId", requireSession, (context) =>
+	handleGetGeneration(context, { findProjectWithRole, handleSubsystemError }),
+);
+
+app.post("/api/projects/:projectId/generations/:runId/resume", requireSession, requireSameOrigin, (context) =>
+	handleResumeGeneration(context, { findProjectWithRole, handleSubsystemError }),
+);
+
+app.post("/api/projects/:projectId/generations/:runId/cancel", requireSession, requireSameOrigin, (context) =>
+	handleCancelGeneration(context, { findProjectWithRole, handleSubsystemError }),
 );
 
 app.post(
@@ -1603,11 +1413,28 @@ app.post(
 			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 		}
 		try {
-			const plan = await generateProjectPlan(apiKey, context.req.valid("json").prompt, context.req.raw.signal);
+			const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, projectId);
+			if (budgetBlocked) return budgetBlocked;
+			const plan = await generateProjectPlan(
+				apiKey,
+				context.req.valid("json").prompt,
+				context.req.raw.signal,
+				(usage) =>
+					trackAiTokenUsage(context, {
+						organizationId: access.project.organizationId,
+						projectId,
+						label: "plan",
+						inputTokens: usage.inputTokens,
+						outputTokens: usage.outputTokens,
+					}),
+			);
 			return context.json(projectPlanResponseSchema.parse({ plan }));
 		} catch (error) {
 			if (error instanceof AiGenerationError) {
-				return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+				return context.json(
+					apiErrorResponseSchema.parse({ error: error.message }),
+					error.reason === "budget_exceeded" || error.reason === "rate_limited" ? 429 : 502,
+				);
 			}
 			throw error;
 		}
@@ -2109,7 +1936,19 @@ app.post("/api/projects/:projectId/database/ask/plan", requireSession, requireSa
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
 	try {
-		const plan = await planDatabaseQuery(apiKey, parsed.data.question, parsed.data.tables);
+		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id);
+		if (budgetBlocked) return budgetBlocked;
+		const plan = await planDatabaseQuery(apiKey, parsed.data.question, parsed.data.tables, {
+			signal: context.req.raw.signal,
+			onUsage: (usage) =>
+				trackAiTokenUsage(context, {
+					organizationId: access.project.organizationId,
+					projectId: access.project.id,
+					label: "database_ask_plan",
+					inputTokens: usage.inputTokens,
+					outputTokens: usage.outputTokens,
+				}),
+		});
 		if (!plan.sql) {
 			return context.json(databaseAskPlanResponseSchema.parse({ sql: null, reason: plan.reason ?? "I could not find a query that answers this question." }));
 		}
@@ -2145,7 +1984,26 @@ app.post("/api/projects/:projectId/database/ask/answer", requireSession, require
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
 	try {
-		const answer = await answerDatabaseQuestion(apiKey, parsed.data.question, parsed.data.sql, parsed.data.columns, parsed.data.rows);
+		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id);
+		if (budgetBlocked) return budgetBlocked;
+		const answer = await answerDatabaseQuestion(
+			apiKey,
+			parsed.data.question,
+			parsed.data.sql,
+			parsed.data.columns,
+			parsed.data.rows,
+			{
+				signal: context.req.raw.signal,
+				onUsage: (usage) =>
+					trackAiTokenUsage(context, {
+						organizationId: access.project.organizationId,
+						projectId: access.project.id,
+						label: "database_ask_answer",
+						inputTokens: usage.inputTokens,
+						outputTokens: usage.outputTokens,
+					}),
+			},
+		);
 		return context.json(databaseAskAnswerResponseSchema.parse({ answer }));
 	} catch (error) {
 		if (error instanceof AiGenerationError) {

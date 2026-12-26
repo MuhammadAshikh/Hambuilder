@@ -208,6 +208,50 @@ textarea::placeholder {
 	}
 }
 
+:root {
+	--hb-build-bg: #ffffff;
+	--hb-build-surface: #f3faf5;
+	--hb-build-active-bg: #e9f7ee;
+	--hb-build-border: #dbeee1;
+	--hb-build-active-border: #007a3d;
+	--hb-build-text: #042e18;
+	--hb-build-muted: #4b8462;
+	--hb-build-accent: #007a3d;
+	--hb-build-track: #dbeee1;
+	--hb-build-warn-bg: #f3faf5;
+	--hb-build-warn-border: #bfdcc8;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--hb-build-bg: #0b1410;
+		--hb-build-surface: #111f18;
+		--hb-build-active-bg: #152b20;
+		--hb-build-border: #234232;
+		--hb-build-active-border: #2f9e5f;
+		--hb-build-text: #e6f4ec;
+		--hb-build-muted: #8dc1a2;
+		--hb-build-accent: #2f9e5f;
+		--hb-build-track: #1b3327;
+		--hb-build-warn-bg: #14241c;
+		--hb-build-warn-border: #2c5740;
+	}
+}
+
+@keyframes hb-indeterminate {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(300%);
+	}
+}
+
+.hb-indeterminate-bar {
+	width: 35%;
+	animation: hb-indeterminate 1.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.drift {
 		animation: none;
@@ -215,5 +259,11 @@ textarea::placeholder {
 
 	.prompt-chatbox {
 		animation: none;
+	}
+
+	.hb-indeterminate-bar {
+		width: 100%;
+		animation: none;
+		transform: none;
 	}
 }

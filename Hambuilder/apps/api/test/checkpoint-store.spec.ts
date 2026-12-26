@@ -1,0 +1,640 @@
+import { env, SELF } from "cloudflare:test";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
+import { describe, expect, it, vi } from "vitest";
+import {
+	acquireGenerationLock,
+	assertCumulativeAiBudgets,
+	assertGenerationLockActive,
+	cancelGenerationRun,
+	cleanupExpiredGenerationCheckpoints,
+	createGenerationLockLease,
+	createGenerationRun,
+	GenerationCancelledError,
+	GenerationConflictError,
+	loadCompletedCheckpointFiles,
+	loadCompletedPhaseArtifact,
+	recordAiUsageAndRetries,
+	releaseGenerationLock,
+	renewGenerationLock,
+	reserveAiCallBudget,
+	saveFileCheckpoint,
+	savePhaseCheckpoint,
+	settleAiCallBudget,
+	StaleGenerationExecutionError,
+} from "../src/ai/checkpoint-store";
+import { generationRun, usageRecord } from "../src/db/schema";
+import { commitRevision, getCurrentHead, listVersions } from "../src/vcs/service";
+import { AiGenerationError } from "../src/ai/anthropic";
+
+const API_ORIGIN = "https://builder.test";
+const APP_ORIGIN = "http://localhost";
+let nextIp = 50;
+
+async function createTestProject() {
+	const email = `ckpt-${crypto.randomUUID()}@example.test`;
+	const signUp = await SELF.fetch(`${API_ORIGIN}/api/auth/sign-up/email`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			"CF-Connecting-IP": `198.51.101.${nextIp++}`,
+		},
+		body: JSON.stringify({ name: "Checkpoint Tester", email, password: "strong-test-password-2026" }),
+	});
+	expect(signUp.status).toBe(200);
+	const cookie = signUp.headers.get("set-cookie")?.split(";", 1)[0] ?? "";
+	const userId = ((await signUp.json()) as { user: { id: string } }).user.id;
+
+	const orgRes = await SELF.fetch(`${API_ORIGIN}/api/auth/organization/create`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+		body: JSON.stringify({ name: `Org ${crypto.randomUUID().slice(0, 8)}`, slug: `org-${crypto.randomUUID().slice(0, 8)}` }),
+	});
+	expect(orgRes.status).toBe(200);
+	const orgId = ((await orgRes.json()) as { id: string }).id;
+
+	const projRes = await SELF.fetch(`${API_ORIGIN}/api/projects`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+		body: JSON.stringify({ organizationId: orgId, name: "Checkpoint Project" }),
+	});
+	expect(projRes.status).toBe(201);
+	const projectId = ((await projRes.json()) as { id: string }).id;
+
+	return { orgId, projectId, userId };
+}
+
+describe("generation checkpoint store and locking", () => {
+	it("enforces exclusive locks, monotonic fencing tokens, renewal, and expired lock takeover", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const t0 = 1_700_000_000_000;
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-1",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: {},
+			request: { prompt: "Build a CRM", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+
+		const lock1 = await acquireGenerationLock(db, { projectId, runId: "run-1", userId, nowMs: t0, ttlMs: 30_000 });
+		expect(lock1.fencingToken).toBe(1);
+
+		await expect(
+			acquireGenerationLock(db, { projectId, runId: "run-2", userId, nowMs: t0 + 10_000, ttlMs: 30_000 }),
+		).rejects.toBeInstanceOf(GenerationConflictError);
+
+		await renewGenerationLock(db, {
+			projectId,
+			runId: "run-1",
+			fencingToken: lock1.fencingToken,
+			nowMs: t0 + 20_000,
+			ttlMs: 30_000,
+		});
+
+		// Still active at t0 + 40_000 because it was renewed to t0 + 50_000.
+		await expect(
+			acquireGenerationLock(db, { projectId, runId: "run-2", userId, nowMs: t0 + 40_000, ttlMs: 30_000 }),
+		).rejects.toBeInstanceOf(GenerationConflictError);
+
+		// Expired at t0 + 50_001 -> run-2 takes over with higher fencing token.
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-2",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: {},
+			request: { prompt: "Build a CRM", requestedTemplate: "auto" },
+			nowMs: t0 + 50_001,
+		});
+		const lock2 = await acquireGenerationLock(db, { projectId, runId: "run-2", userId, nowMs: t0 + 50_001, ttlMs: 30_000 });
+		expect(lock2.fencingToken).toBe(2);
+
+		// Old worker with stale fencing token is fenced out before any checkpoint write.
+		await expect(
+			assertGenerationLockActive(db, { projectId, runId: "run-1", fencingToken: 1, nowMs: t0 + 50_002 }),
+		).rejects.toBeInstanceOf(StaleGenerationExecutionError);
+
+		await releaseGenerationLock(db, { projectId, runId: "run-2", fencingToken: lock2.fencingToken, nowMs: t0 + 55_000 });
+	});
+
+	it("prevents cancelled runs from writing checkpoints and persists R2+D1 idempotently", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-cancel",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "standard",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Build a calendar", requestedTemplate: "auto" },
+			nowMs: now,
+		});
+		const { fencingToken } = await acquireGenerationLock(db, { projectId, runId: "run-cancel", userId, nowMs: now });
+
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId,
+			projectId,
+			runId: "run-cancel",
+			fencingToken,
+			phaseKey: "architecture",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: { summary: "Calendar architecture" },
+			nowMs: now + 100,
+		});
+		await saveFileCheckpoint(db, env.STORAGE, {
+			orgId,
+			projectId,
+			runId: "run-cancel",
+			fencingToken,
+			path: "src/App.tsx",
+			wave: 4,
+			action: "create",
+			content: "export default function App() { return <main>Calendar</main>; }\n",
+			nowMs: now + 200,
+		});
+
+		expect(await loadCompletedPhaseArtifact<{ summary: string }>(db, env.STORAGE, "run-cancel", "architecture")).toEqual({
+			summary: "Calendar architecture",
+		});
+
+		await cancelGenerationRun(db, { projectId, runId: "run-cancel", nowMs: now + 300 });
+		await expect(
+			saveFileCheckpoint(db, env.STORAGE, {
+				orgId,
+				projectId,
+				runId: "run-cancel",
+				fencingToken,
+				path: "src/Extra.tsx",
+				wave: 2,
+				action: "create",
+				content: "export const Extra = () => null;",
+				nowMs: now + 400,
+			}),
+		).rejects.toBeInstanceOf(GenerationCancelledError);
+	});
+
+	it("recovers cleanly from partial R2 blob loss and handles R2 write failures safely", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-partial",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "standard",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Build a dashboard", requestedTemplate: "auto" },
+			nowMs: now,
+		});
+		const { fencingToken } = await acquireGenerationLock(db, { projectId, runId: "run-partial", userId, nowMs: now });
+
+		const saved = await saveFileCheckpoint(db, env.STORAGE, {
+			orgId,
+			projectId,
+			runId: "run-partial",
+			fencingToken,
+			path: "src/App.tsx",
+			wave: 4,
+			action: "create",
+			content: "export default function App() { return <h1>Hi</h1>; }\n",
+			nowMs: now + 10,
+		});
+		// Simulate missing R2 blob -> loadCompletedCheckpointFiles omits it so resume regenerates it.
+		await env.STORAGE.delete(saved.blobR2Key);
+		const loaded = await loadCompletedCheckpointFiles(db, env.STORAGE, "run-partial");
+		expect(loaded.has("src/App.tsx")).toBe(false);
+
+		// Simulate transient R2 put failure -> D1 row is not falsely marked completed.
+		const putSpy = vi.spyOn(env.STORAGE, "put").mockRejectedValueOnce(new Error("R2 unavailable"));
+		try {
+			await expect(
+				saveFileCheckpoint(db, env.STORAGE, {
+					orgId,
+					projectId,
+					runId: "run-partial",
+					fencingToken,
+					path: "src/Broken.tsx",
+					wave: 2,
+					action: "create",
+					content: "export const Broken = () => null;\n",
+					nowMs: now + 20,
+				}),
+			).rejects.toThrow("R2 unavailable");
+		} finally {
+			putSpy.mockRestore();
+		}
+		const afterError = await loadCompletedCheckpointFiles(db, env.STORAGE, "run-partial");
+		expect(afterError.has("src/Broken.tsx")).toBe(false);
+	});
+
+	it("tracks cumulative AI usage budgets and cleans up expired checkpoints", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-budget",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "simple",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Build a timer", requestedTemplate: "auto" },
+			nowMs: now,
+			ttlMs: 1000,
+		});
+
+		await recordAiUsageAndRetries(db, {
+			organizationId: orgId,
+			projectId,
+			userId,
+			runId: "run-budget",
+			inputTokens: 5000,
+			outputTokens: 2000,
+			retryCountDelta: 2,
+			label: "plan",
+		});
+
+		await expect(
+			assertCumulativeAiBudgets(db, {
+				organizationId: orgId,
+				projectId,
+				runId: "run-budget",
+				nowMs: now,
+				runOutputLimit: 2000,
+			}),
+		).rejects.toMatchObject({ reason: "budget_exceeded" } satisfies Partial<AiGenerationError>);
+
+		await cancelGenerationRun(db, { projectId, runId: "run-budget", nowMs: now + 500 });
+		const cleaned = await cleanupExpiredGenerationCheckpoints(db, env.STORAGE, {
+			orgId,
+			projectId,
+			nowMs: now + 2000,
+		});
+		expect(cleaned).toBe(1);
+	});
+
+	it("renews generation locks past 90s TTL under mocked timers, stops on loss/cancel, and verifies ownership", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+		try {
+			const db = drizzle(env.DB);
+			const { orgId, projectId, userId } = await createTestProject();
+			vi.setSystemTime(new Date("2026-12-26T12:00:00Z"));
+			const now = Date.now();
+
+			await createGenerationRun(db, env.STORAGE, {
+				runId: "run-lease",
+				orgId,
+				projectId,
+				userId,
+				baseVersionId: null,
+				mode: "frontend",
+				complexity: "complex",
+				templateId: "react-vite-tailwind",
+				config: {},
+				request: { prompt: "Slow architecture", requestedTemplate: "auto" },
+				nowMs: now,
+			});
+
+			const { fencingToken } = await acquireGenerationLock(db, {
+				projectId,
+				runId: "run-lease",
+				userId,
+				nowMs: now,
+				ttlMs: 90_000,
+			});
+
+			// Wrong owner cannot renew lock.
+			await expect(
+				renewGenerationLock(db, {
+					projectId,
+					runId: "run-lease",
+					userId: "other-user",
+					fencingToken,
+					nowMs: now + 10_000,
+				}),
+			).rejects.toBeInstanceOf(StaleGenerationExecutionError);
+
+			const lease = createGenerationLockLease(db, {
+				projectId,
+				runId: "run-lease",
+				userId,
+				fencingToken,
+				ttlMs: 90_000,
+				renewIntervalMs: 30_000,
+			});
+
+			try {
+				// Advance past the original 90s TTL (to 125s): periodic renewals at 30s/60s/90s/120s keep ownership alive.
+				await vi.advanceTimersByTimeAsync(125_000);
+				expect(lease.signal.aborted).toBe(false);
+				expect(lease.getLostError()).toBeNull();
+
+				// Competing build at t = 125s is still rejected because the lock was renewed.
+				await expect(
+					acquireGenerationLock(db, {
+						projectId,
+						runId: "run-competing",
+						userId,
+						nowMs: Date.now(),
+					}),
+				).rejects.toBeInstanceOf(GenerationConflictError);
+
+				// Simulate cross-isolate cancellation: next periodic renewal observes cancelled run and aborts lease signal.
+				await cancelGenerationRun(db, { projectId, runId: "run-lease", nowMs: Date.now() });
+				await vi.advanceTimersByTimeAsync(31_000);
+				expect(lease.signal.aborted).toBe(true);
+				expect(lease.getLostError()).toBeInstanceOf(GenerationCancelledError);
+			} finally {
+				lease.stop();
+			}
+
+			// Expired lock cannot be renewed even before another build takes over.
+			await createGenerationRun(db, env.STORAGE, {
+				runId: "run-expired-lock",
+				orgId,
+				projectId,
+				userId,
+				baseVersionId: null,
+				mode: "frontend",
+				complexity: "complex",
+				templateId: "react-vite-tailwind",
+				config: {},
+				request: { prompt: "Expired lock test", requestedTemplate: "auto" },
+				nowMs: Date.now(),
+			});
+			const expired = await acquireGenerationLock(db, {
+				projectId,
+				runId: "run-expired-lock",
+				userId,
+				nowMs: Date.now(),
+				ttlMs: 1_000,
+			});
+			await expect(
+				renewGenerationLock(db, {
+					projectId,
+					runId: "run-expired-lock",
+					userId,
+					fencingToken: expired.fencingToken,
+					nowMs: Date.now() + 2_000,
+				}),
+			).rejects.toBeInstanceOf(StaleGenerationExecutionError);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("enforces atomic budget reservations under parallel contention and separates confirmed vs unavailable usage", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-parallel-res",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "complex",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Parallel budget race", requestedTemplate: "auto" },
+			nowMs: now,
+		});
+
+		// Pre-seed confirmed usage near caps: 20_000 output headroom remaining and 1 retry remaining.
+		await recordAiUsageAndRetries(db, {
+			organizationId: orgId,
+			projectId,
+			userId,
+			runId: "run-parallel-res",
+			inputTokens: 1_000,
+			outputTokens: 380_000,
+			retryCountDelta: 19,
+			label: "seed",
+		});
+
+		// 6 parallel retry reservations contend for 1 remaining retry slot & 20k output headroom -> only 1 wins.
+		const attempts = await Promise.allSettled(
+			Array.from({ length: 6 }, () =>
+				reserveAiCallBudget(db, {
+					organizationId: orgId,
+					projectId,
+					runId: "run-parallel-res",
+					reserveInputTokens: 500,
+					reserveOutputTokens: 16_000,
+					isRetry: true,
+					nowMs: now,
+				}),
+			),
+		);
+		const fulfilled = attempts.filter((a): a is PromiseFulfilledResult<Awaited<ReturnType<typeof reserveAiCallBudget>>> => a.status === "fulfilled");
+		const rejected = attempts.filter((a) => a.status === "rejected");
+		expect(fulfilled).toHaveLength(1);
+		expect(rejected).toHaveLength(5);
+
+		// Settle the winner with unavailable provider usage (interrupted): releases reservations, records retry,
+		// and charges estimated input tokens (with confirmed: false) so unavailable usage cannot bypass budgets.
+		await settleAiCallBudget(db, fulfilled[0].value, {
+			userId,
+			usageSource: "unavailable",
+			estimatedInputTokens: 450,
+			consumedRetry: true,
+			label: "src/App.tsx",
+		});
+
+		const [runAfterUnavailable] = await db.select().from(generationRun).where(eq(generationRun.id, "run-parallel-res"));
+		expect(runAfterUnavailable.reservedInputTokens).toBe(0);
+		expect(runAfterUnavailable.reservedOutputTokens).toBe(0);
+		expect(runAfterUnavailable.reservedRetries).toBe(0);
+		expect(runAfterUnavailable.retryCount).toBe(20);
+		expect(runAfterUnavailable.inputTokens).toBe(1_450);
+		expect(runAfterUnavailable.outputTokens).toBe(380_000);
+
+		const unconfirmedRecords = await db.select().from(usageRecord).where(eq(usageRecord.projectId, projectId));
+		expect(
+			unconfirmedRecords.some(
+				(r) => r.metadataJson?.includes('"usageSource":"unavailable"') && r.metadataJson?.includes('"confirmed":false') && r.quantity === 450,
+			),
+		).toBe(true);
+
+		// Provider-confirmed settlement writes usage_record with usageSource: "provider".
+		const normalRes = await reserveAiCallBudget(db, {
+			organizationId: orgId,
+			projectId,
+			runId: "run-parallel-res",
+			reserveInputTokens: 200,
+			reserveOutputTokens: 4_000,
+			isRetry: false,
+			nowMs: now,
+		});
+		await settleAiCallBudget(db, normalRes, {
+			userId,
+			inputTokens: 150,
+			outputTokens: 600,
+			usageSource: "provider",
+			consumedRetry: false,
+			label: "src/Home.tsx",
+		});
+		const records = await db.select().from(usageRecord).where(eq(usageRecord.projectId, projectId));
+		expect(records.some((r) => r.metadataJson?.includes('"usageSource":"provider"') && r.quantity === 750)).toBe(true);
+	});
+
+	it("counts unavailable and interrupted AI calls toward cumulative build and daily budgets", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-unavailable-cap",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "complex",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Interrupted loop budget guard", requestedTemplate: "auto" },
+			nowMs: now,
+		});
+
+		// Repeated aborted/interrupted non-retry calls with unavailable provider usage must still exhaust the build input budget.
+		for (let i = 0; i < 3; i++) {
+			const res = await reserveAiCallBudget(db, {
+				organizationId: orgId,
+				projectId,
+				runId: "run-unavailable-cap",
+				reserveInputTokens: 400,
+				reserveOutputTokens: 1_000,
+				runInputLimit: 1_000,
+				projectDailyLimit: 5_000,
+				orgDailyLimit: 5_000,
+				isRetry: false,
+				nowMs: now + i * 10,
+			});
+			await settleAiCallBudget(db, res, {
+				userId,
+				usageSource: "unavailable",
+				estimatedInputTokens: 400,
+				consumedRetry: false,
+				label: `interrupted-${i}`,
+			});
+			if (i === 1) {
+				// After two 400-token unavailable calls (800 accounted), reserving another 400 must fail cumulatively.
+				await expect(
+					reserveAiCallBudget(db, {
+						organizationId: orgId,
+						projectId,
+						runId: "run-unavailable-cap",
+						reserveInputTokens: 400,
+						reserveOutputTokens: 1_000,
+						runInputLimit: 1_000,
+						projectDailyLimit: 5_000,
+						orgDailyLimit: 5_000,
+						isRetry: false,
+						nowMs: now + 25,
+					}),
+				).rejects.toMatchObject({ reason: "budget_exceeded" });
+				break;
+			}
+		}
+
+		// A fresh run on the same project also sees the unconfirmed daily usage in cumulative daily budgets.
+		await expect(
+			assertCumulativeAiBudgets(db, {
+				organizationId: orgId,
+				projectId,
+				projectDailyLimit: 801,
+				nowMs: now + 50,
+			}),
+		).resolves.toBeUndefined();
+		await expect(
+			assertCumulativeAiBudgets(db, {
+				organizationId: orgId,
+				projectId,
+				projectDailyLimit: 800,
+				nowMs: now + 50,
+			}),
+		).rejects.toMatchObject({ reason: "budget_exceeded" });
+	});
+
+	it("rejects commitRevision atomically if generation run is cancelled right before head advance", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const now = Date.now();
+
+		const baseline = await commitRevision(db, env.STORAGE, {
+			orgId,
+			projectId,
+			userId,
+			checkpointType: "init",
+			message: "Working baseline",
+			upsertFiles: [{ path: "src/App.tsx", content: "export default function App() { return <main>Safe</main>; }\n" }],
+			deletePaths: [],
+		});
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-atomic-cancel",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: baseline.version.id,
+			mode: "frontend",
+			complexity: "complex",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Atomic commit race", requestedTemplate: "auto" },
+			nowMs: now,
+		});
+		const { fencingToken } = await acquireGenerationLock(db, { projectId, runId: "run-atomic-cancel", userId, nowMs: now });
+		await cancelGenerationRun(db, { projectId, runId: "run-atomic-cancel", nowMs: now + 10 });
+
+		await expect(
+			commitRevision(db, env.STORAGE, {
+				orgId,
+				projectId,
+				userId,
+				checkpointType: "post_ai",
+				message: "Stale cancelled commit",
+				upsertFiles: [{ path: "src/App.tsx", content: "export default function App() { return <main>Stale</main>; }\n" }],
+				deletePaths: [],
+				expectedVersionId: baseline.version.id,
+				generationLock: { runId: "run-atomic-cancel", fencingToken },
+			}),
+		).rejects.toBeInstanceOf(GenerationCancelledError);
+
+		const head = await getCurrentHead(db, projectId);
+		expect(head?.currentVersionId).toBe(baseline.version.id);
+		expect(await listVersions(db, projectId)).toHaveLength(1);
+	});
+});

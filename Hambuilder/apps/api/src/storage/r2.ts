@@ -23,6 +23,15 @@ export function requireStorageBucket(bucket: R2Bucket | undefined): R2Bucket {
 }
 
 export const r2Keys = {
+	generationPrefix(orgId: string, projectId: string, runId: string) {
+		return `tenants/${orgId}/projects/${projectId}/generations/${runId}`;
+	},
+	generationRequest(orgId: string, projectId: string, runId: string) {
+		return `tenants/${orgId}/projects/${projectId}/generations/${runId}/request.json`;
+	},
+	generationPhase(orgId: string, projectId: string, runId: string, phaseKey: string) {
+		return `tenants/${orgId}/projects/${projectId}/generations/${runId}/phases/${phaseKey}.json`;
+	},
 	blob(orgId: string, projectId: string, sha256: string) {
 		return `tenants/${orgId}/projects/${projectId}/blobs/${sha256}`;
 	},

@@ -1,11 +1,15 @@
 import { assertSafeProjectFilePath } from "@hambuilder/virtual-fs";
 import { z } from "zod";
 import {
+	type AiCallReserveHook,
+	type AiUsageSource,
 	ANTHROPIC_MESSAGES_URL,
 	ANTHROPIC_MODEL,
+	AiFailureReason,
 	AiGenerationError,
 	anthropicHeaders,
 	assertOk,
+	estimateAiInputTokens,
 	generateStructuredAppChanges,
 	generationRules,
 	userContent,
@@ -34,7 +38,7 @@ const MAX_SUMMARY_CHARS = 6000;
 // Template placeholder text that must never reach a finished app.
 const PLACEHOLDER_PATTERN = /Starter App|Starter item|Replace with your own data|lorem ipsum/i;
 // Shared quality bar for the planner and every file writer. It raises output quality without a bigger model.
-const QUALITY_BAR = [
+export const QUALITY_BAR = [
 	"Quality bar: build a finished product for this exact use case, not a starter or demo. Use realistic domain content and sample data instead of placeholders. Every screen handles loading, empty, error and success states. The layout is responsive for phones and desktops, with clear navigation, consistent spacing and accessible labels.",
 	"Never leave template placeholder text in the app (for example \"Starter App\", \"Starter item\" or lorem ipsum).",
 ];
@@ -62,25 +66,22 @@ const planSchema = z.object({
 const messageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
 	stop_reason: z.string().nullable(),
+	usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional() }).optional(),
 });
 
-function placeholderProblems(path: string, content: string): string[] {
+export function placeholderProblems(path: string, content: string): string[] {
 	return PLACEHOLDER_PATTERN.test(content)
 		? [`${path} still contains template placeholder text. Replace it with real content for this app.`]
 		: [];
 }
 
+export type { GenerationActivity } from "@hambuilder/shared-types";
+import type { GenerationActivity } from "@hambuilder/shared-types";
+
 export type PlannedFile = z.infer<typeof plannedFileSchema>;
 export type AppPlan = z.infer<typeof planSchema>;
 
-// Live updates shown in the build view. Only paths and short messages are sent, never file contents.
-export type GenerationActivity = {
-	kind: "plan" | "read" | "write" | "repair" | "done" | "retry";
-	path?: string;
-	message?: string;
-};
-
-type GenerationInput = {
+export type GenerationInput = {
 	prompt: string;
 	templateName: string;
 	existingPaths: string[];
@@ -97,6 +98,10 @@ type GenerationInput = {
 	signal?: AbortSignal;
 	onFile?: (path: string, action: "edit" | "create") => void;
 	onActivity?: (activity: GenerationActivity) => void;
+	beforeCall?: () => void | Promise<void>;
+	onUsage?: (usage: { inputTokens: number; outputTokens: number }) => void | Promise<void>;
+	onRetryAttempt?: () => void | Promise<void>;
+	reserveCall?: AiCallReserveHook;
 };
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -124,7 +129,23 @@ function retryDelayMs(attempt: number, retryAfter: string | null): number {
 	return Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 500);
 }
 
-async function callModel(
+// One log line per model call: how many tokens it used and why it stopped. Never prompts or file contents.
+function logAiCall(label: string, fields: Record<string, unknown>) {
+	console.info(JSON.stringify({ event: "ai_call", label, ...fields }));
+}
+
+// Maps a failed AI call to the reason shown to the user and written to the logs.
+export function classifyFailure(error: unknown): AiFailureReason {
+	if (error instanceof AiGenerationError) return error.reason;
+	if (error instanceof DOMException && error.name === "TimeoutError") return "timeout";
+	if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
+	if (error instanceof TypeError) return "network";
+	return "unknown";
+}
+
+export type RetryInfo = { attempt: number; maxAttempts: number; status?: number; reason: "network" | "http" };
+
+export async function callModel(
 	apiKey: string,
 	options: {
 		model?: string;
@@ -134,73 +155,160 @@ async function callModel(
 		maxTokens: number;
 		timeoutMs: number;
 		signal?: AbortSignal;
-		onRetry?: () => void;
+		onRetry?: (info: RetryInfo) => void;
+		beforeCall?: () => void | Promise<void>;
+		onUsage?: (usage: { inputTokens: number; outputTokens: number }) => void | Promise<void>;
+		onRetryAttempt?: () => void | Promise<void>;
+		reserveCall?: AiCallReserveHook;
+		// Short name for logs, such as "plan" or a file path.
+		label: string;
 	},
 ) {
+	const estimatedInputTokens = estimateAiInputTokens(options.system, options.user);
 	for (let attempt = 1; ; attempt++) {
+		const isRetry = attempt > 1;
+		const settle = options.reserveCall
+			? await options.reserveCall({
+					estimatedInputTokens,
+					maxOutputTokens: options.maxTokens,
+					isRetry,
+				})
+			: undefined;
+		if (!settle && options.beforeCall) await options.beforeCall();
+		const startedAt = Date.now();
 		const timeout = AbortSignal.timeout(options.timeoutMs);
 		let response: Response;
+		let usageSource: AiUsageSource = "unavailable";
+		let reportedIn = 0;
+		let reportedOut = 0;
+		let shouldRetry = false;
+		let retryStatus: number | undefined;
+		let retryAfter: string | null = null;
+
 		try {
-			response = await fetch(ANTHROPIC_MESSAGES_URL, {
-				method: "POST",
-				headers: anthropicHeaders(apiKey),
-				body: JSON.stringify({
-					model: options.model ?? ANTHROPIC_MODEL,
-					max_tokens: options.maxTokens,
+			try {
+				response = await fetch(ANTHROPIC_MESSAGES_URL, {
+					method: "POST",
+					headers: anthropicHeaders(apiKey),
+					body: JSON.stringify({
+						model: options.model ?? ANTHROPIC_MODEL,
+						max_tokens: options.maxTokens,
 						...(options.effort ? { output_config: { effort: options.effort } } : {}),
-					// Cache the shared rules so the parallel file requests reuse them.
-					system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
-					messages: [{ role: "user", content: options.user }],
-				}),
-				signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+						// Cache the shared rules so the parallel file requests reuse them.
+						system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
+						messages: [{ role: "user", content: options.user }],
+					}),
+					signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+				});
+			} catch (error) {
+				// Network failures are retried; timeouts and cancellation are not.
+				const retryable = !options.signal?.aborted && attempt < MAX_ATTEMPTS && error instanceof TypeError;
+				logAiCall(options.label, {
+					attempt,
+					outcome: retryable ? "retry_network" : "request_failed",
+					durationMs: Date.now() - startedAt,
+					errorName: error instanceof Error ? error.name : "UnknownError",
+				});
+				if (!retryable) throw error;
+				if (!settle) await options.onRetryAttempt?.();
+				options.onRetry?.({ attempt, maxAttempts: MAX_ATTEMPTS, reason: "network" });
+				shouldRetry = true;
+			}
+
+			if (!shouldRetry) {
+				if (RETRYABLE_STATUS.has(response!.status) && attempt < MAX_ATTEMPTS) {
+					await response!.body?.cancel();
+					logAiCall(options.label, { attempt, outcome: "retry_status", status: response!.status, durationMs: Date.now() - startedAt });
+					if (!settle) await options.onRetryAttempt?.();
+					options.onRetry?.({ attempt, maxAttempts: MAX_ATTEMPTS, status: response!.status, reason: "http" });
+					shouldRetry = true;
+					retryStatus = response!.status;
+					retryAfter = response!.headers.get("retry-after");
+				} else if (!response!.ok) {
+					await response!.body?.cancel();
+					logAiCall(options.label, {
+						attempt,
+						outcome: "http_error",
+						status: response!.status,
+						durationMs: Date.now() - startedAt,
+					});
+					assertOk(response!);
+				} else {
+					const message = messageSchema.parse(await response!.json());
+					usageSource = "provider";
+					reportedIn = message.usage?.input_tokens ?? 0;
+					reportedOut = message.usage?.output_tokens ?? 0;
+					logAiCall(options.label, {
+						attempt,
+						outcome: "completed",
+						status: response!.status,
+						stopReason: message.stop_reason ?? "unknown",
+						inputTokens: message.usage?.input_tokens,
+						outputTokens: message.usage?.output_tokens,
+						durationMs: Date.now() - startedAt,
+					});
+					if (!settle) {
+						await options.onUsage?.({
+							inputTokens: reportedIn,
+							outputTokens: reportedOut,
+						});
+					}
+					return {
+						text: message.content
+							.filter((block) => block.type === "text")
+							.map((block) => block.text ?? "")
+							.join(""),
+						truncated: message.stop_reason === "max_tokens",
+						usage: {
+							inputTokens: reportedIn,
+							outputTokens: reportedOut,
+						},
+					};
+				}
+			}
+		} finally {
+			await settle?.({
+				inputTokens: reportedIn,
+				outputTokens: reportedOut,
+				usageSource,
+				estimatedInputTokens,
+				consumedRetry: isRetry,
+				label: options.label,
 			});
-		} catch (error) {
-			// Network failures are retried; timeouts and cancellation are not.
-			if (options.signal?.aborted || attempt >= MAX_ATTEMPTS || !(error instanceof TypeError)) throw error;
-			options.onRetry?.();
-			await sleep(retryDelayMs(attempt, null), options.signal);
+		}
+
+		if (shouldRetry) {
+			await sleep(retryStatus !== undefined ? retryDelayMs(attempt, retryAfter) : retryDelayMs(attempt, null), options.signal);
 			continue;
 		}
-		if (RETRYABLE_STATUS.has(response.status) && attempt < MAX_ATTEMPTS) {
-			await response.body?.cancel();
-			options.onRetry?.();
-			await sleep(retryDelayMs(attempt, response.headers.get("retry-after")), options.signal);
-			continue;
-		}
-		assertOk(response);
-		const message = messageSchema.parse(await response.json());
-		return {
-			text: message.content
-				.filter((block) => block.type === "text")
-				.map((block) => block.text ?? "")
-				.join(""),
-			truncated: message.stop_reason === "max_tokens",
-		};
 	}
 }
 
-function toPublicError(error: unknown): Error {
+export function toPublicError(error: unknown): Error {
 	if (error instanceof AiGenerationError) return error;
-	if (error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name)) {
-		return new AiGenerationError("The AI service timed out before it could finish. Try a shorter prompt and retry.");
+	if (error instanceof DOMException && error.name === "TimeoutError") {
+		return new AiGenerationError("The AI service timed out before it could finish. Try a shorter prompt and retry.", "timeout");
+	}
+	if (error instanceof DOMException && error.name === "AbortError") {
+		return new AiGenerationError("Build cancelled.", "cancelled");
 	}
 	if (error instanceof TypeError) {
-		return new AiGenerationError("Could not connect to the AI service. Check the connection and try again.");
+		return new AiGenerationError("Could not connect to the AI service. Check the connection and try again.", "network");
 	}
-	return new AiGenerationError("The AI service returned an unexpected response. Please retry.");
+	return new AiGenerationError("The AI service returned an unexpected response. Please retry.", "unknown");
 }
 
 export function parsePlan(text: string): AppPlan {
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
 	if (start === -1 || end <= start) {
-		throw new AiGenerationError("AI returned no plan. Try again.");
+		throw new AiGenerationError("AI returned no plan. Try again.", "invalid_output");
 	}
 	let json: unknown;
 	try {
 		json = JSON.parse(text.slice(start, end + 1));
 	} catch {
-		throw new AiGenerationError("AI returned an invalid plan. Try again.");
+		throw new AiGenerationError("AI returned an invalid plan. Try again.", "invalid_output");
 	}
 	const parsed = planSchema.safeParse(json);
 	if (!parsed.success) {
@@ -208,13 +316,18 @@ export function parsePlan(text: string): AppPlan {
 		console.error(
 			JSON.stringify({ event: "app_plan_invalid", field: issue?.path.join("."), message: issue?.message?.slice(0, 200) }),
 		);
-		throw new AiGenerationError("AI returned an unexpected plan. Try again.");
+		throw new AiGenerationError("AI returned an unexpected plan. Try again.", "invalid_output");
 	}
 	// Reject unsafe paths here so no generated file is requested under a path that cannot be saved.
 	const seen = new Set<string>();
 	const files: PlannedFile[] = [];
 	for (const file of parsed.data.files) {
-		const path = assertSafeProjectFilePath(file.path);
+		let path: string;
+		try {
+			path = assertSafeProjectFilePath(file.path);
+		} catch {
+			throw new AiGenerationError("The plan names a file path that cannot be saved.", "invalid_output");
+		}
 		if (seen.has(path)) continue;
 		seen.add(path);
 		files.push({ ...file, path });
@@ -222,7 +335,7 @@ export function parsePlan(text: string): AppPlan {
 	return { summary: parsed.data.summary, files };
 }
 
-async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan> {
+export async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan> {
 	const system = [
 		"You are Hambuilder's software architect. You decide which files make up a web app before any code is written.",
 		`Target template: ${input.templateName}.`,
@@ -241,13 +354,29 @@ async function planApp(apiKey: string, input: GenerationInput): Promise<AppPlan>
 		system,
 		user: userContent(input.prompt, input.images),
 		model: PLANNER_MODEL,
+		label: "plan",
 		maxTokens: PLAN_MAX_TOKENS,
 		timeoutMs: PLAN_TIMEOUT_MS,
 		signal: input.signal,
-		onRetry: () => input.onActivity?.({ kind: "retry", message: "The AI service is busy. Retrying the plan." }),
+		beforeCall: input.beforeCall,
+		onUsage: input.onUsage,
+		onRetryAttempt: input.onRetryAttempt,
+		reserveCall: input.reserveCall,
+		onRetry: (info) =>
+			input.onActivity?.({
+				kind: "retry",
+				attempt: info.attempt,
+				maxAttempts: info.maxAttempts,
+				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying plan (${info.attempt}/${info.maxAttempts - 1}).`,
+			}),
 	});
-	if (truncated) throw new AiGenerationError("The app plan was too large. Try a shorter prompt.");
-	return parsePlan(text);
+	if (truncated) throw new AiGenerationError(
+			"Planning stopped at its output limit before the file list was complete. Try again, or shorten the prompt.",
+			"truncated",
+		);
+	const plan = parsePlan(text);
+	console.info(JSON.stringify({ event: "app_plan_completed", files: plan.files.length, summaryChars: plan.summary.length }));
+	return plan;
 }
 
 // Models sometimes wrap a file in a markdown fence even when told not to.
@@ -257,7 +386,7 @@ function stripFence(text: string): string {
 	return fenced ? fenced[1] : trimmed;
 }
 
-async function writeFile(
+export async function writeFile(
 	apiKey: string,
 	input: GenerationInput,
 	plan: AppPlan,
@@ -265,7 +394,14 @@ async function writeFile(
 	current: string | null,
 	signal: AbortSignal,
 	repairErrors?: string,
+	options?: {
+		scopedPlan?: AppPlan;
+		includeImages?: boolean;
+		extraContext?: string;
+	},
 ): Promise<string> {
+	const contextPlan = options?.scopedPlan ?? plan;
+	const includeImages = options?.includeImages ?? true;
 	const system = [
 		"You are Hambuilder's code generator. You write exactly one file of a web app. Other files are being written in parallel from the same plan, so use the interfaces exactly as planned.",
 		`Target template: ${input.templateName}.`,
@@ -274,14 +410,15 @@ async function writeFile(
 		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
 		...generationRules(input.mode ?? "fullstack"),
 	].join("\n");
-	const planLines = plan.files
+	const planLines = contextPlan.files
 		.filter((item) => item.action !== "delete")
 		.map((item) => `- ${item.path}: ${item.purpose}${item.interface ? ` | interface: ${item.interface}` : ""}`)
 		.join("\n");
 	const user = [
 		`User request:\n${input.prompt}`,
 		`App summary: ${plan.summary}`,
-		`Full file plan:\n${planLines}`,
+		planLines ? `Relevant file interfaces:\n${planLines}` : "",
+		options?.extraContext ?? "",
 		`Target file: ${file.path}\nTarget purpose: ${file.purpose}\nTarget interface: ${file.interface}`,
 		current !== null
 			? `Current content of ${file.path} (edit it and keep unrelated parts unchanged):\n<current>\n${current}\n</current>`
@@ -295,29 +432,52 @@ async function writeFile(
 		.join("\n\n");
 	const { text, truncated } = await callModel(apiKey, {
 		system,
-		user: userContent(user, input.images),
+		user: userContent(user, includeImages ? input.images : undefined),
 		effort: "high",
 		maxTokens: FILE_MAX_TOKENS,
 		timeoutMs: FILE_TIMEOUT_MS,
+		label: file.path,
 		signal,
-		onRetry: () => input.onActivity?.({ kind: "retry", path: file.path, message: "The AI service is busy. Retrying." }),
+		beforeCall: input.beforeCall,
+		onUsage: input.onUsage,
+		onRetryAttempt: input.onRetryAttempt,
+		reserveCall: input.reserveCall,
+		onRetry: (info) =>
+			input.onActivity?.({
+				kind: "retry",
+				path: file.path,
+				attempt: info.attempt,
+				maxAttempts: info.maxAttempts,
+				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying ${file.path} (${info.attempt}/${info.maxAttempts - 1}).`,
+			}),
 	});
 	if (truncated) {
-		throw new AiGenerationError(`${file.path} is too large for one pass. Split it into smaller files and retry.`);
+		throw new AiGenerationError(`${file.path} is too large for one pass. Split it into smaller files and retry.`, "truncated");
 	}
 	const content = stripFence(text);
-	if (!content) throw new AiGenerationError(`The model returned an empty ${file.path}.`);
+	if (!content) throw new AiGenerationError(`The model returned an empty ${file.path}.`, "invalid_output");
 	return `${content.replace(/\s+$/, "")}\n`;
 }
 
-async function generateFile(apiKey: string, input: GenerationInput, plan: AppPlan, file: PlannedFile, signal: AbortSignal) {
+export async function generateFile(
+	apiKey: string,
+	input: GenerationInput,
+	plan: AppPlan,
+	file: PlannedFile,
+	signal: AbortSignal,
+	options?: {
+		scopedPlan?: AppPlan;
+		includeImages?: boolean;
+		extraContext?: string;
+	},
+) {
 	let current: string | null = null;
 	if (file.action === "edit") {
 		input.onActivity?.({ kind: "read", path: file.path });
 		current = await input.readExisting(file.path);
 	}
 	input.onActivity?.({ kind: "write", path: file.path });
-	let content = await writeFile(apiKey, input, plan, file, current, signal);
+	let content = await writeFile(apiKey, input, plan, file, current, signal, undefined, options);
 	const problemsIn = (text: string) => [
 		...findSyntaxErrors([{ path: file.path, content: text }]),
 		...placeholderProblems(file.path, text),
@@ -325,10 +485,10 @@ async function generateFile(apiKey: string, input: GenerationInput, plan: AppPla
 	let errors = problemsIn(content);
 	if (errors.length > 0) {
 		input.onActivity?.({ kind: "repair", path: file.path });
-		content = await writeFile(apiKey, input, plan, file, current, signal, errors.join("\n"));
+		content = await writeFile(apiKey, input, plan, file, current, signal, errors.join("\n"), options);
 		errors = problemsIn(content);
 		if (errors.length > 0) {
-			throw new AiGenerationError(`Generated code has problems. ${errors[0]}`);
+			throw new AiGenerationError(`Generated code has problems. ${errors[0]}`, "validation_failed");
 		}
 	}
 	input.onActivity?.({ kind: "done", path: file.path });
@@ -338,7 +498,7 @@ async function generateFile(apiKey: string, input: GenerationInput, plan: AppPla
 // Declares the packages the generated code imports but package.json does not list, before the import check, so
 // a missing declaration never costs a model repair call. A failure keeps package.json as generated; the import
 // check and the preview then report the problem.
-async function syncGeneratedDependencies(
+export async function syncGeneratedDependencies(
 	input: GenerationInput,
 	files: { path: string; content: string }[],
 ): Promise<{ path: string; content: string }[]> {
@@ -362,7 +522,7 @@ async function syncGeneratedDependencies(
 
 // Checks imports across the finished project and repairs each file that has a broken one. A file is
 // repaired once; problems that remain are logged and left for the preview to show, so the build still saves.
-async function repairImportProblems(
+export async function repairImportProblems(
 	apiKey: string,
 	input: GenerationInput,
 	plan: AppPlan,
@@ -459,7 +619,7 @@ export async function findUnrenderedComponents(
 }
 
 // Adds the components nothing renders to the entry screen, so every generated screen is visible.
-async function wireUnrenderedComponents(
+export async function wireUnrenderedComponents(
 	apiKey: string,
 	input: GenerationInput,
 	plan: AppPlan,
@@ -490,6 +650,34 @@ async function wireUnrenderedComponents(
 	return [...files.filter((file) => file.path !== entry), { path: entry, content }];
 }
 
+// What the user sees when planning fails. Each reason names the cause; nothing is hidden behind a generic message.
+export function plannerFailureSummary(reason: AiFailureReason): string {
+	switch (reason) {
+		case "truncated":
+			return "Planning ran out of output space before the file list was complete.";
+		case "timeout":
+			return "Planning timed out.";
+		case "network":
+			return "The AI service could not be reached.";
+		case "http":
+			return "The AI service returned an HTTP error.";
+		case "rate_limited":
+			return "The AI service is temporarily rate-limited.";
+		case "invalid_output":
+			return "The planner returned a plan that could not be used.";
+		case "validation_failed":
+			return "The planned app failed consistency checks.";
+		case "budget_exceeded":
+			return "The build reached its resource budget.";
+		case "conflict":
+			return "The project changed during planning.";
+		case "cancelled":
+			return "Planning was cancelled.";
+		default:
+			return "Planning failed unexpectedly.";
+	}
+}
+
 export async function generateAppChangesInParallel(apiKey: string, input: GenerationInput) {
 	const startedAt = Date.now();
 	// Show progress at once and keep it moving while the planner works, instead of waiting for the first plan.
@@ -504,21 +692,28 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 	} catch (error) {
 		clearInterval(heartbeat);
 		if (input.signal?.aborted) throw error;
+		const reason = classifyFailure(error);
 		console.error(
 			JSON.stringify({
 				event: "app_plan_failed",
+				reason,
+				durationMs: Date.now() - startedAt,
 				errorName: error instanceof Error ? error.name : "UnknownError",
 				errorMessage: error instanceof Error ? error.message.slice(0, 300) : "Unknown error",
 			}),
 		);
-		// A failed plan falls back to the single-call generator, so the build still finishes.
-		input.onActivity?.({ kind: "plan", message: "Planning was unavailable, so the app is written in one pass." });
+		// A failed plan falls back to the single-call generator only when explicitly used outside the phased orchestrator.
+		input.onActivity?.({ kind: "plan", message: `${plannerFailureSummary(reason)} The app is written in one pass.` });
 		return generateStructuredAppChanges(apiKey, {
 			prompt: input.prompt,
 			templateName: input.templateName,
 			existingPaths: input.existingPaths,
+			mode: input.mode,
+			images: input.images,
 			signal: input.signal,
 			onFile: input.onFile,
+			beforeCall: input.beforeCall,
+			onUsage: input.onUsage,
 		});
 	}
 	clearInterval(heartbeat);

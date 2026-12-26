@@ -1,0 +1,866 @@
+import { env, SELF } from "cloudflare:test";
+import { and, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/d1";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import app from "../src/index";
+import { startOrchestratedGeneration } from "../src/ai/orchestrator";
+import { generationRun, usageRecord } from "../src/db/schema";
+
+const API_ORIGIN = "https://builder.test";
+const APP_ORIGIN = "http://localhost";
+let nextIp = 120;
+
+async function createUserProject(name = "Orchestrator App") {
+	const email = `orch-${crypto.randomUUID()}@example.test`;
+	const signUp = await SELF.fetch(`${API_ORIGIN}/api/auth/sign-up/email`, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Origin: APP_ORIGIN,
+			"CF-Connecting-IP": `198.51.102.${nextIp++}`,
+		},
+		body: JSON.stringify({ name: "Orch Tester", email, password: "strong-test-password-2026" }),
+	});
+	expect(signUp.status).toBe(200);
+	const cookie = signUp.headers.get("set-cookie")?.split(";", 1)[0] ?? "";
+
+	const orgRes = await SELF.fetch(`${API_ORIGIN}/api/auth/organization/create`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+		body: JSON.stringify({ name: `Org ${crypto.randomUUID().slice(0, 8)}`, slug: `org-${crypto.randomUUID().slice(0, 8)}` }),
+	});
+	expect(orgRes.status).toBe(200);
+	const orgId = ((await orgRes.json()) as { id: string }).id;
+
+	const projRes = await SELF.fetch(`${API_ORIGIN}/api/projects`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+		body: JSON.stringify({ organizationId: orgId, name }),
+	});
+	expect(projRes.status).toBe(201);
+	const project = (await projRes.json()) as { id: string };
+	return { cookie, orgId, projectId: project.id };
+}
+
+function aiJsonResponse(payload: unknown, stopReason = "end_turn", inputTokens = 300, outputTokens = 200) {
+	return Response.json({
+		content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }],
+		stop_reason: stopReason,
+		usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+	});
+}
+
+function sampleRequirements(authRequired = true) {
+	return {
+		appTitle: "Ledger Studio",
+		summary: "Ledger and invoice app",
+		mustPreserveRequirements: ["Track invoices", "Support role permissions"],
+		userRoles: ["admin", "member"],
+		features: ["Invoice list", "Approval workflow"],
+		dataEntities: ["invoices"],
+		authRequired,
+		storageRequired: false,
+		visualRequirements: ["Clean emerald theme"],
+		constraints: [],
+	};
+}
+
+function sampleArchitecture(authRequired = true) {
+	return {
+		summary: "Ledger Studio with invoices and approvals",
+		designTokens: "Emerald and zinc palette",
+		dataModel: [{ table: "invoices", columns: ["id", "title", "amount"], relations: [] }],
+		apiContracts: [{ method: "GET", path: "/api/invoices", authRequired, summary: "List invoices" }],
+		authAndSecurity: { authRequired, rules: ["Require user on write"], secretNames: [] },
+		sharedTypes: [{ path: "src/lib/types.ts", exports: ["Invoice"], description: "Shared invoice type" }],
+		moduleGroups: [
+			{
+				groupKey: "ui",
+				layer: "ui",
+				description: "Invoice UI",
+				targetPaths: ["src/lib/types.ts", "src/components/InvoiceCard.tsx", "src/Home.tsx"],
+			},
+		],
+	};
+}
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
+});
+
+describe("orchestrated phased generation routes", () => {
+	it("runs phased planning, tracks ai_tokens, persists checkpoints, and resumes after failure without repeating completed phases", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject();
+		const attacker = await createUserProject("Attacker App");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		let phaseCalls: string[] = [];
+		let failSecondFile = true;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (!url.startsWith("https://api.anthropic.com/")) {
+					return new Response("Not found", { status: 404 });
+				}
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const userRaw = body.messages[0]?.content;
+				const user = typeof userRaw === "string" ? userRaw : JSON.stringify(userRaw);
+
+				if (sys.includes("requirements analyst")) {
+					phaseCalls.push("requirements");
+					return aiJsonResponse(sampleRequirements(true));
+				}
+				if (sys.includes("software architect")) {
+					phaseCalls.push("architecture");
+					return aiJsonResponse(sampleArchitecture(true));
+				}
+				if (sys.includes("backend architect")) {
+					phaseCalls.push("backend");
+					return aiJsonResponse({
+						files: [
+							{
+								path: "migrations/0003_invoices.sql",
+								action: "create",
+								purpose: "Create invoices table",
+								interface: "invoices table",
+								imports: [],
+							},
+						],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					phaseCalls.push("files_ui");
+					return aiJsonResponse({
+						files: [
+							{ path: "src/lib/types.ts", action: "create", purpose: "Types", interface: "export type Invoice", imports: [] },
+							{
+								path: "src/components/InvoiceCard.tsx",
+								action: "create",
+								purpose: "Card",
+								interface: "export function InvoiceCard()",
+								imports: ["../lib/types"],
+							},
+							{
+								path: "src/Home.tsx",
+								action: "edit",
+								purpose: "Home",
+								interface: "export function Home()",
+								imports: ["./components/InvoiceCard", "./lib/types"],
+							},
+						],
+					});
+				}
+				if (user.includes("Target file: migrations/0003_invoices.sql")) {
+					phaseCalls.push("file:migration");
+					return aiJsonResponse("CREATE TABLE invoices (id INTEGER PRIMARY KEY, title TEXT NOT NULL);");
+				}
+				if (user.includes("Target file: src/lib/types.ts")) {
+					phaseCalls.push("file:types");
+					return aiJsonResponse("export type Invoice = { id: number; title: string };");
+				}
+				if (user.includes("Target file: src/components/InvoiceCard.tsx")) {
+					phaseCalls.push("file:card");
+					if (failSecondFile) {
+						failSecondFile = false;
+						return new Response("upstream failure", { status: 400 });
+					}
+					return aiJsonResponse('import type { Invoice } from "../lib/types";\nexport function InvoiceCard({ item }: { item: Invoice }) { return <div>{item.title}</div>; }');
+				}
+				if (user.includes("Target file: src/Home.tsx")) {
+					phaseCalls.push("file:home");
+					return aiJsonResponse('import { InvoiceCard } from "./components/InvoiceCard";\nexport function Home() { return <InvoiceCard item={{ id: 1, title: "A" }} />; }');
+				}
+				throw new Error(`Unexpected prompt: ${sys.slice(0, 80)}`);
+			}),
+		);
+
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+		const complexPrompt =
+			"Build a multi-role Ledger Studio dashboard with invoice approval workflow, audit views, and role permissions.\n- Track invoices\n- Support role permissions";
+
+		// 1. Initial attempt fails mid-wave on InvoiceCard.tsx (HTTP 400) -> no silent single-pass downgrade, no version committed.
+		const failedRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{ method: "POST", headers, body: JSON.stringify({ prompt: complexPrompt }) },
+			aiEnv,
+		);
+		expect(failedRes.status).toBe(502);
+		const failedBody = (await failedRes.json()) as { runId: string; resumable: boolean; reason: string };
+		expect(failedBody.resumable).toBe(true);
+		expect(failedBody.reason).toBe("http");
+
+		// Project versions remain empty so failed build did not touch project_head.
+		const versionsBefore = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, { headers: { Cookie: cookie } });
+		expect(((await versionsBefore.json()) as { versions: unknown[] }).versions).toHaveLength(0);
+
+		// Cross-tenant isolation: attacker cannot read or resume this project's run.
+		const attackerGet = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/generations/${failedBody.runId}`, {
+			headers: { Cookie: attacker.cookie },
+		});
+		expect(attackerGet.status).toBe(404);
+
+		// 2. Resume reuses requirements/architecture/backend/files_ui + already-saved migration & types!
+		phaseCalls = [];
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${failedBody.runId}/resume`,
+			{ method: "POST", headers },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const resumed = (await resumeRes.json()) as { version: { id: string; revisionNumber: number } };
+		expect(resumed.version.revisionNumber).toBe(1);
+		expect(phaseCalls).not.toContain("requirements");
+		expect(phaseCalls).not.toContain("architecture");
+		expect(phaseCalls).not.toContain("backend");
+		expect(phaseCalls).not.toContain("files_ui");
+		expect(phaseCalls).not.toContain("file:migration");
+		expect(phaseCalls).not.toContain("file:types");
+		expect(phaseCalls).toContain("file:card");
+
+		// Usage records include ai_tokens across both failed + resumed calls.
+		const db = drizzle(env.DB);
+		const tokens = await db
+			.select()
+			.from(usageRecord)
+			.where(and(eq(usageRecord.projectId, projectId), eq(usageRecord.kind, "ai_tokens")));
+		expect(tokens.length).toBeGreaterThan(0);
+
+		// Resuming an already-completed run is rejected with 409.
+		const secondResume = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${failedBody.runId}/resume`,
+			{ method: "POST", headers },
+			aiEnv,
+		);
+		expect(secondResume.status).toBe(409);
+	});
+
+	it("preserves frontend-only mode and images, and rejects stale checkpoints after manual edits", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Image UI");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+
+		let sawImageInUi = false;
+		let failOnce = true;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const content = body.messages[0]?.content;
+				if (Array.isArray(content) && content.some((b: { type?: string }) => b.type === "image")) {
+					sawImageInUi = true;
+				}
+				if (sys.includes("requirements analyst")) return aiJsonResponse(sampleRequirements(false));
+				if (sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(false),
+						dataModel: [],
+						apiContracts: [],
+						authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/App.tsx"] }],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/App.tsx", action: "create", purpose: "App", interface: "default App", imports: [] }],
+					});
+				}
+				if (failOnce) {
+					failOnce = false;
+					return new Response("bad", { status: 400 });
+				}
+				return aiJsonResponse("export default function App() { return <main>Styled</main>; }");
+			}),
+		);
+
+		const failRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					prompt: "Build a landing page matching this mockup",
+					templateId: "react-vite-tailwind",
+					images: [{ mediaType: "image/png", data: "AAAA" }],
+				}),
+			},
+			aiEnv,
+		);
+		expect(failRes.status).toBe(502);
+		const { runId } = (await failRes.json()) as { runId: string };
+		expect(sawImageInUi).toBe(true);
+
+		// User manually saves a revision -> baseVersionId changes -> checkpoint is now stale.
+		const saveRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				message: "Manual edit",
+				upsertFiles: [{ path: "src/App.tsx", content: "export default function App() { return <main>Manual</main>; }" }],
+				expectedVersionId: null,
+			}),
+		});
+		expect(saveRes.status).toBe(201);
+
+		const staleResume = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers },
+			aiEnv,
+		);
+		expect(staleResume.status).toBe(409);
+	});
+
+	it("stops in-flight build on cancel and prevents late completion from publishing changes", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Cancel App");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+
+		let resolveAiCall!: (res: Response) => void;
+		let aiCalled!: () => void;
+		const aiCallStarted = new Promise<void>((r) => {
+			aiCalled = r;
+		});
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				aiCalled();
+				return new Promise<Response>((resolve) => {
+					resolveAiCall = resolve;
+				});
+			}),
+		);
+
+		const buildPromise = app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					prompt: "Build a complex CRM with roles, invoices, and pipeline analytics across multiple views",
+				}),
+			},
+			aiEnv,
+		);
+
+		await aiCallStarted;
+		const listRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/generations`, { headers: { Cookie: cookie } });
+		const runs = ((await listRes.json()) as { runs: Array<{ id: string; status: string }> }).runs;
+		expect(runs).toHaveLength(1);
+		const runId = runs[0].id;
+
+		// Duplicate concurrent request must be rejected with 409.
+		const concurrent = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{ method: "POST", headers, body: JSON.stringify({ prompt: "Another build" }) },
+			aiEnv,
+		);
+		expect(concurrent.status).toBe(409);
+
+		// Cancel while AI call is still pending.
+		const cancelRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/cancel`, {
+			method: "POST",
+			headers,
+		});
+		expect(cancelRes.status).toBe(200);
+		expect(((await cancelRes.json()) as { status: string }).status).toBe("cancelled");
+
+		// Even if the in-flight AI call now resolves, the run is fenced out and must not publish a version.
+		resolveAiCall(aiJsonResponse(sampleRequirements(true)));
+		const finalRes = await buildPromise;
+		expect(finalRes.status).toBe(409);
+
+		const versions = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, { headers: { Cookie: cookie } });
+		expect(((await versions.json()) as { versions: unknown[] }).versions).toHaveLength(0);
+	});
+
+	it("marks browser disconnection as paused/resumable and enforces feature flag without silent single-pass downgrade", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Disconnect & Flag");
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+		const controller = new AbortController();
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.body && String(init.body).includes("requirements analyst")) {
+					controller.abort();
+					throw new DOMException("Client disconnected", "AbortError");
+				}
+				return Response.json({
+					content: [{ type: "text", text: '{"summary":"cut' }],
+					stop_reason: "max_tokens",
+					usage: { input_tokens: 100, output_tokens: 16000 },
+				});
+			}),
+		);
+
+		const disconnectedRes = await app.request(
+			new Request(`${API_ORIGIN}/api/projects/${projectId}/generate`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({ prompt: "Build a multi-tenant booking system with calendar and roles" }),
+				signal: controller.signal,
+			}),
+			undefined,
+			{ ...env, ANTHROPIC_API_KEY: "test-key" },
+		);
+		expect(disconnectedRes.status).toBe(409);
+
+		const db = drizzle(env.DB);
+		const [pausedRun] = await db.select().from(generationRun).where(eq(generationRun.projectId, projectId));
+		expect(pausedRun.status).toBe("paused");
+
+		// Clean paused state before testing feature flag disabled path.
+		await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/generations/${pausedRun.id}/cancel`, {
+			method: "POST",
+			headers,
+		});
+
+		// With PHASED_GENERATION_ENABLED=false, truncated legacy planner must fail cleanly (no silent single-pass downgrade).
+		const flagOffRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({ prompt: "Build a multi-tenant booking system with calendar and roles" }),
+			},
+			{ ...env, ANTHROPIC_API_KEY: "test-key", PHASED_GENERATION_ENABLED: "false" },
+		);
+		expect(flagOffRes.status).toBe(502);
+	});
+
+	it("enforces cumulative AI token budgets across /ai, /ai/batch, and /generate", async () => {
+		const { cookie, orgId, projectId } = await createUserProject("Budget App");
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+		const db = drizzle(env.DB);
+
+		const session = (await (
+			await SELF.fetch(`${API_ORIGIN}/api/auth/get-session`, { headers: { Cookie: cookie } })
+		).json()) as { user: { id: string } };
+
+		await db.insert(usageRecord).values({
+			id: crypto.randomUUID(),
+			organizationId: orgId,
+			projectId,
+			userId: session.user.id,
+			kind: "ai_tokens",
+			quantity: 4_000_000,
+			metadataJson: null,
+			createdAt: new Date(),
+		});
+
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+		const aiRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/ai`,
+			{ method: "POST", headers, body: JSON.stringify({ prompt: "Hello" }) },
+			aiEnv,
+		);
+		expect(aiRes.status).toBe(429);
+
+		const batchRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/ai/batch`,
+			{ method: "POST", headers, body: JSON.stringify({ prompts: ["Hello"] }) },
+			aiEnv,
+		);
+		expect(batchRes.status).toBe(429);
+
+		const genRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{ method: "POST", headers, body: JSON.stringify({ prompt: "Build a dashboard" }) },
+			aiEnv,
+		);
+		expect(genRes.status).toBe(429);
+	});
+
+	it("streams structured progress events (run, stages, activeFiles, waitingOnModel, checkpoint, validate) over SSE", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("SSE Progress App");
+		const headers = {
+			"Content-Type": "application/json",
+			Accept: "text/event-stream",
+			Origin: APP_ORIGIN,
+			Cookie: cookie,
+		};
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("requirements analyst")) return aiJsonResponse(sampleRequirements(false));
+				if (sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(false),
+						dataModel: [],
+						apiContracts: [],
+						authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+						moduleGroups: [
+							{
+								groupKey: "ui",
+								layer: "ui",
+								description: "UI",
+								targetPaths: ["src/lib/types.ts", "src/Home.tsx"],
+							},
+						],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [
+							{ path: "src/lib/types.ts", action: "create", purpose: "Shared types", interface: "Item", imports: [] },
+							{
+								path: "src/Home.tsx",
+								action: "edit",
+								purpose: "Home view",
+								interface: "export function Home()",
+								imports: ["./lib/types"],
+							},
+						],
+					});
+				}
+				const user = JSON.stringify((JSON.parse(String(init?.body)) as { messages: Array<{ content: unknown }> }).messages);
+				if (user.includes("Target file: src/lib/types.ts")) {
+					return aiJsonResponse("export interface Item { id: string; }\n");
+				}
+				return aiJsonResponse('import type { Item } from "./lib/types";\nexport function Home() { const x: Item = { id: "1" }; return <div>{x.id}</div>; }\n');
+			}),
+		);
+
+		const sseRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					prompt:
+						"Build a multi-role Ledger Studio dashboard with invoice approval workflow, audit views, and role permissions.\n- Track invoices\n- Support role permissions",
+					templateId: "react-vite-tailwind",
+				}),
+			},
+			{ ...env, ANTHROPIC_API_KEY: "test-key" },
+		);
+		expect(sseRes.status).toBe(200);
+		expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+
+		const rawSse = await sseRes.text();
+		const parsedEvents = rawSse
+			.split("\n\n")
+			.map((block) => block.trim())
+			.filter(Boolean)
+			.map((block) => {
+				let eventName = "message";
+				const dataLines: string[] = [];
+				for (const line of block.split("\n")) {
+					if (line.startsWith("event:")) eventName = line.slice(6).trim();
+					else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+				}
+				return { event: eventName, data: JSON.parse(dataLines.join("\n")) as Record<string, unknown> };
+			});
+
+		const runEvents = parsedEvents.filter((e) => e.event === "run");
+		expect(runEvents.length).toBeGreaterThanOrEqual(1);
+		expect(typeof runEvents[0]?.data.runId).toBe("string");
+		expect(typeof runEvents[0]?.data.startedAt).toBe("number");
+
+		const progressEvents = parsedEvents.filter((e) => e.event === "progress").map((e) => e.data);
+		expect(progressEvents.some((p) => p.stage === "analyzing_requirements")).toBe(true);
+		expect(progressEvents.some((p) => p.stage === "planning_architecture" && p.waitingOnModel === true)).toBe(true);
+		expect(
+			progressEvents.some(
+				(p) =>
+					p.stage === "generating_files" &&
+					Array.isArray(p.activeFiles) &&
+					(p.activeFiles as string[]).length > 0,
+			),
+		).toBe(true);
+		expect(progressEvents.some((p) => p.stage === "validating_dependencies")).toBe(true);
+		expect(progressEvents.some((p) => p.stage === "saving_app")).toBe(true);
+
+		const terminalIndex = parsedEvents.findIndex(
+			(e) => e.event === "progress" && e.data.stage === "completed" && e.data.phaseStatus === "completed",
+		);
+		expect(terminalIndex).toBeGreaterThan(0);
+		// No extra progress/activity/file events are emitted after the terminal completion progress event.
+		const postTerminalNonResult = parsedEvents.slice(terminalIndex + 1).filter((e) => e.event !== "result");
+		expect(postTerminalNonResult).toEqual([]);
+
+		const activityEvents = parsedEvents.filter((e) => e.event === "activity").map((e) => e.data);
+		expect(activityEvents.some((a) => a.kind === "checkpoint")).toBe(true);
+		expect(activityEvents.some((a) => a.kind === "validate")).toBe(true);
+
+		const resultEvent = parsedEvents.find((e) => e.event === "result");
+		expect(resultEvent?.data.status).toBe(201);
+	});
+
+	it("aborts an in-flight AI fetch on /cancel without external resolution", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Active Cancel Abort");
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		let fetchStarted!: () => void;
+		const startedPromise = new Promise<void>((r) => {
+			fetchStarted = r;
+		});
+		let observedAbortSignal = false;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+				if (!url.startsWith("https://api.anthropic.com/")) {
+					return Promise.resolve(new Response("Not found", { status: 404 }));
+				}
+				fetchStarted();
+				return new Promise<Response>((_resolve, reject) => {
+					const rejectAbort = () => {
+						observedAbortSignal = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					};
+					if (init?.signal?.aborted) {
+						rejectAbort();
+						return;
+					}
+					init?.signal?.addEventListener("abort", rejectAbort, { once: true });
+				});
+			}),
+		);
+
+		const buildPromise = app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					prompt: "Build a complex CRM with roles, invoices, and pipeline analytics across views",
+				}),
+			},
+			aiEnv,
+		);
+
+		await startedPromise;
+		const listRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations`,
+			{ headers: { Cookie: cookie } },
+			aiEnv,
+		);
+		const runId = ((await listRes.json()) as { runs: Array<{ id: string }> }).runs[0].id;
+
+		const cancelRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/cancel`,
+			{ method: "POST", headers },
+			aiEnv,
+		);
+		expect(cancelRes.status).toBe(200);
+
+		const buildRes = await buildPromise;
+		expect(observedAbortSignal).toBe(true);
+		expect(buildRes.status).toBe(409);
+	});
+
+	it("enforces cumulative MAX_RETRIES_PER_BUILD across phases and rejects >MAX_FILES_PER_PROJECT incremental updates", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Retry & File Limit App");
+		const headers = { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie };
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		// 1. Seed initial 80-file working version, then exceed MAX_FILES_PER_PROJECT (150) incrementally via POST /versions.
+		const batchOne = Array.from({ length: 80 }, (_, i) => ({
+			path: `src/comp/FileA${i}.tsx`,
+			content: `export const FileA${i} = () => null;\n`,
+		}));
+		const initialSave = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				message: "Initial 80 files",
+				upsertFiles: batchOne,
+				deletePaths: [],
+			}),
+		});
+		expect(initialSave.status).toBe(201);
+
+		const batchTwo = Array.from({ length: 75 }, (_, i) => ({
+			path: `src/comp/FileB${i}.tsx`,
+			content: `export const FileB${i} = () => null;\n`,
+		}));
+		const overFileLimit = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				message: "Exceed file limit incrementally",
+				upsertFiles: batchTwo,
+				deletePaths: [],
+			}),
+		});
+		expect(overFileLimit.status).toBe(400);
+		expect(((await overFileLimit.json()) as { error: string }).error).toContain("150-file");
+
+		// Reset version head check isn't polluted: only the first 80-file version exists.
+		const versionsRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, { headers: { Cookie: cookie } });
+		expect(((await versionsRes.json()) as { versions: unknown[] }).versions).toHaveLength(1);
+
+		// 2. Cumulative retries across multiple planned files hit MAX_RETRIES_PER_BUILD (20) and abort with 429.
+		let fileCounter = 0;
+		const generatedNames = Array.from({ length: 10 }, (_, i) => `src/components/Item${i}.tsx`);
+		const retryCountsByFile = new Map<string, number>();
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = JSON.stringify(body.messages);
+				if (sys.includes("requirements analyst")) return aiJsonResponse(sampleRequirements(false));
+				if (sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(false),
+						dataModel: [],
+						apiContracts: [],
+						authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: generatedNames }],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: generatedNames.map((path, idx) => ({
+							path,
+							action: "create",
+							purpose: `Item ${idx}`,
+							interface: `export function Item${idx}()`,
+							imports: [],
+						})),
+					});
+				}
+				// Each file fails with 2 retries (below per-call limit 4) until cumulative build retries hit 20.
+				const match = /Target file: (src\/components\/Item\d+\.tsx)/.exec(user);
+				const filePath = match?.[1] ?? `f-${fileCounter++}`;
+				const seen = (retryCountsByFile.get(filePath) ?? 0) + 1;
+				retryCountsByFile.set(filePath, seen);
+				if (seen <= 3) {
+					return new Response("busy", { status: 429, headers: { "retry-after": "0" } });
+				}
+				return aiJsonResponse(`export function Item() { return null; }\n`);
+			}),
+		);
+
+		const retryExhaustRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					prompt: "Build a multi-role Ledger Studio dashboard with invoice approval workflow, audit views, and role permissions.\n- Track invoices\n- Support role permissions",
+					templateId: "react-vite-tailwind",
+				}),
+			},
+			aiEnv,
+		);
+		expect(retryExhaustRes.status).toBe(429);
+		const retryJson = (await retryExhaustRes.json()) as { reason?: string; error?: string };
+		expect(retryJson.reason).toBe("budget_exceeded");
+	});
+
+	it("keeps lock alive with periodic renewal during slow AI calls >90s under mocked timers", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const { cookie, orgId, projectId } = await createUserProject("Slow Plan Lock App");
+		const session = (await (
+			await SELF.fetch(`${API_ORIGIN}/api/auth/get-session`, { headers: { Cookie: cookie } })
+		).json()) as { user: { id: string } };
+		const db = drizzle(env.DB);
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+		try {
+			vi.setSystemTime(new Date("2026-12-26T14:00:00Z"));
+			let markArchStarted!: () => void;
+			const archStarted = new Promise<void>((r) => {
+				markArchStarted = r;
+			});
+
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+					const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+					const sys = body.system[0]?.text ?? "";
+					if (sys.includes("requirements analyst")) return aiJsonResponse(sampleRequirements(false));
+					if (sys.includes("software architect")) {
+						// Slow planning AI response taking 115s (>90s lock TTL).
+						await new Promise<void>((resolve, reject) => {
+							const timer = setTimeout(resolve, 115_000);
+							init?.signal?.addEventListener("abort", () => {
+								clearTimeout(timer);
+								reject(new DOMException("Aborted", "AbortError"));
+							});
+							markArchStarted();
+						});
+						return aiJsonResponse({
+							...sampleArchitecture(false),
+							dataModel: [],
+							apiContracts: [],
+							authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+							moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/App.tsx"] }],
+						});
+					}
+					if (sys.includes("frontend & shared-module planner")) {
+						return aiJsonResponse({
+							files: [{ path: "src/App.tsx", action: "edit", purpose: "App", interface: "default App", imports: [] }],
+						});
+					}
+					return aiJsonResponse('export default function App() { return <main>Slow Success</main>; }\n');
+				}),
+			);
+
+			const runPromise = startOrchestratedGeneration(db, env.STORAGE, {
+				apiKey: "test-key",
+				orgId,
+				projectId,
+				userId: session.user.id,
+				prompt: "Build a complex CRM with roles, invoices, and pipeline analytics across views",
+				requestedTemplate: "react-vite-tailwind",
+				lockTtlMs: 90_000,
+				lockRenewIntervalMs: 30_000,
+			});
+			runPromise.catch(() => undefined);
+
+			await archStarted;
+
+			// Advance past 90s TTL (to 105s) while architecture planning request is still pending.
+			await vi.advanceTimersByTimeAsync(35_000);
+			await vi.advanceTimersByTimeAsync(35_000);
+			await vi.advanceTimersByTimeAsync(35_000);
+
+			// Competing generation at 105s must still be blocked because periodic renewal kept the lock active.
+			await expect(
+				startOrchestratedGeneration(db, env.STORAGE, {
+					apiKey: "test-key",
+					orgId,
+					projectId,
+					userId: session.user.id,
+					prompt: "Competing build",
+					requestedTemplate: "react-vite-tailwind",
+				}),
+			).rejects.toMatchObject({ name: "GenerationConflictError" });
+
+			// Complete remaining wait -> succeeds cleanly and publishes version.
+			await vi.advanceTimersByTimeAsync(20_000);
+			const result = await runPromise;
+			expect(result.version.revisionNumber).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});

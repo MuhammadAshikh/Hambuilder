@@ -2,12 +2,12 @@ import Editor from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	ArrowLeft,
-	Check,
 	Cloud,
 	Code2,
 	Download,
 	Eye,
 	FileCode2,
+	Loader2,
 	Monitor,
 	RefreshCw,
 	Rocket,
@@ -20,10 +20,24 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import { PromptLengthHint, promptLengthOver } from "./prompt-length-hint";
-import { customDomainSchema, type BuildStep, type ProjectDatabaseAskResult, type ProjectResponse } from "@hambuilder/shared-types";
-import { BuildHistory, LiveBuild, stepFromActivity } from "./build-history";
+import {
+	customDomainSchema,
+	type GenerationProgressEvent,
+	type GenerationStage,
+	type ProjectDatabaseAskResult,
+	type ProjectResponse,
+} from "@hambuilder/shared-types";
+import { BuildHistory } from "./build-history";
+import {
+	LIVE_BUILD_STAGES,
+	LiveBuildPanel,
+	type LiveActivityEntry,
+	type LiveBuildStatus,
+	type StageTiming,
+} from "./live-build-panel";
 import {
 	ApiError,
+	cancelProjectGeneration,
 	commitProjectRevision,
 	syncProjectDependencies,
 	createProjectDatabaseRow,
@@ -31,14 +45,17 @@ import {
 	deployProject,
 	exportProjectBundle,
 	generateProjectApp,
+	GenerationRequestError,
 	type GenerationActivity,
 	getProjectBackend,
 	getProjectDatabase,
 	getProjectDatabaseRow,
 	getProjectDatabaseTable,
+	listProjectGenerations,
 	listProjectVersions,
 	listProjectSecrets,
 	provisionProjectDatabase,
+	resumeProjectGeneration,
 	syncPreviewDatabase,
 	restoreProjectVersion,
 	askProjectDatabase,
@@ -70,10 +87,9 @@ type DeviceMode = "desktop" | "mobile";
 type LeftTab = "build" | "database";
 type DatabaseSection = "overview" | "tables" | "sql" | "secret" | "auth" | "storage" | "deploy";
 type CloudEnvironment = "preview" | "production";
-type GenerationStage = "starting" | "reviewing" | "generating" | "saving" | "finalizing";
 type GenerationFileActivity = { path: string; action: "Editing" | "Adding" };
 
-// Short, human-readable line for one live build event (read, write, repair, done, retry).
+// Short, human-readable line for one live build event (read, write, repair, done, retry, checkpoint, validate).
 function describeActivity(activity: GenerationActivity): string {
 	switch (activity.kind) {
 		case "plan":
@@ -83,12 +99,23 @@ function describeActivity(activity: GenerationActivity): string {
 		case "write":
 			return `Writing ${activity.path}`;
 		case "repair":
-			return `Fixing syntax errors in ${activity.path}`;
+			return `Fixing errors in ${activity.path}`;
 		case "done":
 			return `Finished ${activity.path}`;
 		case "retry":
 			return activity.message ?? "Retrying.";
+		case "checkpoint":
+			return activity.message ?? "Saved generation checkpoint.";
+		case "validate":
+			return activity.message ?? (activity.path ? `Validated ${activity.path}` : "Validated dependencies and integration.");
 	}
+}
+
+function parseApiTimestamp(raw: string | null | undefined): number | null {
+	if (!raw) return null;
+	const normalized = raw.includes("T") ? raw : `${raw.replace(" ", "T")}Z`;
+	const parsed = Date.parse(normalized);
+	return Number.isNaN(parsed) ? null : parsed;
 }
 
 type ChatImage = {
@@ -112,12 +139,7 @@ function readAsBase64(file: File): Promise<string> {
 	});
 }
 
-const GENERATION_STAGES: { id: GenerationStage; label: string }[] = [
-	{ id: "reviewing", label: "Reviewing existing project files" },
-	{ id: "generating", label: "Building app files" },
-	{ id: "saving", label: "Saving your build" },
-	{ id: "finalizing", label: "Finishing up" },
-];
+// Stage metadata lives in LIVE_BUILD_STAGES (imported from ./live-build-panel).
 
 const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 	{ id: "overview", label: "Overview" },
@@ -402,20 +424,54 @@ export function BuilderStudio({
 	const [selectedPath, setSelectedPath] = useState<string>("");
 	const [draftFiles, setDraftFiles] = useState<Record<string, string>>({});
 	const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set());
-	const [liveSteps, setLiveSteps] = useState<BuildStep[]>([]);
 	const [deployedUrl, setDeployedUrl] = useState<string | null>(null);
 	const [streamedFiles, setStreamedFiles] = useState<GenerationFileActivity[]>([]);
-	const [activityLog, setActivityLog] = useState<{ id: number; text: string }[]>([]);
+	const [activityLog, setActivityLog] = useState<LiveActivityEntry[]>([]);
 	const activityCounterRef = useRef(0);
-	function appendActivity(activity: GenerationActivity) {
+	const streamEpochRef = useRef(0);
+	const terminalReachedRef = useRef(false);
+	const cancelRequestedRef = useRef(false);
+	const activeRunIdRef = useRef<string | null>(null);
+	const generationStageRef = useRef<GenerationStage>("analyzing_requirements");
+
+	const [liveStatus, setLiveStatus] = useState<"idle" | LiveBuildStatus>("idle");
+	const [stageTimings, setStageTimings] = useState<Record<string, StageTiming>>({});
+	const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+	const [runEndedAt, setRunEndedAt] = useState<number | null>(null);
+	const [activeFiles, setActiveFiles] = useState<string[]>([]);
+	const [waitingOnModel, setWaitingOnModel] = useState(false);
+	const [requestLabel, setRequestLabel] = useState<string | null>(null);
+	const [currentItem, setCurrentItem] = useState<string | null>(null);
+	const [lastHeartbeatAt, setLastHeartbeatAt] = useState<number | null>(null);
+	const [connectionState, setConnectionState] = useState<"connected" | "disconnected">("connected");
+	const [generationErrorDetail, setGenerationErrorDetail] = useState<{
+		message: string | null;
+		reason: string | null;
+		failedPhase: string | null;
+		resumable: boolean;
+	} | null>(null);
+	const [activeBuildPrompt, setActiveBuildPrompt] = useState("");
+
+	function appendActivity(epoch: number, activity: GenerationActivity) {
+		if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
 		const text = describeActivity(activity);
 		const id = ++activityCounterRef.current;
-		// Plan lines stay in the build progress panel; the Building card shows the files as they are written.
-		const step = activity.kind === "plan" ? null : stepFromActivity(activity);
-		if (step) setLiveSteps((items) => [...items, step]);
-		setActivityLog((items) => [...items.slice(-199), { id, text }]);
+		const timestamp = activity.timestamp ?? Date.now();
+		setActivityLog((items) => [
+			...items.slice(-199),
+			{
+				id,
+				kind: activity.kind,
+				path: activity.path,
+				text,
+				timestamp,
+			},
+		]);
 	}
-	const [generationStage, setGenerationStage] = useState<GenerationStage>("starting");
+	const [generationStage, setGenerationStage] = useState<GenerationStage>("analyzing_requirements");
+	const [generationCounts, setGenerationCounts] = useState<{ completedFiles?: number; totalPlannedFiles?: number }>({});
+	const [activeRunId, setActiveRunId] = useState<string | null>(null);
+	const [visitedStages, setVisitedStages] = useState<Set<GenerationStage>>(() => new Set(["analyzing_requirements"]));
 	const buildAbortControllerRef = useRef<AbortController | null>(null);
 	const activeBuildPromptRef = useRef("");
 
@@ -425,12 +481,92 @@ export function BuilderStudio({
 		enabled: Boolean(projectId),
 	});
 
+	const generationsQuery = useQuery({
+		queryKey: ["project-generations", projectId],
+		queryFn: () => listProjectGenerations(projectId),
+		enabled: Boolean(projectId),
+	});
+
+	const latestRun = (generationsQuery.data ?? [])[0] ?? null;
+	const latestResumableRun = (generationsQuery.data ?? []).find((run) => run.resumable) ?? null;
+
 	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
-	const visibleGenerationStages = currentVersionId
-		? GENERATION_STAGES
-		: GENERATION_STAGES.filter((stage) => stage.id !== "reviewing");
-	// While the build is starting, the first visible step is the active one.
-	const generationStageIndex = Math.max(0, visibleGenerationStages.findIndex((stage) => stage.id === generationStage));
+
+	// Derive displayed progress state: live stream state takes precedence; on refresh/reload before a live
+	// session starts, surface any interrupted/paused/cancelled/failed run from the database cleanly.
+	const restoredRun =
+		liveStatus === "idle" &&
+		latestRun &&
+		(latestRun.resumable ||
+			latestRun.status === "paused" ||
+			latestRun.status === "cancelled" ||
+			latestRun.status === "failed" ||
+			latestRun.status === "running")
+			? latestRun
+			: null;
+
+	const panelStatus: LiveBuildStatus | null =
+		liveStatus !== "idle"
+			? liveStatus
+			: restoredRun
+				? restoredRun.status === "running" || restoredRun.status === "paused"
+					? "paused"
+					: restoredRun.status === "cancelled"
+						? "cancelled"
+						: "failed"
+				: null;
+
+	const restoredStageCandidate = restoredRun?.currentStage;
+	const panelStage: GenerationStage =
+		liveStatus !== "idle"
+			? generationStage
+			: restoredStageCandidate && LIVE_BUILD_STAGES.some((stage) => stage.id === restoredStageCandidate)
+				? restoredStageCandidate
+				: restoredRun?.failedPhase && LIVE_BUILD_STAGES.some((stage) => stage.id === restoredRun.failedPhase)
+					? (restoredRun.failedPhase as GenerationStage)
+					: (restoredRun?.completedFiles ?? 0) > 0
+						? "generating_files"
+						: "analyzing_requirements";
+
+	const visibleGenerationStages = LIVE_BUILD_STAGES.filter(
+		(stage) =>
+			(stage.id !== "planning_backend" && stage.id !== "repairing_errors") ||
+			(liveStatus !== "idle" ? visitedStages.has(stage.id) : false) ||
+			panelStage === stage.id,
+	);
+	const panelCompletedFiles =
+		liveStatus !== "idle" ? (generationCounts.completedFiles ?? streamedFiles.length) : (restoredRun?.completedFiles ?? 0);
+	const panelTotalPlannedFiles =
+		liveStatus !== "idle" ? (generationCounts.totalPlannedFiles ?? 0) : (restoredRun?.totalPlannedFiles ?? 0);
+	const panelRunStartedAt =
+		liveStatus !== "idle" ? runStartedAt : parseApiTimestamp(restoredRun?.createdAt);
+	const panelRunEndedAt =
+		liveStatus !== "idle" ? runEndedAt : parseApiTimestamp(restoredRun?.updatedAt);
+	const panelConnectionState: "connected" | "disconnected" =
+		liveStatus !== "idle" ? connectionState : "disconnected";
+	const panelRequestLabel =
+		liveStatus !== "idle"
+			? requestLabel
+			: restoredRun
+				? restoredRun.status === "running"
+					? "Previous connection interrupted before completion."
+					: restoredRun.status === "paused"
+						? "Build paused at saved checkpoint."
+						: restoredRun.status === "cancelled"
+							? "Build stopped at saved checkpoint."
+							: "Build did not complete."
+				: null;
+	const panelErrorMessage =
+		liveStatus !== "idle" ? (generationErrorDetail?.message ?? null) : (restoredRun?.errorMessage ?? null);
+	const panelFailureReason =
+		liveStatus !== "idle" ? (generationErrorDetail?.reason ?? null) : (restoredRun?.failureReason ?? null);
+	const panelFailedPhase =
+		liveStatus !== "idle" ? (generationErrorDetail?.failedPhase ?? null) : (restoredRun?.failedPhase ?? null);
+	const panelResumable =
+		liveStatus !== "idle"
+			? (generationErrorDetail?.resumable ?? Boolean(latestResumableRun))
+			: Boolean(restoredRun?.resumable || latestResumableRun);
+	const resumeTargetRunId = activeRunId ?? restoredRun?.id ?? latestResumableRun?.id ?? null;
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -572,53 +708,249 @@ export function BuilderStudio({
 		void repairDependencies(map, `load:${currentVersionId ?? ""}`);
 	}, [bundleQuery.data]);
 
+	const handleStageUpdate = (epoch: number, event: GenerationProgressEvent) => {
+		if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
+		const now = event.timestamp ?? Date.now();
+		setLastHeartbeatAt(now);
+		setConnectionState("connected");
+
+		if (event.runStartedAt) {
+			setRunStartedAt((prev) => prev ?? event.runStartedAt ?? null);
+		}
+
+		if (event.heartbeat || event.phaseStatus === "heartbeat") {
+			return;
+		}
+
+		const nextStage = event.stage;
+		const prevStage = generationStageRef.current;
+		generationStageRef.current = nextStage;
+		setGenerationStage(nextStage);
+		setVisitedStages((prev) => {
+			if (prev.has(nextStage)) return prev;
+			const next = new Set(prev);
+			next.add(nextStage);
+			return next;
+		});
+
+		setStageTimings((prev) => {
+			const next = { ...prev };
+			if (prevStage !== nextStage && next[prevStage] && !next[prevStage].endedAt) {
+				next[prevStage] = { ...next[prevStage], endedAt: now };
+			}
+			if (!next[nextStage]) {
+				next[nextStage] = { startedAt: event.stageStartedAt ?? now };
+			} else if (
+				event.phaseStatus === "completed" ||
+				event.phaseStatus === "paused" ||
+				event.phaseStatus === "cancelled" ||
+				event.phaseStatus === "failed"
+			) {
+				next[nextStage] = { ...next[nextStage], endedAt: now };
+			}
+			return next;
+		});
+
+		if (event.completedFiles !== undefined || event.totalPlannedFiles !== undefined) {
+			setGenerationCounts((prev) => ({
+				completedFiles: event.completedFiles ?? prev.completedFiles,
+				totalPlannedFiles: event.totalPlannedFiles ?? prev.totalPlannedFiles,
+			}));
+		}
+		if (event.activeFiles !== undefined) {
+			setActiveFiles(event.activeFiles);
+		}
+		if (event.waitingOnModel !== undefined) {
+			setWaitingOnModel(event.waitingOnModel);
+		}
+		if (event.requestLabel !== undefined) {
+			setRequestLabel(event.requestLabel);
+		}
+		if (event.currentItem !== undefined) {
+			setCurrentItem(event.currentItem);
+		}
+
+		if (event.phaseStatus === "completed") {
+			terminalReachedRef.current = true;
+			setWaitingOnModel(false);
+			setActiveFiles([]);
+			setRunEndedAt(now);
+			setLiveStatus("completed");
+		} else if (event.phaseStatus === "paused" || event.phaseStatus === "cancelled" || event.phaseStatus === "failed") {
+			terminalReachedRef.current = true;
+			setWaitingOnModel(false);
+			setActiveFiles([]);
+			setRunEndedAt(now);
+			setGenerationErrorDetail({
+				message: event.errorMessage ?? null,
+				reason: event.reason ?? null,
+				failedPhase: event.stage,
+				resumable: event.resumable ?? true,
+			});
+			if (!cancelRequestedRef.current || event.phaseStatus !== "cancelled") {
+				setLiveStatus(event.phaseStatus);
+			}
+		}
+	};
+
 	const generate = useMutation({
 		mutationFn: ({
 			prompt,
 			plan,
 			controller,
 			images,
+			resumeRunId,
 		}: {
 			prompt: string;
 			plan?: string;
 			controller: AbortController;
 			images?: { mediaType: ChatImage["mediaType"]; data: string }[];
+			resumeRunId?: string;
 		}) => {
+			const epoch = ++streamEpochRef.current;
+			const now = Date.now();
+			const seedRun = resumeRunId ? (generationsQuery.data ?? []).find((run) => run.id === resumeRunId) : undefined;
+			const initialStage: GenerationStage = seedRun?.currentStage ?? "analyzing_requirements";
+			cancelRequestedRef.current = false;
+			terminalReachedRef.current = false;
+			generationStageRef.current = initialStage;
+			activeRunIdRef.current = resumeRunId ?? null;
+
 			setStreamedFiles([]);
-				setActivityLog([]);
-				setLiveSteps([]);
-			setGenerationStage("starting");
+			setActivityLog([]);
+			setActiveFiles([]);
+			setWaitingOnModel(false);
+			setCurrentItem(null);
+			setRequestLabel(resumeRunId ? "Resuming saved build checkpoint…" : "Analyzing user requirements…");
+			setGenerationErrorDetail(null);
+			setLiveStatus("running");
+			setRunStartedAt(now);
+			setRunEndedAt(null);
+			setLastHeartbeatAt(now);
+			setConnectionState("connected");
+			setGenerationCounts(
+				seedRun
+					? { completedFiles: seedRun.completedFiles, totalPlannedFiles: seedRun.totalPlannedFiles }
+					: {},
+			);
+			setGenerationStage(initialStage);
+			setVisitedStages(new Set([initialStage]));
+			setStageTimings({ [initialStage]: { startedAt: now } });
+
+			const trackFile = (path: string, action: "edit" | "create") => {
+				if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
+				setStreamedFiles((files) =>
+					files.some((file) => file.path === path)
+						? files
+						: [...files, { path, action: action === "edit" ? "Editing" : "Adding" }],
+				);
+			};
+
+			const trackRun = (runId: string, startedAt?: number) => {
+				if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
+				activeRunIdRef.current = runId;
+				setActiveRunId(runId);
+				if (startedAt) setRunStartedAt(startedAt);
+				if (cancelRequestedRef.current) {
+					void cancelProjectGeneration(projectId, runId).catch(() => undefined);
+				}
+			};
+
+			if (resumeRunId) {
+				setActiveRunId(resumeRunId);
+				return resumeProjectGeneration(projectId, resumeRunId, {
+					signal: controller.signal,
+					onRun: trackRun,
+					onStage: (event) => handleStageUpdate(epoch, event),
+					onFile: trackFile,
+					onActivity: (activity) => appendActivity(epoch, activity),
+				});
+			}
+			setActiveRunId(null);
 			return generateProjectApp(
 				projectId,
 				prompt,
 				"auto",
-				(path, action) =>
-					setStreamedFiles((files) =>
-						files.some((file) => file.path === path)
-							? files
-							: [
-									...files,
-									{
-										path,
-										action: action === "edit" ? "Editing" : "Adding",
-									},
-								],
-					),
+				trackFile,
 				plan,
-				(stage) => {
-					const knownStage = GENERATION_STAGES.find((item) => item.id === stage)?.id;
-					if (knownStage) setGenerationStage(knownStage);
-				},
+				undefined,
 				controller.signal,
-				(activity) => appendActivity(activity),
+				(activity) => appendActivity(epoch, activity),
 				images,
+				{
+					onRun: trackRun,
+					onStage: (event) => handleStageUpdate(epoch, event),
+				},
 			);
 		},
 		onSuccess: async () => {
-						await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
+			if (!terminalReachedRef.current) {
+				const now = Date.now();
+				terminalReachedRef.current = true;
+				setWaitingOnModel(false);
+				setActiveFiles([]);
+				setRunEndedAt(now);
+				setStageTimings((prev) => {
+					const current = prev[generationStageRef.current];
+					if (!current || current.endedAt) return prev;
+					return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+				});
+				generationStageRef.current = "completed";
+				setGenerationStage("completed");
+				setLiveStatus("completed");
+				setRequestLabel("Project version saved");
+			}
+			setActiveRunId(null);
+			activeRunIdRef.current = null;
+			await queryClient.invalidateQueries({ queryKey: ["project-versions", projectId] });
+			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
 			// The preview reloads only after the browser database has the build's tables and seed rows.
 			await syncPreviewDatabase(projectId).catch(() => undefined);
 			setPreviewKey((k) => k + 1);
+		},
+		onError: async (error) => {
+			if (error instanceof GenerationRequestError && error.runId) {
+				activeRunIdRef.current = error.runId;
+				setActiveRunId(error.runId);
+			}
+			if (!cancelRequestedRef.current) {
+				const now = Date.now();
+				terminalReachedRef.current = true;
+				setWaitingOnModel(false);
+				setActiveFiles([]);
+				setRunEndedAt(now);
+				setStageTimings((prev) => {
+					const current = prev[generationStageRef.current];
+					if (!current || current.endedAt) return prev;
+					return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+				});
+				const isNetworkDrop =
+					error instanceof GenerationRequestError && error.reason === "network";
+				const isAbort = error instanceof Error && error.name === "AbortError";
+				const isCancelled =
+					isAbort || (error instanceof GenerationRequestError && error.reason === "cancelled");
+				if (isNetworkDrop) {
+					setConnectionState("disconnected");
+					setLiveStatus("paused");
+					setRequestLabel("Connection interrupted");
+				} else if (isCancelled) {
+					setLiveStatus("cancelled");
+					setRequestLabel("Build stopped");
+				} else {
+					setLiveStatus("failed");
+					setRequestLabel("Build stopped with an error");
+				}
+				setGenerationErrorDetail((prev) => ({
+					message: prev?.message ?? (error instanceof Error ? error.message : String(error)),
+					reason:
+						prev?.reason ??
+						(error instanceof GenerationRequestError ? error.reason : null),
+					failedPhase: prev?.failedPhase ?? generationStageRef.current,
+					resumable:
+						error instanceof GenerationRequestError ? error.resumable : (prev?.resumable ?? false),
+				}));
+			}
+			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
 		},
 		onSettled: (_data, _error, variables) => {
 			if (buildAbortControllerRef.current === variables.controller) {
@@ -696,6 +1028,7 @@ export function BuilderStudio({
 			const controller = new AbortController();
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = trimmed;
+			setActiveBuildPrompt(trimmed);
 			setInput("");
 			const promptText = trimmed || "Build the app shown in the attached image.";
 			const requestImages = chatImages.map(({ mediaType, data }) => ({ mediaType, data }));
@@ -706,9 +1039,54 @@ export function BuilderStudio({
 	}
 
 
-	function stopBuild() {
-		buildAbortControllerRef.current?.abort();
-		setInput(activeBuildPromptRef.current);
+	async function stopBuild() {
+		if (liveStatus === "stopping") return;
+		cancelRequestedRef.current = true;
+		setLiveStatus("stopping");
+		setWaitingOnModel(false);
+		setRequestLabel("Stopping build and preserving checkpoints…");
+		const runId = activeRunIdRef.current;
+		let cancelledSummary: Awaited<ReturnType<typeof cancelProjectGeneration>> | null = null;
+		try {
+			if (runId) {
+				cancelledSummary = await cancelProjectGeneration(projectId, runId);
+			}
+		} catch {
+			// Proceed to abort the local stream and refresh saved checkpoint status.
+		} finally {
+			buildAbortControllerRef.current?.abort();
+			terminalReachedRef.current = true;
+			const now = Date.now();
+			setRunEndedAt(now);
+			setActiveFiles([]);
+			setStageTimings((prev) => {
+				const current = prev[generationStageRef.current];
+				if (!current || current.endedAt) return prev;
+				return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+			});
+			setGenerationErrorDetail({
+				message:
+					cancelledSummary?.errorMessage ??
+					"Build stopped. Completed phases and files are preserved.",
+				reason: cancelledSummary?.failureReason ?? "cancelled",
+				failedPhase: cancelledSummary?.failedPhase ?? generationStageRef.current,
+				resumable: cancelledSummary?.resumable ?? Boolean(runId),
+			});
+			setLiveStatus("cancelled");
+			setRequestLabel("Build stopped");
+			setInput(activeBuildPromptRef.current);
+			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
+		}
+	}
+
+	function resumeBuild(runId: string) {
+		if (generate.isPending || !runId) return;
+		const controller = new AbortController();
+		buildAbortControllerRef.current = controller;
+		const promptForResume = activeBuildPromptRef.current || "Resuming build";
+		activeBuildPromptRef.current = promptForResume;
+		setActiveBuildPrompt(promptForResume);
+		generate.mutate({ prompt: promptForResume, controller, resumeRunId: runId });
 	}
 
 	const autoRanRef = useRef(false);
@@ -719,6 +1097,7 @@ export function BuilderStudio({
 			const controller = new AbortController();
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = prompt;
+			setActiveBuildPrompt(prompt);
 			setInput("");
 			generate.mutate({ prompt, controller });
 		}
@@ -1428,20 +1807,39 @@ export function BuilderStudio({
 							</div>
 						) : (
 							<div className="space-y-4">
-
-
-
-								{generate.isPending && (
-									<LiveBuild
-										prompt={activeBuildPromptRef.current}
-										steps={[
-											...streamedFiles.map((file) => ({
-												action: file.action === "Editing" ? ("edited" as const) : ("created" as const),
-												path: file.path,
-											})),
-											...liveSteps,
-										]}
-									/>
+								{panelStatus && (
+									<div className="space-y-2">
+										{activeBuildPrompt && liveStatus !== "idle" && (
+											<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-200">
+												{activeBuildPrompt}
+											</div>
+										)}
+										<LiveBuildPanel
+											status={panelStatus}
+											currentStage={panelStage}
+											visibleStages={visibleGenerationStages}
+											stageTimings={liveStatus !== "idle" ? stageTimings : {}}
+											runStartedAt={panelRunStartedAt}
+											runEndedAt={panelRunEndedAt}
+											completedFiles={panelCompletedFiles}
+											totalPlannedFiles={panelTotalPlannedFiles}
+											activeFiles={liveStatus !== "idle" ? activeFiles : []}
+											waitingOnModel={liveStatus !== "idle" ? waitingOnModel : false}
+											requestLabel={panelRequestLabel}
+											currentItem={liveStatus !== "idle" ? currentItem : null}
+											lastHeartbeatAt={liveStatus !== "idle" ? lastHeartbeatAt : null}
+											connectionState={panelConnectionState}
+											errorMessage={panelErrorMessage}
+											failureReason={panelFailureReason}
+											failedPhase={panelFailedPhase}
+											resumable={panelResumable}
+											activities={liveStatus !== "idle" ? activityLog : []}
+											onStop={() => void stopBuild()}
+											onResume={() => {
+												if (resumeTargetRunId) resumeBuild(resumeTargetRunId);
+											}}
+										/>
+									</div>
 								)}
 								<BuildHistory
 									versions={versionsQuery.data?.versions ?? []}
@@ -1469,92 +1867,36 @@ export function BuilderStudio({
 										{deploy.error.message}
 									</div>
 								)}
-
-
-								{generate.isError && generate.error.name !== "AbortError" && (
-									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
-										{generate.error.message}
-									</div>
-								)}
 							</div>
 						)}
 					</div>
 
 					<div className="border-t border-zinc-800 bg-zinc-950 p-3">
-						{chatMode === "build" && (generate.isPending || generate.isError) && (
-							<div
-								role="status"
-								aria-live="polite"
-								className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/70 p-2.5"
-							>
-								<div className="mb-2 text-[11px] font-semibold text-zinc-300">Build progress</div>
-								<ol className="space-y-1.5">
-									{visibleGenerationStages.map((stage, index) => {
-										const completed = index < generationStageIndex;
-										const active = index === generationStageIndex && generate.isPending;
-										const failed = index === generationStageIndex && generate.isError;
-										const status = completed
-											? "Done"
-											: active
-												? "In progress"
-												: failed
-													? "Stopped"
-													: "Waiting";
-										return (
-											<li key={stage.id} className="flex items-start gap-2 text-[11px]">
-												{completed ? (
-													<Check size={13} className="mt-0.5 shrink-0 text-emerald-400" aria-hidden="true" />
-												) : active ? (
-													<span
-														className="mt-1 size-2 shrink-0 animate-pulse rounded-full bg-indigo-400"
-														aria-hidden="true"
-													/>
-												) : failed ? (
-													<span className="mt-0.5 shrink-0 text-rose-300" aria-hidden="true">!</span>
-												) : (
-													<span className="mt-1 size-2 shrink-0 rounded-full border border-zinc-600" aria-hidden="true" />
-												)}
-												<div className="min-w-0 flex-1">
-													<div className="flex justify-between gap-2">
-														<span className={completed || active ? "text-zinc-200" : "text-zinc-500"}>
-															{stage.label}
-														</span>
-														<span className={failed ? "shrink-0 text-rose-300" : "shrink-0 text-zinc-500"}>
-															{status}
-														</span>
-													</div>
-													{stage.id === "generating" && activityLog.length > 0 && (
-														<ul className="mt-1 max-h-48 space-y-0.5 overflow-y-auto border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-400">
-															{activityLog.slice(-40).map((entry) => (
-																<li key={entry.id} className="flex gap-1.5 truncate">
-																																		<span className="truncate">{entry.text}</span>
-																</li>
-															))}
-														</ul>
-													)}
-												</div>
-											</li>
-										);
-									})}
-								</ol>
-							</div>
-						)}
 						{generate.isPending ? (
 							<div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-3">
 								<div className="min-w-0">
 									<p className="text-xs font-medium text-zinc-200">
-										Building your app…
+										{liveStatus === "stopping" ? "Stopping build…" : "Building your app…"}
 									</p>
-									<p className="mt-1 text-[11px] text-zinc-500">You can stop this build at any time.</p>
+									<p className="mt-1 truncate text-[11px] text-zinc-500">
+										{liveStatus === "stopping"
+											? "Confirming cancellation and saving completed phases."
+											: requestLabel ?? "Live progress is tracked above."}
+									</p>
 								</div>
 								<button
 									type="button"
-									aria-label="Stop build"
-									title="Stop build"
-									onClick={stopBuild}
-									className="inline-flex size-9 shrink-0 items-center justify-center rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-300 transition hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+									aria-label={liveStatus === "stopping" ? "Stopping build" : "Stop build"}
+									title={liveStatus === "stopping" ? "Stopping build" : "Stop build"}
+									disabled={liveStatus === "stopping"}
+									onClick={() => void stopBuild()}
+									className="inline-flex size-9 shrink-0 items-center justify-center rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-300 transition hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:opacity-50"
 								>
-									<Square size={13} fill="currentColor" aria-hidden="true" />
+									{liveStatus === "stopping" ? (
+										<Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+									) : (
+										<Square size={13} fill="currentColor" aria-hidden="true" />
+									)}
 								</button>
 							</div>
 						) : (
@@ -1599,22 +1941,6 @@ export function BuilderStudio({
 							</div>
 						)}
 						<div className="studio-prompt rounded-xl border border-zinc-800 bg-zinc-900 p-2.5 focus-within:border-indigo-500">
-							{chatMode === "build" && generate.isPending && (
-								<div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-green-50 px-2.5 py-1.5 text-[11px] text-green-900">
-									<span className="flex items-center gap-1.5">
-										<span className="h-1.5 w-1.5 animate-pulse rounded-full bg-green-600" aria-hidden="true" />
-										{GENERATION_STAGES.find((stage) => stage.id === generationStage)?.label ?? "Building"}…
-									</span>
-									<span className="flex items-center gap-2">
-										<span>
-											Step {Math.max(generationStageIndex, 0) + 1} of {visibleGenerationStages.length}
-										</span>
-										<button type="button" onClick={stopBuild} className="font-semibold text-green-800 hover:text-green-950">
-											Stop
-										</button>
-									</span>
-								</div>
-							)}
 							{chatImages.length > 0 && (
 								<div className="mb-2 flex flex-wrap gap-2">
 									{chatImages.map((image) => (
@@ -1684,17 +2010,37 @@ export function BuilderStudio({
 					{generate.isPending ? (
 						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
 							<div className="flex size-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
-								<Sparkles size={22} className="animate-pulse" aria-hidden="true" />
+								<Sparkles size={22} className="animate-pulse motion-reduce:animate-none" aria-hidden="true" />
 							</div>
 							<h2 className="mt-4 text-base font-semibold text-zinc-100">
-								Building your app…
+								{liveStatus === "stopping"
+									? "Stopping build…"
+									: LIVE_BUILD_STAGES.find((stage) => stage.id === generationStage)?.label ?? "Building your app"}
 							</h2>
-							<p className="mt-1.5 max-w-sm text-xs leading-5 text-zinc-400">
-								Generating app files, then saving a version
-								checkpoint to R2 &amp; D1.
+							<p className="mt-1.5 max-w-md text-xs leading-5 text-zinc-400">
+								{requestLabel ??
+									"Generating application files and saving verified checkpoints to D1 and R2."}
 							</p>
+							{(generationCounts.totalPlannedFiles ?? 0) > 0 && (
+								<div className="mt-3 text-xs font-medium tabular-nums text-zinc-300">
+									{generationCounts.completedFiles ?? streamedFiles.length} / {generationCounts.totalPlannedFiles} files completed
+								</div>
+							)}
+							{activeFiles.length > 0 && (
+								<div className="mt-3 flex max-w-md flex-wrap justify-center gap-1.5">
+									{activeFiles.map((filePath) => (
+										<span
+											key={filePath}
+											className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+										>
+											<Loader2 size={10} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+											<span>{filePath}</span>
+										</span>
+									))}
+								</div>
+							)}
 							{streamedFiles.length > 0 ? (
-								<ul className="mt-4 w-full max-w-sm space-y-1 text-left font-mono text-xs text-zinc-300">
+								<ul className="mt-4 max-h-60 w-full max-w-sm space-y-1 overflow-y-auto text-left font-mono text-xs text-zinc-300">
 									{streamedFiles.map(({ path }) => (
 										<li key={path} className="flex items-center gap-2 truncate">
 											<span className="text-emerald-400" aria-hidden="true">✓</span>

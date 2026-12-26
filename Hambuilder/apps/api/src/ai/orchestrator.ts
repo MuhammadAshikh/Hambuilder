@@ -1,0 +1,1397 @@
+import {
+	type AiFailureReason,
+	type BuildRecord,
+	type GenerationActivity,
+	type GenerationProgressEvent,
+	type GenerationStage,
+	type ProjectVersion,
+	type StackSelection,
+} from "@hambuilder/shared-types";
+import {
+	type AiCallReserveHook,
+	AiGenerationError,
+	generateStructuredAppChanges,
+	type GenerationMode,
+	type ImageInput,
+} from "./anthropic";
+import { createBuildRecorder, revisionMessage } from "./build-record";
+import {
+	acquireGenerationLock,
+	assertCumulativeAiBudgets,
+	assertGenerationLockActive,
+	CheckpointIncompatibleError,
+	cleanupExpiredGenerationCheckpoints,
+	createGenerationLockLease,
+	createGenerationRun,
+	GenerationCancelledError,
+	GenerationConflictError,
+	getGenerationRun,
+	loadCompletedCheckpointFiles,
+	loadCompletedPhaseArtifact,
+	loadGenerationRequest,
+	markFileCheckpointFailed,
+	type PersistedGenerationRequest,
+	recordAiUsageAndRetries,
+	registerPlannedFiles,
+	releaseGenerationLock,
+	reserveAiCallBudget,
+	saveFileCheckpoint,
+	savePhaseCheckpoint,
+	settleAiCallBudget,
+	StaleGenerationExecutionError,
+	updateGenerationRunState,
+} from "./checkpoint-store";
+import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
+import {
+	classifyFailure,
+	findUnrenderedComponents,
+	generateFile,
+	placeholderProblems,
+	planApp,
+	syncGeneratedDependencies,
+	toPublicError,
+	wireUnrenderedComponents,
+	writeFile,
+	type AppPlan,
+	type GenerationInput,
+} from "./file-generation";
+import {
+	MAX_BUILD_WALL_MS,
+	MAX_FILES_PER_BUILD,
+	MAX_FILES_PER_GENERATION_WAVE,
+	MAX_FILES_PER_PROJECT,
+	MAX_REPAIRS_PER_FILE,
+	MAX_REPAIR_PASSES_PER_BUILD,
+	GENERATION_LOCK_TTL_MS,
+	isPhasedGenerationEnabled,
+} from "./limits";
+import {
+	classifyPromptComplexity,
+	extractRequirementsRecord,
+	planArchitecture,
+	planBackendFiles,
+	planFileGroupAdaptive,
+	scopedPlanForFile,
+	toDetailedPlanFromLegacy,
+	validateAndOrderPlan,
+	type ArchitecturePlan,
+	type DetailedPlannedFile,
+	type PlannerCallContext,
+	type RequirementsRecord,
+} from "./planner";
+import type { MetadataLookup } from "../build/dependency-sync";
+import { recordAuditLog, recordUsage } from "../security/audit";
+import {
+	enforceAuthContracts,
+	FULLSTACK_AUTH_CONTRACTS,
+	FULLSTACK_PROTECTED_PATHS,
+	selectStackForPrompt,
+	STARTER_TEMPLATES,
+	templateShellPaths,
+	type StarterTemplateId,
+} from "../templates/registry";
+import { commitRevision, getCurrentHead, getFileContent, getVersionFiles } from "../vcs/service";
+
+type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
+
+export type OrchestratorCallbacks = {
+	onRun?: (runId: string) => void;
+	onStage?: (event: GenerationProgressEvent) => void;
+	onFile?: (path: string, action: "edit" | "create") => void;
+	onActivity?: (activity: GenerationActivity) => void;
+};
+
+export type OrchestratedBuildResult = {
+	runId: string;
+	stack: StackSelection;
+	version: ProjectVersion;
+	summary: string;
+};
+
+type OrderedPlanArtifact = {
+	summary: string;
+	files: DetailedPlannedFile[];
+	waves: DetailedPlannedFile[][];
+};
+
+function mergeRequirementsIntoStack(
+	base: StackSelection,
+	req: RequirementsRecord,
+	requestedTemplate: StarterTemplateId | "auto",
+): StackSelection {
+	if (requestedTemplate !== "auto") return base;
+	const needsAuth = base.auth || req.authRequired;
+	const needsDb = base.database !== "none" || req.dataEntities.length > 0 || needsAuth;
+	const needsStorage = base.storage === "r2" || req.storageRequired;
+	const templateId: StarterTemplateId =
+		base.templateId === "hono-api" && !req.visualRequirements.length && !req.features.length
+			? "hono-api"
+			: needsAuth || needsDb || needsStorage
+				? "fullstack-cloudflare"
+				: base.templateId;
+	return {
+		...base,
+		templateId,
+		frontend: templateId !== "hono-api",
+		backend: templateId !== "react-vite-tailwind",
+		database: base.database !== "none" ? base.database : needsDb ? "d1" : "none",
+		auth: templateId === "fullstack-cloudflare" ? needsAuth : base.auth,
+		storage: needsStorage ? "r2" : "none",
+	};
+}
+
+function buildAuthNote(stack: StackSelection): string {
+	if (stack.templateId !== "fullstack-cloudflare") return "";
+	return stack.auth
+		? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
+		: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
+}
+
+export async function startOrchestratedGeneration(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		orgId: string;
+		projectId: string;
+		userId: string;
+		prompt: string;
+		approvedPlan?: string;
+		requestedTemplate: StarterTemplateId | "auto";
+		images?: ImageInput[];
+		phasedGenerationEnabled?: string;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+	},
+): Promise<OrchestratedBuildResult> {
+	await cleanupExpiredGenerationCheckpoints(db, bucket, { orgId: input.orgId, projectId: input.projectId });
+	await assertCumulativeAiBudgets(db, { organizationId: input.orgId, projectId: input.projectId });
+
+	const combinedPrompt = input.approvedPlan
+		? `${input.prompt}\n\nApproved plan (follow it closely):\n${input.approvedPlan}`
+		: input.prompt;
+	const stack = selectStackForPrompt(combinedPrompt, input.requestedTemplate);
+	const template = STARTER_TEMPLATES[stack.templateId];
+	const head = await getCurrentHead(db, input.projectId);
+	const baseVersionId = head?.currentVersionId ?? null;
+	const existingPaths = baseVersionId
+		? (await getVersionFiles(db, input.projectId, baseVersionId)).map((f) => f.path)
+		: template.files.map((f) => f.path);
+
+	const mode: GenerationMode = stack.templateId === "react-vite-tailwind" ? "frontend" : "fullstack";
+	const complexity = classifyPromptComplexity({
+		prompt: combinedPrompt,
+		mode,
+		existingPaths,
+		images: input.images,
+		approvedPlan: input.approvedPlan,
+	});
+	const phasedEnabled = isPhasedGenerationEnabled({ PHASED_GENERATION_ENABLED: input.phasedGenerationEnabled });
+	const runId = crypto.randomUUID();
+	const request: PersistedGenerationRequest = {
+		prompt: input.prompt,
+		approvedPlan: input.approvedPlan,
+		images: input.images,
+		requestedTemplate: input.requestedTemplate,
+	};
+
+	const run = await createGenerationRun(db, bucket, {
+		runId,
+		orgId: input.orgId,
+		projectId: input.projectId,
+		userId: input.userId,
+		baseVersionId,
+		mode,
+		complexity,
+		templateId: stack.templateId,
+		config: { phasedEnabled, stack },
+		request,
+	});
+
+	const { fencingToken } = await acquireGenerationLock(db, {
+		projectId: input.projectId,
+		runId,
+		userId: input.userId,
+		ttlMs: input.lockTtlMs ?? GENERATION_LOCK_TTL_MS,
+	});
+
+	input.callbacks?.onRun?.(runId);
+	return executeGenerationRun(db, bucket, {
+		apiKey: input.apiKey,
+		run,
+		request,
+		fencingToken,
+		phasedEnabled,
+		lookupPackage: input.lookupPackage,
+		ipAddress: input.ipAddress,
+		signal: input.signal,
+		callbacks: input.callbacks,
+		lockTtlMs: input.lockTtlMs,
+		lockRenewIntervalMs: input.lockRenewIntervalMs,
+	});
+}
+
+export async function resumeOrchestratedGeneration(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		orgId: string;
+		projectId: string;
+		userId: string;
+		runId: string;
+		phasedGenerationEnabled?: string;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+	},
+): Promise<OrchestratedBuildResult> {
+	const existingRun = await getGenerationRun(db, input.projectId, input.runId);
+	if (!existingRun) {
+		throw new CheckpointIncompatibleError("Build checkpoint not found.");
+	}
+	if (existingRun.status === "completed") {
+		throw new CheckpointIncompatibleError("This build has already completed.");
+	}
+	if (existingRun.expiresAt.getTime() <= Date.now()) {
+		throw new CheckpointIncompatibleError("This build checkpoint has expired. Start a new build.");
+	}
+	const head = await getCurrentHead(db, input.projectId);
+	const currentHeadId = head?.currentVersionId ?? null;
+	if (existingRun.baseVersionId !== currentHeadId) {
+		throw new CheckpointIncompatibleError(
+			"The project changed after this checkpoint was created. Start a new build from the current version.",
+		);
+	}
+
+	await assertCumulativeAiBudgets(db, {
+		organizationId: input.orgId,
+		projectId: input.projectId,
+		runId: existingRun.id,
+	});
+
+	const request = await loadGenerationRequest(bucket, existingRun);
+	const { fencingToken } = await acquireGenerationLock(db, {
+		projectId: input.projectId,
+		runId: existingRun.id,
+		userId: input.userId,
+		ttlMs: input.lockTtlMs ?? GENERATION_LOCK_TTL_MS,
+	});
+
+	await updateGenerationRunState(db, {
+		projectId: input.projectId,
+		runId: existingRun.id,
+		fencingToken,
+		status: "running",
+		failureReason: null,
+		failedPhase: null,
+		errorMessage: null,
+	});
+
+	const parsedConfig = (() => {
+		try {
+			return JSON.parse(existingRun.configJson) as { phasedEnabled?: boolean };
+		} catch {
+			return {};
+		}
+	})();
+	const phasedEnabled =
+		parsedConfig.phasedEnabled ??
+		isPhasedGenerationEnabled({ PHASED_GENERATION_ENABLED: input.phasedGenerationEnabled });
+
+	input.callbacks?.onRun?.(existingRun.id);
+	const refreshedRun = (await getGenerationRun(db, input.projectId, existingRun.id)) ?? existingRun;
+	return executeGenerationRun(db, bucket, {
+		apiKey: input.apiKey,
+		run: refreshedRun,
+		request,
+		fencingToken,
+		phasedEnabled,
+		lookupPackage: input.lookupPackage,
+		ipAddress: input.ipAddress,
+		signal: input.signal,
+		callbacks: input.callbacks,
+		lockTtlMs: input.lockTtlMs,
+		lockRenewIntervalMs: input.lockRenewIntervalMs,
+	});
+}
+
+async function executeGenerationRun(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
+		request: PersistedGenerationRequest;
+		fencingToken: number;
+		phasedEnabled: boolean;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+	},
+): Promise<OrchestratedBuildResult> {
+	const { run, request, fencingToken, callbacks } = input;
+	const runStartedAt = Date.now();
+	let activeStage: GenerationStage = "analyzing_requirements";
+	let stageStartedAt = runStartedAt;
+	let activePhaseKey = "requirements";
+
+	const lease = createGenerationLockLease(db, {
+		projectId: run.projectId,
+		runId: run.id,
+		userId: run.userId,
+		fencingToken,
+		ttlMs: input.lockTtlMs,
+		renewIntervalMs: input.lockRenewIntervalMs,
+		parentSignal: input.signal,
+	});
+
+	const parsedConfig = (() => {
+		try {
+			return JSON.parse(run.configJson) as { stack?: StackSelection };
+		} catch {
+			return {};
+		}
+	})();
+
+	const combinedPrompt = request.approvedPlan
+		? `${request.prompt}\n\nApproved plan (follow it closely):\n${request.approvedPlan}`
+		: request.prompt;
+	let stack = parsedConfig.stack ?? selectStackForPrompt(combinedPrompt, request.requestedTemplate);
+	const build = createBuildRecorder(request.prompt);
+
+	const emitStage = async (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => {
+		if (stage !== activeStage) {
+			stageStartedAt = Date.now();
+		}
+		activeStage = stage;
+		await lease.renewIfNeeded();
+		await updateGenerationRunState(db, {
+			projectId: run.projectId,
+			runId: run.id,
+			fencingToken,
+			currentStage: stage,
+			...(detail?.completedFiles !== undefined ? { completedFiles: detail.completedFiles } : {}),
+			...(detail?.totalPlannedFiles !== undefined ? { totalPlannedFiles: detail.totalPlannedFiles } : {}),
+		});
+		callbacks?.onStage?.({
+			stage,
+			phaseStatus: detail?.phaseStatus ?? "started",
+			stageStartedAt,
+			runStartedAt,
+			...detail,
+		});
+	};
+
+	const emitActivity = (activity: GenerationActivity) => {
+		const stamped = activity.timestamp ? activity : { ...activity, timestamp: Date.now(), stage: activity.stage ?? activeStage };
+		build.activity(stamped);
+		callbacks?.onActivity?.(stamped);
+	};
+
+	const beforeAiCall = async () => {
+		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
+		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
+			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
+		}
+		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
+		await assertCumulativeAiBudgets(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			runId: run.id,
+		});
+	};
+
+	// Atomic per-call reservation: serializes token & retry budgets across parallel workers in D1.
+	const reserveCall: AiCallReserveHook = async (info) => {
+		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
+		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
+			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
+		}
+		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
+		const reservation = await reserveAiCallBudget(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			runId: run.id,
+			reserveInputTokens: info.estimatedInputTokens,
+			reserveOutputTokens: Math.min(info.maxOutputTokens, 16_000),
+			isRetry: info.isRetry,
+		});
+		return async (outcome) => {
+			await settleAiCallBudget(db, reservation, {
+				userId: run.userId,
+				inputTokens: outcome.inputTokens,
+				outputTokens: outcome.outputTokens,
+				usageSource: outcome.usageSource,
+				estimatedInputTokens: outcome.estimatedInputTokens,
+				consumedRetry: outcome.consumedRetry,
+				label: outcome.label ?? activePhaseKey,
+			});
+		};
+	};
+
+	const onUsage = async (usage: { inputTokens: number; outputTokens: number }) => {
+		await recordAiUsageAndRetries(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			userId: run.userId,
+			runId: run.id,
+			inputTokens: usage.inputTokens,
+			outputTokens: usage.outputTokens,
+			label: activePhaseKey,
+		});
+	};
+
+	const onRetryAttempt = async () => {
+		await recordAiUsageAndRetries(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			userId: run.userId,
+			runId: run.id,
+			inputTokens: 0,
+			outputTokens: 0,
+			retryCountDelta: 1,
+		});
+	};
+
+	try {
+		const initialTemplate = STARTER_TEMPLATES[stack.templateId];
+		const basePaths = run.baseVersionId
+			? (await getVersionFiles(db, run.projectId, run.baseVersionId)).map((f) => f.path)
+			: initialTemplate.files.map((f) => f.path);
+		const switchingTemplate =
+			run.baseVersionId !== null && templateShellPaths(stack.templateId).some((path) => !basePaths.includes(path));
+		const existingPaths = switchingTemplate
+			? [...new Set([...basePaths, ...initialTemplate.files.map((f) => f.path)])]
+			: basePaths;
+
+		const readExisting = async (path: string): Promise<string | null> => {
+			if (!run.baseVersionId || (switchingTemplate && initialTemplate.files.some((file) => file.path === path))) {
+				return initialTemplate.files.find((file) => file.path === path)?.content ?? null;
+			}
+			try {
+				return (await getFileContent(db, bucket, run.projectId, run.baseVersionId, path)).content;
+			} catch {
+				return null;
+			}
+		};
+
+		// Fast path for genuinely simple apps: keeps small tools responsive without multi-step planning overhead.
+		if (run.complexity === "simple" && !request.approvedPlan) {
+			await emitStage("planning_files", {
+				waitingOnModel: false,
+				requestLabel: "Preparing single-pass generation",
+			});
+			const authNote = buildAuthNote(stack);
+			const protectedPaths =
+				stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+			const genInput: GenerationInput = {
+				prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
+				templateName: initialTemplate.name,
+				existingPaths,
+				protectedPaths,
+				mode: run.mode,
+				images: request.images,
+				lookupPackage: input.lookupPackage,
+				readExisting,
+				signal: lease.signal,
+				onFile: (path, action) => {
+					build.file(path, action);
+					callbacks?.onFile?.(path, action);
+				},
+				onActivity: emitActivity,
+				beforeCall: beforeAiCall,
+				onUsage,
+				onRetryAttempt,
+				reserveCall,
+			};
+
+			await emitStage("generating_files", {
+				waitingOnModel: true,
+				requestLabel: "Generating application files",
+			});
+			const simpleChanges = await generateStructuredAppChanges(input.apiKey, {
+				prompt: genInput.prompt,
+				templateName: genInput.templateName,
+				existingPaths: genInput.existingPaths,
+				mode: genInput.mode,
+				images: genInput.images,
+				signal: genInput.signal,
+				onFile: genInput.onFile,
+				beforeCall: beforeAiCall,
+				onUsage,
+				reserveCall,
+			});
+			const filteredUpserts = simpleChanges.upsertFiles.filter((f) => !protectedPaths.includes(f.path));
+			if (filteredUpserts.length > MAX_FILES_PER_BUILD) {
+				throw new AiGenerationError(
+					`Build produced ${filteredUpserts.length} files, exceeding the ${MAX_FILES_PER_BUILD}-file per-build limit.`,
+					"validation_failed",
+				);
+			}
+			const deleteSet = new Set(simpleChanges.deletePaths.filter((p) => !protectedPaths.includes(p)));
+			const projectedTotal = new Set([
+				...existingPaths.filter((p) => !deleteSet.has(p)),
+				...filteredUpserts.map((f) => f.path),
+			]).size;
+			if (projectedTotal > MAX_FILES_PER_PROJECT) {
+				throw new AiGenerationError(
+					`Project would reach ${projectedTotal} files, exceeding the ${MAX_FILES_PER_PROJECT}-file project limit.`,
+					"validation_failed",
+				);
+			}
+
+			return await finalizeAndCommit(db, bucket, {
+				run,
+				fencingToken,
+				stack,
+				template: initialTemplate,
+				existingPaths,
+				switchingTemplate,
+				protectedPaths,
+				summary: simpleChanges.summary,
+				generatedFiles: filteredUpserts,
+				deletePaths: simpleChanges.deletePaths,
+				build,
+				readExisting,
+				lookupPackage: input.lookupPackage,
+				apiKey: input.apiKey,
+				genInput,
+				signal: lease.signal,
+				ipAddress: input.ipAddress,
+				emitStage,
+				emitActivity,
+				skipRepairAi: true,
+			});
+		}
+
+		// Legacy single-planner path when phased feature flag is explicitly turned off.
+		// Never silently downgrades complex apps to single-pass generation.
+		if (!input.phasedEnabled) {
+			activePhaseKey = "legacy_plan";
+			await emitStage("planning_files", {
+				waitingOnModel: true,
+				requestLabel: "Planning application files",
+			});
+			const protectedPaths =
+				stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+			const authNote = buildAuthNote(stack);
+			const genInput: GenerationInput = {
+				prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
+				templateName: initialTemplate.name,
+				existingPaths,
+				protectedPaths,
+				mode: run.mode,
+				images: request.images,
+				lookupPackage: input.lookupPackage,
+				readExisting,
+				signal: lease.signal,
+				onFile: (path, action) => {
+					build.file(path, action);
+					callbacks?.onFile?.(path, action);
+				},
+				onActivity: emitActivity,
+				beforeCall: beforeAiCall,
+				onUsage,
+				onRetryAttempt,
+				reserveCall,
+			};
+
+			let ordered = await loadCompletedPhaseArtifact<OrderedPlanArtifact>(db, bucket, run.id, "ordered_plan");
+			if (!ordered) {
+				const rawPlan = await planApp(input.apiKey, genInput);
+				ordered = toDetailedPlanFromLegacy(rawPlan, existingPaths, protectedPaths);
+				await savePhaseCheckpoint(db, bucket, {
+					orgId: run.organizationId,
+					projectId: run.projectId,
+					runId: run.id,
+					fencingToken,
+					phaseKey: "ordered_plan",
+					phaseOrder: 1,
+					status: "completed",
+					artifact: ordered,
+				});
+				await registerPlannedFiles(db, {
+					projectId: run.projectId,
+					runId: run.id,
+					fencingToken,
+					files: ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })),
+				});
+			}
+
+			return await runWavesAndCommit(db, bucket, {
+				apiKey: input.apiKey,
+				run,
+				fencingToken,
+				stack,
+				ordered,
+				existingPaths,
+				switchingTemplate,
+				protectedPaths,
+				genInput,
+				build,
+				signal: lease.signal,
+				ipAddress: input.ipAddress,
+				emitStage,
+				emitActivity,
+				callbacks,
+				renewIfNeeded: lease.renewIfNeeded,
+			});
+		}
+
+		// Phased planning pipeline: Requirements -> Architecture -> Backend -> Adaptive File Groups.
+		activePhaseKey = "requirements";
+		await emitStage("analyzing_requirements", {
+			waitingOnModel: true,
+			requestLabel: "Analyzing user requirements",
+		});
+		const initialCtx: PlannerCallContext = {
+			prompt: combinedPrompt,
+			templateId: stack.templateId,
+			templateName: initialTemplate.name,
+			mode: run.mode,
+			existingPaths,
+			protectedPaths: stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [],
+			images: request.images,
+			signal: lease.signal,
+			onActivity: emitActivity,
+			beforeCall: beforeAiCall,
+			onUsage,
+			onRetryAttempt,
+			reserveCall,
+		};
+
+		let requirements = await loadCompletedPhaseArtifact<RequirementsRecord>(db, bucket, run.id, "requirements");
+		if (!requirements) {
+			emitActivity({ kind: "plan", message: "Analyzing user requirements and preserving constraints." });
+			requirements = await extractRequirementsRecord(input.apiKey, initialCtx);
+			await savePhaseCheckpoint(db, bucket, {
+				orgId: run.organizationId,
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				phaseKey: "requirements",
+				phaseOrder: 1,
+				status: "completed",
+				artifact: requirements,
+			});
+			emitActivity({ kind: "checkpoint", message: "Checkpoint saved: requirements" });
+		} else {
+			emitActivity({ kind: "checkpoint", message: "Reused saved requirements checkpoint" });
+		}
+
+		stack = mergeRequirementsIntoStack(stack, requirements, request.requestedTemplate);
+		const template = STARTER_TEMPLATES[stack.templateId];
+		const mode: GenerationMode = stack.templateId === "react-vite-tailwind" ? "frontend" : "fullstack";
+		const protectedPaths =
+			stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+		const authNote = buildAuthNote(stack);
+		const plannerCtx: PlannerCallContext = {
+			...initialCtx,
+			prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
+			templateId: stack.templateId,
+			templateName: template.name,
+			mode,
+			protectedPaths,
+		};
+
+		activePhaseKey = "architecture";
+		await emitStage("planning_architecture", {
+			waitingOnModel: true,
+			requestLabel: "Planning application architecture & contracts",
+		});
+		let architecture = await loadCompletedPhaseArtifact<ArchitecturePlan>(db, bucket, run.id, "architecture");
+		if (!architecture) {
+			emitActivity({ kind: "plan", message: "Planning application architecture, shared types, and API contracts." });
+			architecture = await planArchitecture(input.apiKey, plannerCtx, requirements);
+			await savePhaseCheckpoint(db, bucket, {
+				orgId: run.organizationId,
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				phaseKey: "architecture",
+				phaseOrder: 2,
+				status: "completed",
+				artifact: architecture,
+			});
+			emitActivity({ kind: "checkpoint", message: "Checkpoint saved: architecture & contracts" });
+		} else {
+			emitActivity({ kind: "checkpoint", message: "Reused saved architecture checkpoint" });
+		}
+
+		let ordered = await loadCompletedPhaseArtifact<OrderedPlanArtifact>(db, bucket, run.id, "ordered_plan");
+		if (!ordered) {
+			let backendFiles: Awaited<ReturnType<typeof planBackendFiles>> = [];
+			if (mode === "fullstack" || stack.templateId === "hono-api") {
+				activePhaseKey = "backend";
+				await emitStage("planning_backend", {
+					waitingOnModel: true,
+					requestLabel: "Designing backend and database structure",
+				});
+				const savedBackend = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, "backend");
+				if (savedBackend) {
+					backendFiles = savedBackend;
+					emitActivity({ kind: "checkpoint", message: "Reused saved backend plan checkpoint" });
+				} else {
+					emitActivity({ kind: "plan", message: "Designing backend routes and database migrations." });
+					backendFiles = await planBackendFiles(input.apiKey, plannerCtx, requirements, architecture);
+					await savePhaseCheckpoint(db, bucket, {
+						orgId: run.organizationId,
+						projectId: run.projectId,
+						runId: run.id,
+						fencingToken,
+						phaseKey: "backend",
+						phaseOrder: 3,
+						status: "completed",
+						artifact: backendFiles,
+					});
+					emitActivity({ kind: "checkpoint", message: "Checkpoint saved: backend & database plan" });
+				}
+			}
+
+			activePhaseKey = "files";
+			await emitStage("planning_files", {
+				waitingOnModel: true,
+				requestLabel: "Planning application file groups",
+			});
+			const allPlanned = [...backendFiles];
+			for (let idx = 0; idx < architecture.moduleGroups.length; idx++) {
+				const group = architecture.moduleGroups[idx];
+				const phaseKey = `files_${group.groupKey}`;
+				activePhaseKey = phaseKey;
+				const savedGroup = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, phaseKey);
+				if (savedGroup) {
+					allPlanned.push(...savedGroup);
+					emitActivity({ kind: "checkpoint", message: `Reused file group checkpoint: ${group.groupKey}` });
+					continue;
+				}
+				await emitStage("planning_files", {
+					currentItem: group.groupKey,
+					waitingOnModel: true,
+					requestLabel: `Planning file group: ${group.groupKey}`,
+				});
+				emitActivity({ kind: "plan", message: `Planning file group: ${group.groupKey}` });
+				const groupFiles = await planFileGroupAdaptive(
+					input.apiKey,
+					plannerCtx,
+					requirements,
+					architecture,
+					backendFiles,
+					group,
+					async () => {
+						await assertCumulativeAiBudgets(db, {
+							organizationId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+						});
+						await updateGenerationRunState(db, {
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							splitCountDelta: 1,
+						});
+					},
+				);
+				await savePhaseCheckpoint(db, bucket, {
+					orgId: run.organizationId,
+					projectId: run.projectId,
+					runId: run.id,
+					fencingToken,
+					phaseKey,
+					phaseOrder: 10 + idx,
+					status: "completed",
+					artifact: groupFiles,
+				});
+				emitActivity({ kind: "checkpoint", message: `Checkpoint saved: ${group.groupKey} (${groupFiles.length} files)` });
+				allPlanned.push(...groupFiles);
+			}
+
+			ordered = validateAndOrderPlan({
+				summary: architecture.summary,
+				files: allPlanned,
+				existingPaths,
+				protectedPaths,
+			});
+			await savePhaseCheckpoint(db, bucket, {
+				orgId: run.organizationId,
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				phaseKey: "ordered_plan",
+				phaseOrder: 50,
+				status: "completed",
+				artifact: ordered,
+			});
+			await registerPlannedFiles(db, {
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				files: ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })),
+			});
+		}
+
+		const genInput: GenerationInput = {
+			prompt: plannerCtx.prompt,
+			templateName: template.name,
+			existingPaths,
+			protectedPaths,
+			mode,
+			images: request.images,
+			lookupPackage: input.lookupPackage,
+			readExisting,
+			signal: lease.signal,
+			onFile: (path, action) => {
+				build.file(path, action);
+				callbacks?.onFile?.(path, action);
+			},
+			onActivity: emitActivity,
+			beforeCall: beforeAiCall,
+			onUsage,
+			onRetryAttempt,
+			reserveCall,
+		};
+
+		return await runWavesAndCommit(db, bucket, {
+			apiKey: input.apiKey,
+			run,
+			fencingToken,
+			stack,
+			ordered,
+			existingPaths,
+			switchingTemplate,
+			protectedPaths,
+			genInput,
+			build,
+			signal: lease.signal,
+			ipAddress: input.ipAddress,
+			emitStage,
+			emitActivity,
+			callbacks,
+			renewIfNeeded: lease.renewIfNeeded,
+		});
+	} catch (error) {
+		const lostError = lease.getLostError();
+		if (lostError instanceof StaleGenerationExecutionError || lostError instanceof CheckpointIncompatibleError) {
+			throw lostError;
+		}
+		if (
+			lostError instanceof GenerationCancelledError ||
+			input.signal?.aborted ||
+			error instanceof GenerationCancelledError ||
+			(error instanceof DOMException && error.name === "AbortError")
+		) {
+			const current = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+			const wasCancelled = lostError instanceof GenerationCancelledError || current?.status === "cancelled";
+			if (current && !wasCancelled) {
+				await updateGenerationRunState(db, {
+					projectId: run.projectId,
+					runId: run.id,
+					status: "paused",
+					currentStage: "failed",
+					failureReason: "cancelled",
+					failedPhase: activePhaseKey,
+					errorMessage: "Connection interrupted or stopped. Completed phases and files are preserved — resume to continue.",
+				}).catch(() => undefined);
+				await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
+			}
+			callbacks?.onStage?.({
+				stage: wasCancelled ? "cancelled" : activeStage,
+				phaseStatus: wasCancelled ? "cancelled" : "paused",
+				stageStartedAt,
+				runStartedAt,
+				reason: "cancelled",
+				errorMessage: wasCancelled
+					? "Build cancelled. Completed phases and files are preserved."
+					: "Connection interrupted. Completed phases and files are preserved.",
+			});
+			throw new DOMException("Build cancelled.", "AbortError");
+		}
+		if (error instanceof StaleGenerationExecutionError || error instanceof GenerationConflictError) {
+			throw error;
+		}
+		const reason: AiFailureReason = classifyFailure(error);
+		const publicErr = toPublicError(error);
+		await updateGenerationRunState(db, {
+			projectId: run.projectId,
+			runId: run.id,
+			status: "failed",
+			currentStage: "failed",
+			failureReason: reason,
+			failedPhase: activePhaseKey,
+			errorMessage: publicErr.message.slice(0, 500),
+		}).catch(() => undefined);
+		await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
+		callbacks?.onStage?.({
+			stage: activeStage,
+			phaseStatus: "failed",
+			stageStartedAt,
+			runStartedAt,
+			currentItem: activePhaseKey,
+			reason,
+			errorMessage: publicErr.message.slice(0, 300),
+		});
+		console.error(
+			JSON.stringify({
+				event: "orchestrated_generation_failed",
+				runId: run.id,
+				projectId: run.projectId,
+				stage: activeStage,
+				phase: activePhaseKey,
+				reason,
+				durationMs: Date.now() - runStartedAt,
+				errorMessage: publicErr.message.slice(0, 300),
+			}),
+		);
+		throw publicErr;
+	} finally {
+		lease.stop();
+	}
+}
+
+async function runWavesAndCommit(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
+		fencingToken: number;
+		stack: StackSelection;
+		ordered: OrderedPlanArtifact;
+		existingPaths: string[];
+		switchingTemplate: boolean;
+		protectedPaths: string[];
+		genInput: GenerationInput;
+		build: ReturnType<typeof createBuildRecorder>;
+		lookupPackage?: MetadataLookup;
+		signal?: AbortSignal;
+		ipAddress?: string;
+		emitStage: (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => Promise<void>;
+		emitActivity: (activity: GenerationActivity) => void;
+		callbacks?: OrchestratorCallbacks;
+		renewIfNeeded?: (nowMs?: number) => Promise<void>;
+	},
+): Promise<OrchestratedBuildResult> {
+	const { run, fencingToken, ordered, genInput, emitStage, emitActivity } = input;
+	const existingSet = new Set(input.existingPaths);
+	const writeFiles = ordered.files.filter((f) => f.action !== "delete");
+	const deletePaths = ordered.files
+		.filter((f) => f.action === "delete" && existingSet.has(f.path))
+		.map((f) => f.path);
+
+	emitActivity({ kind: "plan", message: `Planned ${writeFiles.length} file${writeFiles.length === 1 ? "" : "s"} across ${ordered.waves.length} wave${ordered.waves.length === 1 ? "" : "s"}.` });
+	emitActivity({ kind: "plan", message: ordered.summary });
+	for (const file of writeFiles) {
+		emitActivity({ kind: "plan", path: file.path, message: file.purpose || undefined });
+	}
+
+	const completedMap = await loadCompletedCheckpointFiles(db, bucket, run.id);
+	const totalPlanned = writeFiles.length;
+	const activeFileSet = new Set<string>();
+	await emitStage("generating_files", {
+		completedFiles: completedMap.size,
+		totalPlannedFiles: totalPlanned,
+		activeFiles: [],
+		waitingOnModel: false,
+		requestLabel: `Generating ${totalPlanned} file${totalPlanned === 1 ? "" : "s"}`,
+	});
+
+	for (let waveIndex = 0; waveIndex < ordered.waves.length; waveIndex++) {
+		const wave = ordered.waves[waveIndex];
+		await input.renewIfNeeded?.();
+		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
+
+		const pendingInWave = wave.filter((file) => !completedMap.has(file.path));
+		if (pendingInWave.length === 0) continue;
+
+		const waveController = new AbortController();
+		const onAbort = () => waveController.abort();
+		input.signal?.addEventListener("abort", onAbort, { once: true });
+
+		try {
+			let nextIdx = 0;
+			const workers = Array.from(
+				{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, pendingInWave.length) },
+				async () => {
+					while (nextIdx < pendingInWave.length) {
+						const planned = pendingInWave[nextIdx++];
+						const action: "create" | "edit" = existingSet.has(planned.path) ? "edit" : "create";
+						input.callbacks?.onFile?.(planned.path, action);
+						input.build.file(planned.path, action);
+						activeFileSet.add(planned.path);
+						await emitStage("generating_files", {
+							currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
+							completedFiles: completedMap.size,
+							totalPlannedFiles: totalPlanned,
+							activeFiles: [...activeFileSet],
+							waitingOnModel: true,
+							requestLabel: `Generating ${planned.path}`,
+						});
+						try {
+							const scopedPlan = scopedPlanForFile(ordered.files, planned, ordered.summary);
+							const includeImages = planned.wave >= 2;
+							const generated = await generateFile(
+								input.apiKey,
+								genInput,
+								scopedPlan,
+								{ ...planned, action },
+								waveController.signal,
+								{ scopedPlan, includeImages },
+							);
+							await saveFileCheckpoint(db, bucket, {
+								orgId: run.organizationId,
+								projectId: run.projectId,
+								runId: run.id,
+								fencingToken,
+								path: generated.path,
+								wave: planned.wave,
+								action,
+								content: generated.content,
+							});
+							completedMap.set(generated.path, generated.content);
+							activeFileSet.delete(planned.path);
+							emitActivity({
+								kind: "checkpoint",
+								path: generated.path,
+								message: `Saved ${generated.path}`,
+							});
+							await emitStage("generating_files", {
+								currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
+								completedFiles: completedMap.size,
+								totalPlannedFiles: totalPlanned,
+								activeFiles: [...activeFileSet],
+								waitingOnModel: activeFileSet.size > 0,
+								requestLabel: activeFileSet.size > 0 ? `Generating ${[...activeFileSet][0]}` : "Wave completed",
+							});
+						} catch (err) {
+							activeFileSet.delete(planned.path);
+							await markFileCheckpointFailed(db, {
+								projectId: run.projectId,
+								runId: run.id,
+								path: planned.path,
+								errorMessage: err instanceof Error ? err.message : "File generation failed",
+							}).catch(() => undefined);
+							waveController.abort();
+							throw err;
+						}
+					}
+				},
+			);
+			await Promise.all(workers);
+		} finally {
+			input.signal?.removeEventListener("abort", onAbort);
+		}
+	}
+
+	const assembledFiles = writeFiles
+		.map((f) => ({ path: f.path, content: completedMap.get(f.path) }))
+		.filter((f): f is { path: string; content: string } => typeof f.content === "string");
+
+	return finalizeAndCommit(db, bucket, {
+		run,
+		fencingToken,
+		stack: input.stack,
+		template: STARTER_TEMPLATES[input.stack.templateId],
+		existingPaths: input.existingPaths,
+		switchingTemplate: input.switchingTemplate,
+		protectedPaths: input.protectedPaths,
+		summary: ordered.summary,
+		generatedFiles: assembledFiles,
+		deletePaths,
+		build: input.build,
+		readExisting: genInput.readExisting,
+		lookupPackage: input.lookupPackage ?? genInput.lookupPackage,
+		apiKey: input.apiKey,
+		genInput,
+		orderedPlan: ordered,
+		signal: input.signal,
+		ipAddress: input.ipAddress,
+		emitStage,
+		emitActivity,
+		callbacks: input.callbacks,
+		skipRepairAi: false,
+	});
+}
+
+async function finalizeAndCommit(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
+		fencingToken: number;
+		stack: StackSelection;
+		template: (typeof STARTER_TEMPLATES)[StarterTemplateId];
+		existingPaths: string[];
+		switchingTemplate: boolean;
+		protectedPaths: string[];
+		summary: string;
+		generatedFiles: { path: string; content: string }[];
+		deletePaths: string[];
+		build: ReturnType<typeof createBuildRecorder>;
+		readExisting: (path: string) => Promise<string | null>;
+		lookupPackage?: MetadataLookup;
+		apiKey: string;
+		genInput: GenerationInput;
+		orderedPlan?: OrderedPlanArtifact;
+		signal?: AbortSignal;
+		ipAddress?: string;
+		emitStage: (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => Promise<void>;
+		emitActivity: (activity: GenerationActivity) => void;
+		callbacks?: OrchestratorCallbacks;
+		skipRepairAi: boolean;
+	},
+): Promise<OrchestratedBuildResult> {
+	const { run, fencingToken, emitStage, emitActivity } = input;
+	const safeDeletePaths = input.deletePaths.filter((p) => !input.protectedPaths.includes(p));
+	let workingFiles = input.generatedFiles.filter((f) => !input.protectedPaths.includes(f.path));
+
+	await emitStage("validating_dependencies", {
+		waitingOnModel: false,
+		requestLabel: "Validating imports and dependencies",
+	});
+	emitActivity({ kind: "validate", message: "Validating package.json and dependency pins" });
+	workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+
+	await emitStage("checking_integration", {
+		waitingOnModel: false,
+		requestLabel: "Checking frontend and backend integration",
+	});
+	emitActivity({ kind: "validate", message: "Checking syntax, imports, and rendered entrypoints" });
+	const fullPlan: AppPlan = input.orderedPlan
+		? {
+				summary: input.orderedPlan.summary,
+				files: input.orderedPlan.files.map((f) => ({
+					path: f.path,
+					action: f.action,
+					purpose: f.purpose,
+					interface: f.interface,
+				})),
+			}
+		: {
+				summary: input.summary,
+				files: workingFiles.map((f) => ({
+					path: f.path,
+					action: input.existingPaths.includes(f.path) ? ("edit" as const) : ("create" as const),
+					purpose: "",
+					interface: "",
+				})),
+			};
+
+	const findAllIntegrationProblems = async (files: { path: string; content: string }[]) => {
+		const knownPaths = new Set([
+			...input.existingPaths.filter((p) => !safeDeletePaths.includes(p)),
+			...files.map((f) => f.path),
+		]);
+		const pkgContent = files.find((f) => f.path === "package.json")?.content ?? (await input.readExisting("package.json"));
+		const declared = declaredPackageNames(pkgContent);
+		const syntaxErrors = findSyntaxErrors(files);
+		const placeholderErrs = files.flatMap((f) => placeholderProblems(f.path, f.content));
+		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared));
+		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
+		return { syntaxErrors, placeholderErrs, importErrs, unrendered };
+	};
+
+	let check = await findAllIntegrationProblems(workingFiles);
+	const repairAttemptsByFile = new Map<string, number>();
+
+	if (
+		!input.skipRepairAi &&
+		(check.syntaxErrors.length > 0 || check.importErrs.length > 0 || check.unrendered.length > 0)
+	) {
+		await emitStage("repairing_errors", {
+			waitingOnModel: true,
+			requestLabel: "Repairing identified errors",
+		});
+		const controller = new AbortController();
+		const abortListener = () => controller.abort();
+		input.signal?.addEventListener("abort", abortListener, { once: true });
+
+		try {
+			// 1. Repair syntax/placeholder errors in affected files only.
+			if (check.syntaxErrors.length > 0) {
+				const brokenPaths = new Set(check.syntaxErrors.map((msg) => msg.split(":")[0]).filter(Boolean));
+				for (const path of brokenPaths) {
+					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
+					const file = workingFiles.find((f) => f.path === path);
+					if (!file) continue;
+					await assertCumulativeAiBudgets(db, {
+						organizationId: run.organizationId,
+						projectId: run.projectId,
+						runId: run.id,
+					});
+					await updateGenerationRunState(db, {
+						projectId: run.projectId,
+						runId: run.id,
+						fencingToken,
+						repairCountDelta: 1,
+					});
+					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
+					const planned = fullPlan.files.find((p) => p.path === path) ?? {
+						path,
+						action: "edit" as const,
+						purpose: "",
+						interface: "",
+					};
+					const fixedContent = await writeFile(
+						input.apiKey,
+						input.genInput,
+						fullPlan,
+						planned,
+						file.content,
+						controller.signal,
+						check.syntaxErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
+					);
+					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
+					await saveFileCheckpoint(db, bucket, {
+						orgId: run.organizationId,
+						projectId: run.projectId,
+						runId: run.id,
+						fencingToken,
+						path,
+						wave: 9,
+						action: "edit",
+						content: fixedContent,
+					});
+				}
+			}
+
+			// 2. Wire unrendered components into entry file if any exist.
+			if (check.unrendered.length > 0) {
+				await assertCumulativeAiBudgets(db, {
+					organizationId: run.organizationId,
+					projectId: run.projectId,
+					runId: run.id,
+				});
+				await updateGenerationRunState(db, {
+					projectId: run.projectId,
+					runId: run.id,
+					fencingToken,
+					repairCountDelta: 1,
+				});
+				workingFiles = await wireUnrenderedComponents(
+					input.apiKey,
+					input.genInput,
+					fullPlan,
+					workingFiles,
+					safeDeletePaths,
+					controller.signal,
+				);
+			}
+
+			// 3. Re-sync dependencies and repair broken imports cleanly.
+			workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+			const remainingImports = (await findAllIntegrationProblems(workingFiles)).importErrs;
+			if (remainingImports.length > 0) {
+				await assertCumulativeAiBudgets(db, {
+					organizationId: run.organizationId,
+					projectId: run.projectId,
+					runId: run.id,
+				});
+				await updateGenerationRunState(db, {
+					projectId: run.projectId,
+					runId: run.id,
+					fencingToken,
+					repairCountDelta: 1,
+				});
+				workingFiles = await import("./file-generation").then((m) =>
+					m.repairImportProblems(input.apiKey, input.genInput, fullPlan, workingFiles, safeDeletePaths, controller.signal),
+				);
+				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+			}
+		} finally {
+			input.signal?.removeEventListener("abort", abortListener);
+		}
+
+		check = await findAllIntegrationProblems(workingFiles);
+	}
+
+	if (check.syntaxErrors.length > 0) {
+		throw new AiGenerationError(`Generated code has syntax errors. ${check.syntaxErrors[0]}`, "validation_failed");
+	}
+
+	if (input.signal?.aborted) {
+		throw new GenerationCancelledError();
+	}
+
+	await emitStage("saving_app", {
+		waitingOnModel: false,
+		requestLabel: "Saving project version atomically",
+	});
+	emitActivity({ kind: "checkpoint", message: "Promoting verified revision atomically" });
+	// Critical fencing & cancellation check right before publishing atomically to project_head.
+	await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
+
+	const contractPaths =
+		input.stack.auth && input.stack.templateId === "fullstack-cloudflare"
+			? Object.keys(FULLSTACK_AUTH_CONTRACTS)
+			: [];
+	const filteredDeletePaths = safeDeletePaths.filter((p) => !contractPaths.includes(p));
+	const baseFiles = input.switchingTemplate
+		? input.template.files
+		: run.baseVersionId !== null
+			? input.template.files.filter(
+					(f) =>
+						input.protectedPaths.includes(f.path) ||
+						(input.protectedPaths.length > 0 && !input.existingPaths.includes(f.path)),
+				)
+			: input.template.files.filter((f) => !filteredDeletePaths.includes(f.path));
+
+	const upsertFiles = [...new Map([...baseFiles, ...workingFiles].map((f) => [f.path, f])).values()];
+	const checkedUpsertFiles =
+		contractPaths.length > 0 ? enforceAuthContracts(upsertFiles, input.template.files) : upsertFiles;
+
+	const buildRecord: BuildRecord = input.build.finish(input.summary, filteredDeletePaths);
+	const { version } = await commitRevision(db, bucket, {
+		orgId: run.organizationId,
+		projectId: run.projectId,
+		userId: run.userId,
+		checkpointType: "post_ai",
+		message: revisionMessage(input.summary),
+		upsertFiles: checkedUpsertFiles,
+		deletePaths: filteredDeletePaths,
+		build: buildRecord,
+		expectedVersionId: run.baseVersionId,
+		generationLock: { runId: run.id, fencingToken },
+	});
+	input.callbacks?.onStage?.({
+		stage: "completed",
+		phaseStatus: "completed",
+		waitingOnModel: false,
+	});
+
+	await Promise.all([
+		recordAuditLog(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			userId: run.userId,
+			action: "ai.generate",
+			resourceType: "project_version",
+			resourceId: version.id,
+			ipAddress: input.ipAddress,
+			metadata: { stack: input.stack, fileCount: version.fileCount, runId: run.id, complexity: run.complexity },
+		}).catch(() => undefined),
+		recordUsage(db, {
+			organizationId: run.organizationId,
+			projectId: run.projectId,
+			userId: run.userId,
+			kind: "storage_bytes",
+			quantity: version.totalBytes,
+		}).catch(() => undefined),
+	]);
+
+	return {
+		runId: run.id,
+		stack: input.stack,
+		version,
+		summary: input.summary,
+	};
+}

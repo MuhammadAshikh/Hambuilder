@@ -7,7 +7,14 @@ import {
 	type ProjectVersion,
 } from "@hambuilder/shared-types";
 import { assertSafeProjectFilePath, sha256Hex } from "@hambuilder/virtual-fs";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
+import {
+	assertGenerationLockActive,
+	GenerationCancelledError,
+	getGenerationRun,
+	StaleGenerationExecutionError,
+} from "../ai/checkpoint-store";
+import { MAX_FILES_PER_PROJECT } from "../ai/limits";
 import { projectFile, projectHead, projectVersion } from "../db/schema";
 import {
 	MAX_PROJECT_STORAGE_BYTES,
@@ -198,8 +205,17 @@ export async function commitRevision(
 		// The version the caller built this revision on. The commit fails with RevisionConflictError if the project
 		// has moved on since. Omit it to commit on top of whatever the head is.
 		expectedVersionId?: string | null;
+		// When provided, binds version publication atomically to an active generation lock and run state.
+		generationLock?: { runId: string; fencingToken: number };
 	},
 ): Promise<{ version: ProjectVersion; deduplicatedCount: number }> {
+	if (input.generationLock) {
+		await assertGenerationLockActive(db, {
+			projectId: input.projectId,
+			runId: input.generationLock.runId,
+			fencingToken: input.generationLock.fencingToken,
+		});
+	}
 	const head = await getCurrentHead(db, input.projectId);
 	const [latestRev] = await db
 		.select({ revisionNumber: projectVersion.revisionNumber })
@@ -273,6 +289,11 @@ export async function commitRevision(
 	}
 
 	const entries = Array.from(fileMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+	if (entries.length > MAX_FILES_PER_PROJECT) {
+		throw new StorageQuotaExceededError(
+			`Project would reach ${entries.length} files, exceeding the ${MAX_FILES_PER_PROJECT}-file project limit.`,
+		);
+	}
 	const totalBytes = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
 	if (totalBytes > MAX_PROJECT_STORAGE_BYTES) {
 		throw new StorageQuotaExceededError(
@@ -340,11 +361,108 @@ export async function commitRevision(
 		}
 	}
 
-		// The head moves only if nobody else moved it since this commit read it. A lost race removes the new version,
-		// so history never shows a revision that the project does not point at.
+		// The head moves only if nobody else moved it AND (when generation-scoped) the run is still running and
+		// holds the valid fencing lock. All updates commit or reject together atomically inside D1.
 		let advanced = true;
+		const lockNowMs = Date.now();
 		try {
-			if (head) {
+			if (input.generationLock) {
+				const { runId, fencingToken } = input.generationLock;
+				const client = db.$client;
+				const headStmt = head
+					? client
+							.prepare(
+								`UPDATE project_head
+								SET current_version_id = ?, undo_version_id = ?, redo_version_id = NULL, updated_at = ?
+								WHERE project_id = ?
+									AND current_version_id = ?
+									AND EXISTS (
+										SELECT 1 FROM project_generation_lock l
+										JOIN generation_run r ON r.id = l.run_id
+										WHERE l.project_id = project_head.project_id
+											AND l.run_id = ?
+											AND l.fencing_token = ?
+											AND l.locked_until > ?
+											AND r.status = 'running'
+									)
+								RETURNING project_id`,
+							)
+							.bind(
+								versionId,
+								head.currentVersionId,
+								lockNowMs,
+								input.projectId,
+								head.currentVersionId ?? "",
+								runId,
+								fencingToken,
+								lockNowMs,
+							)
+					: client
+							.prepare(
+								`INSERT INTO project_head (project_id, current_version_id, undo_version_id, redo_version_id, updated_at)
+								SELECT ?, ?, NULL, NULL, ?
+								WHERE NOT EXISTS (SELECT 1 FROM project_head WHERE project_id = ?)
+									AND EXISTS (
+										SELECT 1 FROM project_generation_lock l
+										JOIN generation_run r ON r.id = l.run_id
+										WHERE l.project_id = ?
+											AND l.run_id = ?
+											AND l.fencing_token = ?
+											AND l.locked_until > ?
+											AND r.status = 'running'
+									)
+								RETURNING project_id`,
+							)
+							.bind(
+								input.projectId,
+								versionId,
+								lockNowMs,
+								input.projectId,
+								input.projectId,
+								runId,
+								fencingToken,
+								lockNowMs,
+							);
+
+				const completeRunStmt = client
+					.prepare(
+						`UPDATE generation_run
+						SET status = 'completed',
+							current_stage = 'completed',
+							result_version_id = ?,
+							reserved_input_tokens = 0,
+							reserved_output_tokens = 0,
+							reserved_retries = 0,
+							updated_at = ?
+						WHERE id = ?
+							AND project_id = ?
+							AND EXISTS (
+								SELECT 1 FROM project_head h
+								WHERE h.project_id = ? AND h.current_version_id = ?
+							)`,
+					)
+					.bind(versionId, lockNowMs, runId, input.projectId, input.projectId, versionId);
+
+				const releaseLockStmt = client
+					.prepare(
+						`UPDATE project_generation_lock
+						SET locked_until = 0, fencing_token = fencing_token + 1, updated_at = ?
+						WHERE project_id = ?
+							AND run_id = ?
+							AND EXISTS (
+								SELECT 1 FROM project_head h
+								WHERE h.project_id = ? AND h.current_version_id = ?
+							)`,
+					)
+					.bind(lockNowMs, input.projectId, runId, input.projectId, versionId);
+
+				const [headResult] = await client.batch<{ project_id: string }>([
+					headStmt,
+					completeRunStmt,
+					releaseLockStmt,
+				]);
+				advanced = Array.isArray(headResult?.results) && headResult.results.length === 1;
+			} else if (head) {
 				const moved = await db
 					.update(projectHead)
 					.set({
@@ -376,6 +494,17 @@ export async function commitRevision(
 		}
 		if (!advanced) {
 			await discardVersion(db, input.projectId, versionId);
+			if (input.generationLock) {
+				const currentHead = await getCurrentHead(db, input.projectId);
+				if ((currentHead?.currentVersionId ?? null) !== parentVersionId) {
+					throw new RevisionConflictError();
+				}
+				const run = await getGenerationRun(db, input.projectId, input.generationLock.runId);
+				if (run?.status === "cancelled") {
+					throw new GenerationCancelledError();
+				}
+				throw new StaleGenerationExecutionError();
+			}
 			throw new RevisionConflictError();
 		}
 

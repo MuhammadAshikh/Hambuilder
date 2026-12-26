@@ -14,4 +14,6 @@ interface Env {
 	CLOUDFLARE_SAAS_ZONE_ID?: string;
 	// Workers for Platforms namespace for custom-domain production Workers. Defaults to generated-apps-production.
 	CLOUDFLARE_DISPATCH_NAMESPACE?: string;
+	// Feature flag for the phased planning/checkpoint pipeline ("false" disables multi-phase planning).
+	PHASED_GENERATION_ENABLED?: string;
 }

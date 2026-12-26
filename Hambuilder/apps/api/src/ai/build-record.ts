@@ -22,7 +22,7 @@ export function createBuildRecorder(prompt: string) {
 		finish(summary: string, deletedPaths: string[]): BuildRecord {
 			for (const path of deletedPaths) push({ action: "deleted", path });
 			// The prompt is stored whole: it was validated against the prompt limit before the build started.
-				return { prompt, summary: summary.slice(0, 4000), steps };
+			return { prompt, summary: summary.slice(0, 4000), steps };
 		},
 	};
 }
@@ -36,7 +36,10 @@ export function stepFromActivity(activity: GenerationActivity): BuildStep | null
 		case "repair":
 			return { action: "fixed", path: activity.path };
 		case "retry":
-			return { action: "note", message: activity.message?.slice(0, 4000) };
+			return { action: "note", path: activity.path, message: activity.message?.slice(0, 4000) };
+		case "checkpoint":
+		case "validate":
+			return { action: "note", path: activity.path, message: activity.message?.slice(0, 4000) };
 		default:
 			return null;
 	}

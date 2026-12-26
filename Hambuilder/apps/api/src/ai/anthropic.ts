@@ -1,5 +1,11 @@
-import { projectAiResponseSchema, type ProjectAiBatchItem } from "@hambuilder/shared-types";
+import {
+	projectAiResponseSchema,
+	type AiFailureReason,
+	type ProjectAiBatchItem,
+} from "@hambuilder/shared-types";
 import { z } from "zod";
+
+export type { AiFailureReason };
 
 export const ANTHROPIC_MODEL = "claude-haiku-5-5";
 export const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
@@ -7,13 +13,66 @@ const MAX_OUTPUT_TOKENS = 128000;
 const MAX_TEXT_OUTPUT_TOKENS = 4096;
 const MAX_GENERATION_CONTINUATIONS = 2;
 
+const anthropicUsageSchema = z
+	.object({
+		input_tokens: z.number().optional(),
+		output_tokens: z.number().optional(),
+	})
+	.optional();
+
 const anthropicMessageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
 	stop_reason: z.string().nullable(),
+	usage: anthropicUsageSchema,
 });
 
+export type AiUsageSource = "provider" | "partial_stream" | "unavailable";
+
+export type AiBudgetSettlement = (outcome: {
+	inputTokens?: number;
+	outputTokens?: number;
+	usageSource: AiUsageSource;
+	estimatedInputTokens?: number;
+	consumedRetry?: boolean;
+	label?: string;
+}) => Promise<void>;
+
+export type AiCallReserveHook = (info: {
+	estimatedInputTokens: number;
+	maxOutputTokens: number;
+	isRetry: boolean;
+}) => Promise<AiBudgetSettlement>;
+
+export function estimateAiInputTokens(system: string, user: string | unknown[]): number {
+	let chars = system.length;
+	let imageTokens = 0;
+	if (typeof user === "string") {
+		chars += user.length;
+	} else if (Array.isArray(user)) {
+		for (const part of user) {
+			if (part && typeof part === "object") {
+				const rec = part as { type?: unknown; text?: unknown };
+				if (rec.type === "image") {
+					imageTokens += 1600;
+				} else if (typeof rec.text === "string") {
+					chars += rec.text.length;
+				} else {
+					chars += JSON.stringify(part).length;
+				}
+			}
+		}
+	}
+	return Math.max(100, Math.ceil(chars / 4) + imageTokens);
+}
+
+export type AiTokenUsage = { inputTokens: number; outputTokens: number };
+
 export class AiGenerationError extends Error {
-	constructor(message: string) {
+	constructor(
+		message: string,
+		readonly reason: AiFailureReason = "unknown",
+		readonly status?: number,
+	) {
 		super(message);
 		this.name = "AiGenerationError";
 	}
@@ -68,22 +127,75 @@ function toAppCodeResponse(message: z.infer<typeof anthropicMessageSchema>) {
 
 export function assertOk(response: Response) {
 	if (!response.ok) {
-		throw new AiGenerationError(`Model API returned HTTP ${response.status}.`);
+		if (response.status === 429) {
+			throw new AiGenerationError(
+				"The AI service is temporarily rate-limited. Please wait and retry.",
+				"rate_limited",
+				response.status,
+			);
+		}
+		throw new AiGenerationError(
+			`Model API returned HTTP ${response.status}.`,
+			"http",
+			response.status,
+		);
 	}
 }
 
-export async function generateAppCode(apiKey: string, prompt: string) {
+export async function generateAppCode(
+	apiKey: string,
+	prompt: string,
+	onUsage?: (usage: AiTokenUsage) => void | Promise<void>,
+) {
+	const startedAt = Date.now();
 	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
 		method: "POST",
 		headers: anthropicHeaders(apiKey),
 		body: JSON.stringify(messageParams(prompt)),
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
-	assertOk(response);
-	return toAppCodeResponse(anthropicMessageSchema.parse(await response.json()));
+	if (!response.ok) {
+		console.info(
+			JSON.stringify({
+				event: "ai_call",
+				label: "generate_app_code",
+				attempt: 1,
+				outcome: "http_error",
+				status: response.status,
+				durationMs: Date.now() - startedAt,
+			}),
+		);
+		assertOk(response);
+	}
+	const message = anthropicMessageSchema.parse(await response.json());
+	const usage = {
+		inputTokens: message.usage?.input_tokens ?? 0,
+		outputTokens: message.usage?.output_tokens ?? 0,
+	};
+	console.info(
+		JSON.stringify({
+			event: "ai_call",
+			label: "generate_app_code",
+			attempt: 1,
+			outcome: "completed",
+			status: response.status,
+			stopReason: message.stop_reason ?? "unknown",
+			inputTokens: message.usage?.input_tokens,
+			outputTokens: message.usage?.output_tokens,
+			durationMs: Date.now() - startedAt,
+		}),
+	);
+	await onUsage?.(usage);
+	return toAppCodeResponse(message);
 }
 
-async function completeText(apiKey: string, prompt: string, signal?: AbortSignal): Promise<string> {
+async function completeText(
+	apiKey: string,
+	prompt: string,
+	signal?: AbortSignal,
+	onUsage?: (usage: AiTokenUsage) => void | Promise<void>,
+): Promise<string> {
+	const startedAt = Date.now();
 	const response = await fetch(ANTHROPIC_MESSAGES_URL, {
 		method: "POST",
 		headers: anthropicHeaders(apiKey),
@@ -92,8 +204,26 @@ async function completeText(apiKey: string, prompt: string, signal?: AbortSignal
 			? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
 			: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
-	assertOk(response);
+	if (!response.ok) {
+		console.info(
+			JSON.stringify({
+				event: "ai_call",
+				label: "complete_text",
+				attempt: 1,
+				outcome: "http_error",
+				status: response.status,
+				durationMs: Date.now() - startedAt,
+			}),
+		);
+		assertOk(response);
+	}
 	const message = anthropicMessageSchema.parse(await response.json());
+	if (message.usage) {
+		await onUsage?.({
+			inputTokens: message.usage.input_tokens ?? 0,
+			outputTokens: message.usage.output_tokens ?? 0,
+		});
+	}
 	return message.content
 		.filter((block) => block.type === "text")
 		.map((block) => block.text ?? "")
@@ -113,7 +243,12 @@ export function sanitizePlanText(text: string): string {
 		.trim();
 }
 
-export async function generateProjectPlan(apiKey: string, prompt: string, signal?: AbortSignal): Promise<string> {
+export async function generateProjectPlan(
+	apiKey: string,
+	prompt: string,
+	signal?: AbortSignal,
+	onUsage?: (usage: AiTokenUsage) => void | Promise<void>,
+): Promise<string> {
 	const text = await completeText(
 		apiKey,
 		[
@@ -123,6 +258,7 @@ export async function generateProjectPlan(apiKey: string, prompt: string, signal
 			`App request:\n${prompt}`,
 		].join("\n\n"),
 		signal,
+		onUsage,
 	);
 	const plan = sanitizePlanText(text);
 	if (!plan) {
@@ -186,8 +322,15 @@ export function buildDatabaseAnswerPrompt(
 	].join("\n\n");
 }
 
-export async function planDatabaseQuery(apiKey: string, question: string, tables: DatabaseSchemaSummary[]) {
-	return parseDatabaseQueryPlan(await completeText(apiKey, buildDatabaseQueryPrompt(question, tables)));
+export async function planDatabaseQuery(
+	apiKey: string,
+	question: string,
+	tables: DatabaseSchemaSummary[],
+	options?: { signal?: AbortSignal; onUsage?: (usage: AiTokenUsage) => void | Promise<void> },
+) {
+	return parseDatabaseQueryPlan(
+		await completeText(apiKey, buildDatabaseQueryPrompt(question, tables), options?.signal, options?.onUsage),
+	);
 }
 
 export async function answerDatabaseQuestion(
@@ -196,8 +339,16 @@ export async function answerDatabaseQuestion(
 	sql: string,
 	columns: string[],
 	rows: Record<string, unknown>[],
+	options?: { signal?: AbortSignal; onUsage?: (usage: AiTokenUsage) => void | Promise<void> },
 ): Promise<string> {
-	return (await completeText(apiKey, buildDatabaseAnswerPrompt(question, sql, columns, rows))).trim();
+	return (
+		await completeText(
+			apiKey,
+			buildDatabaseAnswerPrompt(question, sql, columns, rows),
+			options?.signal,
+			options?.onUsage,
+		)
+	).trim();
 }
 
 async function mapWithConcurrency<T, R>(
@@ -218,12 +369,50 @@ async function mapWithConcurrency<T, R>(
 }
 
 // Synchronous batch: each prompt is generated with bounded concurrency, and one failure does not fail the others.
-export async function generateAppCodeBatch(apiKey: string, prompts: string[]): Promise<ProjectAiBatchItem[]> {
+export async function generateAppCodeBatch(
+	apiKey: string,
+	prompts: string[],
+	options?: {
+		beforeCall?: () => void | Promise<void>;
+		onUsage?: (usage: AiTokenUsage) => void | Promise<void>;
+		reserveCall?: AiCallReserveHook;
+	},
+): Promise<ProjectAiBatchItem[]> {
 	return mapWithConcurrency(prompts, SYNC_BATCH_CONCURRENCY, async (prompt, index): Promise<ProjectAiBatchItem> => {
+		let settle: AiBudgetSettlement | undefined;
+		let reported: AiTokenUsage | undefined;
+		const estimatedInputTokens = estimateAiInputTokens("", prompt);
 		try {
-			return { index, status: "succeeded", ...(await generateAppCode(apiKey, prompt)) };
-		} catch {
+			if (options?.reserveCall) {
+				settle = await options.reserveCall({
+					estimatedInputTokens,
+					maxOutputTokens: MAX_OUTPUT_TOKENS,
+					isRetry: false,
+				});
+			} else {
+				await options?.beforeCall?.();
+			}
+			const generated = await generateAppCode(apiKey, prompt, async (usage) => {
+				reported = usage;
+				if (!settle) await options?.onUsage?.(usage);
+			});
+			return { index, status: "succeeded", ...generated };
+		} catch (error) {
+			if (error instanceof AiGenerationError && error.reason === "budget_exceeded") {
+				return { index, status: "failed", error: error.message.slice(0, 200) };
+			}
 			return { index, status: "failed", error: "AI generation failed." };
+		} finally {
+			if (settle) {
+				await settle({
+					inputTokens: reported?.inputTokens ?? 0,
+					outputTokens: reported?.outputTokens ?? 0,
+					usageSource: reported ? "provider" : "unavailable",
+					estimatedInputTokens,
+					consumedRetry: false,
+					label: "ai_batch",
+				}).catch(() => undefined);
+			}
 		}
 	});
 }
@@ -254,7 +443,11 @@ export async function retrieveAppCodeBatch(apiKey: string, providerBatchId: stri
 	return anthropicBatchSchema.parse(await response.json());
 }
 
-export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: string): Promise<ProjectAiBatchItem[]> {
+export async function fetchAppCodeBatchResults(
+	apiKey: string,
+	resultsUrl: string,
+	onUsage?: (usage: AiTokenUsage) => void | Promise<void>,
+): Promise<ProjectAiBatchItem[]> {
 	const response = await fetch(resultsUrl, {
 		headers: anthropicHeaders(apiKey),
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -262,9 +455,15 @@ export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: strin
 	assertOk(response);
 
 	const lines = (await response.text()).split("\n").filter((line) => line.trim() !== "");
+	let batchInput = 0;
+	let batchOutput = 0;
 	const items = lines.map((line): ProjectAiBatchItem => {
 		const parsed = anthropicBatchResultLineSchema.parse(JSON.parse(line));
 		const index = Number(parsed.custom_id.slice("prompt-".length));
+		if (parsed.result.message?.usage) {
+			batchInput += parsed.result.message.usage.input_tokens ?? 0;
+			batchOutput += parsed.result.message.usage.output_tokens ?? 0;
+		}
 		if (parsed.result.type !== "succeeded" || !parsed.result.message) {
 			return { index, status: "failed", error: "AI generation did not complete." };
 		}
@@ -274,6 +473,9 @@ export async function fetchAppCodeBatchResults(apiKey: string, resultsUrl: strin
 			return { index, status: "failed", error: "AI generation returned an invalid response." };
 		}
 	});
+	if (batchInput > 0 || batchOutput > 0) {
+		await onUsage?.({ inputTokens: batchInput, outputTokens: batchOutput });
+	}
 	return items.sort((a, b) => a.index - b.index);
 }
 
@@ -300,7 +502,7 @@ async function readStructuredStream(
 ) {
 	const reader = response.body?.getReader();
 	if (!reader) {
-		throw new AiGenerationError("AI returned an empty response. Try again.");
+		throw new AiGenerationError("AI returned an empty response. Try again.", "invalid_output");
 	}
 	const decoder = new TextDecoder();
 	const seenPaths = new Set<string>();
@@ -308,6 +510,8 @@ async function readStructuredStream(
 	let text = "";
 	let scannedUpTo = 0;
 	let finishReason: string | undefined;
+	let inputTokens = 0;
+	let outputTokens = 0;
 
 	const reportNewPaths = () => {
 		if (!onFile) return;
@@ -324,19 +528,29 @@ async function readStructuredStream(
 
 	const handleEvent = (event: {
 		type?: string;
+		message?: { usage?: { input_tokens?: number; output_tokens?: number } };
 		delta?: { type?: string; text?: string; stop_reason?: string };
+		usage?: { input_tokens?: number; output_tokens?: number };
 		error?: { message?: string };
 	}) => {
 		if (event.type === "error") {
-			throw new AiGenerationError(event.error?.message ?? "AI generation failed. Try again.");
+			throw new AiGenerationError(event.error?.message ?? "AI generation failed. Try again.", "http");
+		}
+		if (event.type === "message_start" && event.message?.usage) {
+			inputTokens += event.message.usage.input_tokens ?? 0;
+			outputTokens += event.message.usage.output_tokens ?? 0;
 		}
 		if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
 			onFirstToken?.();
 			text += event.delta.text ?? "";
 			reportNewPaths();
 		}
-		if (event.type === "message_delta" && event.delta?.stop_reason) {
-			finishReason = event.delta.stop_reason;
+		if (event.type === "message_delta") {
+			if (event.delta?.stop_reason) finishReason = event.delta.stop_reason;
+			if (event.usage) {
+				if (typeof event.usage.input_tokens === "number") inputTokens = Math.max(inputTokens, event.usage.input_tokens);
+				if (typeof event.usage.output_tokens === "number") outputTokens = Math.max(outputTokens, event.usage.output_tokens);
+			}
 		}
 	};
 	const handleFrame = (frame: string) => {
@@ -348,21 +562,28 @@ async function readStructuredStream(
 		if (data) handleEvent(JSON.parse(data));
 	};
 
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		buffer += decoder.decode(value, { stream: true });
-		let boundary = buffer.match(/\r?\n\r?\n/);
-		while (boundary?.index !== undefined) {
-			handleFrame(buffer.slice(0, boundary.index));
-			buffer = buffer.slice(boundary.index + boundary[0].length);
-			boundary = buffer.match(/\r?\n\r?\n/);
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			let boundary = buffer.match(/\r?\n\r?\n/);
+			while (boundary?.index !== undefined) {
+				handleFrame(buffer.slice(0, boundary.index));
+				buffer = buffer.slice(boundary.index + boundary[0].length);
+				boundary = buffer.match(/\r?\n\r?\n/);
+			}
 		}
+		buffer += decoder.decode();
+		if (buffer.trim()) handleFrame(buffer);
+	} catch (error) {
+		if (error instanceof AiGenerationError) {
+			(error as AiGenerationError & { partialUsage?: AiTokenUsage }).partialUsage = { inputTokens, outputTokens };
+		}
+		throw error;
 	}
-	buffer += decoder.decode();
-	if (buffer.trim()) handleFrame(buffer);
 
-	return { text, finishReason };
+	return { text, finishReason, usage: { inputTokens, outputTokens } };
 }
 
 // Static rules shared by the single-call and per-file generators.
@@ -432,6 +653,9 @@ export async function generateStructuredAppChanges(
 		images?: ImageInput[];
 		signal?: AbortSignal;
 		onFile?: (path: string, action: "edit" | "create") => void;
+		beforeCall?: () => void | Promise<void>;
+		onUsage?: (usage: AiTokenUsage) => void | Promise<void>;
+		reserveCall?: AiCallReserveHook;
 	},
 ) {
 	const startedAt = Date.now();
@@ -440,7 +664,7 @@ export async function generateStructuredAppChanges(
 		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
-			...generationRules(input.mode ?? "fullstack"),
+		...generationRules(input.mode ?? "fullstack"),
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
 
@@ -451,44 +675,97 @@ export async function generateStructuredAppChanges(
 		let output = "";
 		let continuationCount = 0;
 		for (;;) {
-			const response = await fetch(ANTHROPIC_MESSAGES_URL, {
-				method: "POST",
-				headers: anthropicHeaders(apiKey),
-				body: JSON.stringify({
-					model: ANTHROPIC_MODEL,
-					max_tokens: MAX_OUTPUT_TOKENS,
-					system: systemPrompt,
-					messages,
-					stream: true,
-				}),
-				signal: input.signal
-					? AbortSignal.any([input.signal, AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS)])
-					: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
-			});
-			assertOk(response);
-			const completion = await readStructuredStream(
-				response,
-				(path) => input.onFile?.(path, input.existingPaths.includes(path) ? "edit" : "create"),
-				() => {
-				if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-				},
-			);
-			output += completion.text;
-			if (completion.finishReason !== "max_tokens") break;
-			if (continuationCount >= MAX_GENERATION_CONTINUATIONS) {
-				throw new AiGenerationError(
-					"Your app needs more output than can fit in one build. Build the core app first, then request the remaining features.",
+			const estimatedInputTokens = estimateAiInputTokens(systemPrompt, messages);
+			const settle = input.reserveCall
+				? await input.reserveCall({
+						estimatedInputTokens,
+						maxOutputTokens: MAX_OUTPUT_TOKENS,
+						isRetry: false,
+					})
+				: undefined;
+			if (!settle && input.beforeCall) await input.beforeCall();
+			const callStart = Date.now();
+			let usageSource: AiUsageSource = "unavailable";
+			let reportedIn = 0;
+			let reportedOut = 0;
+			try {
+				const response = await fetch(ANTHROPIC_MESSAGES_URL, {
+					method: "POST",
+					headers: anthropicHeaders(apiKey),
+					body: JSON.stringify({
+						model: ANTHROPIC_MODEL,
+						max_tokens: MAX_OUTPUT_TOKENS,
+						system: systemPrompt,
+						messages,
+						stream: true,
+					}),
+					signal: input.signal
+						? AbortSignal.any([input.signal, AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS)])
+						: AbortSignal.timeout(APP_GENERATION_TIMEOUT_MS),
+				});
+				if (!response.ok) {
+					console.info(
+						JSON.stringify({
+							event: "ai_call",
+							label: `single_pass_${continuationCount}`,
+							attempt: 1,
+							outcome: "http_error",
+							status: response.status,
+							durationMs: Date.now() - callStart,
+						}),
+					);
+					assertOk(response);
+				}
+				let completion: Awaited<ReturnType<typeof readStructuredStream>>;
+				try {
+					completion = await readStructuredStream(
+						response,
+						(path) => input.onFile?.(path, input.existingPaths.includes(path) ? "edit" : "create"),
+						() => {
+							if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+						},
+					);
+				} catch (streamError) {
+					const partial = (streamError as { partialUsage?: AiTokenUsage } | null)?.partialUsage;
+					if (partial && (partial.inputTokens > 0 || partial.outputTokens > 0)) {
+						usageSource = "partial_stream";
+						reportedIn = partial.inputTokens;
+						reportedOut = partial.outputTokens;
+						if (!settle) await input.onUsage?.(partial);
+					}
+					throw streamError;
+				}
+				usageSource = "provider";
+				reportedIn = completion.usage.inputTokens;
+				reportedOut = completion.usage.outputTokens;
+				if (!settle) await input.onUsage?.(completion.usage);
+				output += completion.text;
+				if (completion.finishReason !== "max_tokens") break;
+				if (continuationCount >= MAX_GENERATION_CONTINUATIONS) {
+					throw new AiGenerationError(
+						"Your app needs more output than can fit in one build. Build the core app first, then request the remaining features.",
+						"truncated",
+					);
+				}
+				messages.push(
+					{ role: "assistant", content: completion.text },
+					{
+						role: "user",
+						content:
+							"Continue the same JSON response exactly where it stopped. Do not repeat prior text, add markdown, or explain. Finish all remaining file contents and close the JSON object.",
+					},
 				);
+				continuationCount++;
+			} finally {
+				await settle?.({
+					inputTokens: reportedIn,
+					outputTokens: reportedOut,
+					usageSource,
+					estimatedInputTokens,
+					consumedRetry: false,
+					label: `single_pass_${continuationCount}`,
+				});
 			}
-			messages.push(
-				{ role: "assistant", content: completion.text },
-				{
-					role: "user",
-					content:
-						"Continue the same JSON response exactly where it stopped. Do not repeat prior text, add markdown, or explain. Finish all remaining file contents and close the JSON object.",
-				},
-			);
-			continuationCount++;
 		}
 		const result = parseStructuredOutput(output);
 		console.info(
@@ -507,17 +784,26 @@ export async function generateStructuredAppChanges(
 		const publicError =
 			error instanceof AiGenerationError
 				? error
-				: error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name)
-					? new AiGenerationError("The AI service timed out before it could finish. Try a shorter prompt and retry.")
-					: error instanceof TypeError
-						? new AiGenerationError("Could not connect to the AI service. Check the connection and try again.")
-						: new AiGenerationError("The AI service returned an unexpected response. Please retry.");
+				: error instanceof DOMException && error.name === "TimeoutError"
+					? new AiGenerationError(
+							"The AI service timed out before it could finish. Try a shorter prompt and retry.",
+							"timeout",
+						)
+					: error instanceof DOMException && error.name === "AbortError"
+						? new AiGenerationError("Build cancelled.", "cancelled")
+						: error instanceof TypeError
+							? new AiGenerationError(
+									"Could not connect to the AI service. Check the connection and try again.",
+									"network",
+								)
+							: new AiGenerationError("The AI service returned an unexpected response. Please retry.", "unknown");
 		console.error(
 			JSON.stringify({
 				event: "ai_generation_failed",
 				model: ANTHROPIC_MODEL,
 				durationMs: Date.now() - startedAt,
 				firstTokenMs,
+				reason: publicError.reason,
 				errorName: error instanceof Error ? error.name : "UnknownError",
 				errorMessage: error instanceof Error ? error.message.slice(0, 300) : "Unknown error",
 			}),
@@ -530,13 +816,13 @@ function parseStructuredOutput(text: string) {
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
 	if (start === -1 || end <= start) {
-		throw new AiGenerationError("AI returned no JSON object. Try again.");
+		throw new AiGenerationError("AI returned no JSON object. Try again.", "invalid_output");
 	}
 	let json: unknown;
 	try {
 		json = JSON.parse(text.slice(start, end + 1));
 	} catch {
-		throw new AiGenerationError("AI returned invalid JSON. Try again.");
+		throw new AiGenerationError("AI returned invalid JSON. Try again.", "invalid_output");
 	}
 	const result = structuredGenerationOutputSchema.safeParse(json);
 	if (!result.success) {
@@ -549,7 +835,7 @@ function parseStructuredOutput(text: string) {
 				})),
 			}),
 		);
-		throw new AiGenerationError("AI returned an unexpected response shape. Try again.");
+		throw new AiGenerationError("AI returned an unexpected response shape. Try again.", "invalid_output");
 	}
 	return result.data;
 }
