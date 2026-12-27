@@ -7,6 +7,12 @@ export const MAX_FILES_PER_BUILD = 80;
 export const MAX_FILES_PER_PROJECT = 150;
 export const MAX_SUMMARY_CHARS = 6000;
 
+export const REQUIREMENTS_GROUP_MAX_TOKENS = 6144;
+export const MAX_REQUIREMENTS_GROUP_CHARS = 3000;
+export const MIN_REQUIREMENTS_SPLIT_CHARS = 240;
+export const MAX_REQUIREMENTS_INITIAL_GROUPS = 8;
+export const MAX_REQ_SPLIT_DEPTH = 3;
+
 export const ARCH_PLAN_MAX_TOKENS = 8192;
 export const PHASE_PLAN_MAX_TOKENS = 16000;
 export const FILE_MAX_TOKENS = 64000;
@@ -19,6 +25,15 @@ export const MAX_BUILD_WALL_MS = 15 * 60 * 1000;
 export const MAX_ATTEMPTS_PER_CALL = 4;
 export const MAX_RETRIES_PER_BUILD = 20;
 export const MAX_PHASE_SPLITS = 6;
+// Reserve split headroom within MAX_PHASE_SPLITS so early stages cannot exhaust downstream recovery.
+export const MAX_REQ_CUMULATIVE_SPLITS = MAX_PHASE_SPLITS - 4;
+export const MAX_ARCH_CUMULATIVE_SPLITS = MAX_PHASE_SPLITS - 2;
+export const MAX_BACKEND_CUMULATIVE_SPLITS = MAX_PHASE_SPLITS - 1;
+export const ARCH_DOMAIN_MAX_TOKENS = 6144;
+export const MAX_TABLES_PER_BACKEND_GROUP = 4;
+export const MAX_ROUTES_PER_BACKEND_GROUP = 8;
+export const MAX_ARCH_SPLIT_DEPTH = 3;
+export const MAX_BACKEND_SPLIT_DEPTH = 3;
 export const MAX_REPAIR_PASSES_PER_BUILD = 8;
 export const MAX_REPAIRS_PER_FILE = 2;
 

@@ -56,12 +56,16 @@ import {
 	type GenerationInput,
 } from "./file-generation";
 import {
+	MAX_ARCH_CUMULATIVE_SPLITS,
+	MAX_BACKEND_CUMULATIVE_SPLITS,
 	MAX_BUILD_WALL_MS,
 	MAX_FILES_PER_BUILD,
 	MAX_FILES_PER_GENERATION_WAVE,
 	MAX_FILES_PER_PROJECT,
+	MAX_PHASE_SPLITS,
 	MAX_REPAIRS_PER_FILE,
 	MAX_REPAIR_PASSES_PER_BUILD,
+	MAX_REQ_CUMULATIVE_SPLITS,
 	GENERATION_LOCK_TTL_MS,
 	isPhasedGenerationEnabled,
 } from "./limits";
@@ -671,10 +675,59 @@ async function executeGenerationRun(
 			reserveCall,
 		};
 
+		const loadPhaseArtifact = async <T>(phaseKey: string) => loadCompletedPhaseArtifact<T>(db, bucket, run.id, phaseKey);
+		const savePhaseArtifact = async (phase: {
+			phaseKey: string;
+			phaseOrder: number;
+			status: "completed" | "split";
+			artifact?: unknown;
+		}) => {
+			await lease.renewIfNeeded();
+			await savePhaseCheckpoint(db, bucket, {
+				orgId: run.organizationId,
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				phaseKey: phase.phaseKey,
+				phaseOrder: phase.phaseOrder,
+				status: phase.status,
+				artifact: phase.artifact,
+			});
+		};
+		const consumeStageSplitBudget = (runSplitLimit: number) => async () => {
+			await assertCumulativeAiBudgets(db, {
+				organizationId: run.organizationId,
+				projectId: run.projectId,
+				runId: run.id,
+				runSplitLimit,
+			});
+			await updateGenerationRunState(db, {
+				projectId: run.projectId,
+				runId: run.id,
+				fencingToken,
+				splitCountDelta: 1,
+			});
+		};
+
 		let requirements = await loadCompletedPhaseArtifact<RequirementsRecord>(db, bucket, run.id, "requirements");
 		if (!requirements) {
 			emitActivity({ kind: "plan", message: "Analyzing user requirements and preserving constraints." });
-			requirements = await extractRequirementsRecord(input.apiKey, initialCtx);
+			requirements = await extractRequirementsRecord(input.apiKey, initialCtx, {
+				complexity: run.complexity,
+				loadPhase: loadPhaseArtifact,
+				savePhase: savePhaseArtifact,
+				onSplit: consumeStageSplitBudget(MAX_REQ_CUMULATIVE_SPLITS),
+				onProgress: async (detail) => {
+					await emitStage("analyzing_requirements", {
+						currentItem: detail.currentItem,
+						requestLabel: detail.requestLabel,
+						waitingOnModel: true,
+						completedSteps: detail.completedSteps,
+						totalSteps: detail.totalSteps,
+						stepUnit: "groups",
+					});
+				},
+			});
 			await savePhaseCheckpoint(db, bucket, {
 				orgId: run.organizationId,
 				projectId: run.projectId,
@@ -713,7 +766,22 @@ async function executeGenerationRun(
 		let architecture = await loadCompletedPhaseArtifact<ArchitecturePlan>(db, bucket, run.id, "architecture");
 		if (!architecture) {
 			emitActivity({ kind: "plan", message: "Planning application architecture, shared types, and API contracts." });
-			architecture = await planArchitecture(input.apiKey, plannerCtx, requirements);
+			architecture = await planArchitecture(input.apiKey, plannerCtx, requirements, {
+				complexity: run.complexity,
+				loadPhase: loadPhaseArtifact,
+				savePhase: savePhaseArtifact,
+				onSplit: consumeStageSplitBudget(MAX_ARCH_CUMULATIVE_SPLITS),
+				onProgress: async (detail) => {
+					await emitStage("planning_architecture", {
+						currentItem: detail.currentItem,
+						requestLabel: detail.requestLabel,
+						waitingOnModel: true,
+						completedSteps: detail.completedSteps,
+						totalSteps: detail.totalSteps,
+						stepUnit: "groups",
+					});
+				},
+			});
 			await savePhaseCheckpoint(db, bucket, {
 				orgId: run.organizationId,
 				projectId: run.projectId,
@@ -744,7 +812,22 @@ async function executeGenerationRun(
 					emitActivity({ kind: "checkpoint", message: "Reused saved backend plan checkpoint" });
 				} else {
 					emitActivity({ kind: "plan", message: "Designing backend routes and database migrations." });
-					backendFiles = await planBackendFiles(input.apiKey, plannerCtx, requirements, architecture);
+					backendFiles = await planBackendFiles(input.apiKey, plannerCtx, requirements, architecture, {
+						complexity: run.complexity,
+						loadPhase: loadPhaseArtifact,
+						savePhase: savePhaseArtifact,
+						onSplit: consumeStageSplitBudget(MAX_BACKEND_CUMULATIVE_SPLITS),
+						onProgress: async (detail) => {
+							await emitStage("planning_backend", {
+								currentItem: detail.currentItem,
+								requestLabel: detail.requestLabel,
+								waitingOnModel: true,
+								completedSteps: detail.completedSteps,
+								totalSteps: detail.totalSteps,
+								stepUnit: "groups",
+							});
+						},
+					});
 					await savePhaseCheckpoint(db, bucket, {
 						orgId: run.organizationId,
 						projectId: run.projectId,
@@ -763,6 +846,9 @@ async function executeGenerationRun(
 			await emitStage("planning_files", {
 				waitingOnModel: true,
 				requestLabel: "Planning application file groups",
+				completedSteps: 0,
+				totalSteps: architecture.moduleGroups.length,
+				stepUnit: "groups",
 			});
 			const allPlanned = [...backendFiles];
 			for (let idx = 0; idx < architecture.moduleGroups.length; idx++) {
@@ -772,13 +858,24 @@ async function executeGenerationRun(
 				const savedGroup = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, phaseKey);
 				if (savedGroup) {
 					allPlanned.push(...savedGroup);
+					await emitStage("planning_files", {
+						currentItem: group.groupKey,
+						waitingOnModel: false,
+						requestLabel: `Reusing file group (${idx + 1}/${architecture.moduleGroups.length}): ${group.groupKey}`,
+						completedSteps: idx + 1,
+						totalSteps: architecture.moduleGroups.length,
+						stepUnit: "groups",
+					});
 					emitActivity({ kind: "checkpoint", message: `Reused file group checkpoint: ${group.groupKey}` });
 					continue;
 				}
 				await emitStage("planning_files", {
 					currentItem: group.groupKey,
 					waitingOnModel: true,
-					requestLabel: `Planning file group: ${group.groupKey}`,
+					requestLabel: `Planning file group ${idx + 1}/${architecture.moduleGroups.length}: ${group.groupKey}`,
+					completedSteps: idx,
+					totalSteps: architecture.moduleGroups.length,
+					stepUnit: "groups",
 				});
 				emitActivity({ kind: "plan", message: `Planning file group: ${group.groupKey}` });
 				const groupFiles = await planFileGroupAdaptive(
@@ -788,19 +885,7 @@ async function executeGenerationRun(
 					architecture,
 					backendFiles,
 					group,
-					async () => {
-						await assertCumulativeAiBudgets(db, {
-							organizationId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-						});
-						await updateGenerationRunState(db, {
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
-							splitCountDelta: 1,
-						});
-					},
+					consumeStageSplitBudget(MAX_PHASE_SPLITS),
 				);
 				await savePhaseCheckpoint(db, bucket, {
 					orgId: run.organizationId,

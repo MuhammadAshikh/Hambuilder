@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	analyzeBackendCapabilities,
+	buildInitialRequirementsGroups,
 	classifyPromptComplexity,
 	ensurePromptCoverage,
 	extractRequirementsRecord,
+	planArchitecture,
+	planBackendFiles,
 	planFileGroupAdaptive,
 	scopedPlanForFile,
+	splitRequirementChunk,
 	validateAndOrderPlan,
+	validateArchitecturePlanConsistency,
 	type ArchitecturePlan,
 	type PlannerCallContext,
 	type RequirementsRecord,
@@ -270,5 +276,494 @@ describe("phased planner", () => {
 		expect(() =>
 			validateAndOrderPlan({ summary: "Project cap", files: newFiles, existingPaths: existing, protectedPaths: [] }),
 		).toThrow(AiGenerationError);
+	});
+
+	it("partitions long 18k-char AED wallet prompts cleanly and recovers from multiple truncations via adaptive splitting", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const sections = Array.from({ length: 18 }, (_, i) => {
+			const idx = i + 1;
+			return [
+				`## ${idx}. AED Wallet Module ${idx}`,
+				`- Must enforce AED fils integer arithmetic and idempotency key validation in module ${idx}.`,
+				`- Never mark settlement completed until ledger double-entry commit succeeds for section ${idx}.`,
+				"Additional specification constraints: audit trail rows must remain immutable across transfers, refunds, and KYC tier checks. ".repeat(
+					7,
+				),
+			].join("\n");
+		});
+		const longPrompt = `# AED Multi-Currency Digital Wallet Platform\n${sections.join("\n\n")}`;
+		expect(longPrompt.length).toBeGreaterThan(15_000);
+		expect(longPrompt.length).toBeLessThanOrEqual(20_000);
+
+		const groups = buildInitialRequirementsGroups(longPrompt, "complex");
+		expect(groups.length).toBeGreaterThanOrEqual(4);
+		expect(groups[0].startOffset).toBe(0);
+		expect(groups[groups.length - 1].endOffset).toBe(longPrompt.length);
+		for (let i = 1; i < groups.length; i++) {
+			expect(groups[i].startOffset).toBe(groups[i - 1].endOffset);
+		}
+
+		// Direct split helper halves chunks deterministically without dropping characters.
+		const splitPair = splitRequirementChunk(longPrompt, groups[0]);
+		expect(splitPair).not.toBeNull();
+		expect(splitPair![0].startOffset).toBe(groups[0].startOffset);
+		expect(splitPair![0].endOffset).toBe(splitPair![1].startOffset);
+		expect(splitPair![1].endOffset).toBe(groups[0].endOffset);
+
+		const splits: Array<[string, [string, string]]> = [];
+		const truncatedKeys = new Set(["g0", "g0_a", "g2"]);
+		const calls: string[] = [];
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const match = sys.match(/group \d+ of \d+ \(([^)]+)\)/);
+				const groupHint = match?.[1] ?? "group";
+				calls.push(groupHint);
+
+				// Simulate multiple truncated responses based on prompt slice / split depth.
+				const userText = String(body.messages[0]?.content ?? "");
+				if (truncatedKeys.has("g0") && userText.includes("AED Wallet Module 1\n") && userText.includes("AED Wallet Module 2")) {
+					truncatedKeys.delete("g0");
+					return Response.json({
+						content: [{ type: "text", text: '{"appTitle":"AED Wallet","requirements":[{"category":"functional"' }],
+						stop_reason: "max_tokens",
+						usage: { input_tokens: 1800, output_tokens: 4096 },
+					});
+				}
+				if (truncatedKeys.has("g2") && userText.includes("AED Wallet Module 7")) {
+					truncatedKeys.delete("g2");
+					return Response.json({
+						content: [{ type: "text", text: '{"appTitle":"AED Wallet"' }],
+						stop_reason: "max_tokens",
+						usage: { input_tokens: 1600, output_tokens: 4096 },
+					});
+				}
+
+				return modelJson({
+					appTitle: "AED Wallet Platform",
+					groupSummary: `Extracted requirements for ${groupHint}`,
+					requirements: [
+						{
+							category: "business",
+							text: "Use integer fils ledger accounting for all AED balances and transfers.",
+							dependsOn: ["ledger"],
+						},
+						{
+							category: "security",
+							text: `Require idempotency keys and maker-checker limits for ${groupHint}.`,
+						},
+					],
+					userRoles: ["wallet_user", "compliance_officer"],
+					dataEntities: ["wallets", "ledger_entries"],
+					authRequired: true,
+					storageRequired: true,
+					visualRequirements: ["High-contrast AED balance card and transaction table"],
+					crossGroupDependencies: ["Ledger postings depend on KYC tier verification before payout"],
+					globalConstraints: ["Never expose private keys or simulate real-money settlement"],
+				});
+			}),
+		);
+
+		const record = await extractRequirementsRecord(API_KEY, makeCtx({ prompt: longPrompt }), {
+			complexity: "complex",
+			onSplit: async (fromKey, intoKeys) => {
+				splits.push([fromKey, intoKeys]);
+			},
+		});
+
+		expect(splits.length).toBeGreaterThanOrEqual(2);
+		expect(calls.length).toBeGreaterThanOrEqual(groups.length + 2);
+		// Overlapping requirements from multiple groups are deduplicated and given stable REQ-xxx IDs.
+		const filsReqs = (record.requirementItems ?? []).filter((r) => r.text.includes("integer fils ledger"));
+		expect(filsReqs).toHaveLength(1);
+		expect(record.requirementItems?.[0]?.id).toBe("REQ-001");
+		expect(record.crossGroupDependencies).toContain("Ledger postings depend on KYC tier verification before payout");
+		expect(record.globalConstraints?.some((c) => c.includes("simulate real-money"))).toBe(true);
+		expect(record.mustPreserveRequirements.some((r) => r.includes("AED Wallet Module 18"))).toBe(true);
+		expect(record.coverage?.verified).toBe(true);
+		expect(record.coverage?.groupCount).toBe(groups.length + splits.length);
+	});
+
+	it("stops adaptively splitting requirements safely once the split budget is exhausted", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const longPrompt = Array.from({ length: 10 }, (_, i) => `## Section ${i + 1}\n${"Rule text ".repeat(50)}`).join("\n\n");
+		let splitCalls = 0;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				Response.json({
+					content: [{ type: "text", text: '{"appTitle":"AED"' }],
+					stop_reason: "max_tokens",
+					usage: { input_tokens: 500, output_tokens: 4096 },
+				}),
+			),
+		);
+
+		await expect(
+			extractRequirementsRecord(API_KEY, makeCtx({ prompt: longPrompt }), {
+				complexity: "complex",
+				onSplit: async () => {
+					splitCalls++;
+					if (splitCalls > 2) {
+						throw new AiGenerationError("Build reached its adaptive phase split budget.", "budget_exceeded");
+					}
+				},
+			}),
+		).rejects.toMatchObject({ reason: "budget_exceeded" });
+		expect(splitCalls).toBe(3);
+	});
+
+	it("runs adaptive phased architecture planning with domain splitting and blueprint truncation recovery", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "Multi-domain AED digital wallet platform",
+			mustPreserveRequirements: [
+				"[REQ-001] (business) Support integer fils wallets",
+				"[REQ-002] (security) Require maker-checker approvals",
+				"[REQ-003] (backend) Enforce immutable ledger journal entries",
+				"[REQ-004] (ui) Render balance & transfer history screens",
+			],
+			requirementItems: [
+				{ id: "REQ-001", category: "business", text: "Support integer fils wallets" },
+				{ id: "REQ-002", category: "security", text: "Require maker-checker approvals" },
+				{ id: "REQ-003", category: "backend", text: "Enforce immutable ledger journal entries" },
+				{ id: "REQ-004", category: "ui", text: "Render balance & transfer history screens" },
+			],
+			userRoles: ["customer", "compliance"],
+			features: ["Wallets", "Ledger"],
+			dataEntities: ["wallets", "ledger_entries"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: ["Emerald slate dashboard"],
+			constraints: ["Do not fake bank clearing settlements"],
+			globalConstraints: ["Do not fake bank clearing settlements"],
+		};
+
+		const splits: Array<[string, [string, string]]> = [];
+		let truncatedBlueprintOnce = true;
+		let truncatedLedgerOnce = true;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+
+				if (sys.includes("partition the app into bounded domain groups")) {
+					if (truncatedBlueprintOnce && !user.includes('"scope":')) {
+						truncatedBlueprintOnce = false;
+						return Response.json({
+							content: [{ type: "text", text: '{"summary":"AED' }],
+							stop_reason: "max_tokens",
+							usage: { input_tokens: 700, output_tokens: 8192 },
+						});
+					}
+					const isCore = user.includes("core_backend_shared");
+					return modelJson({
+						summary: isCore ? "AED Core" : "AED UI",
+						designTokens: "Emerald dark surfaces",
+						authAndSecurity: { authRequired: true, rules: ["Require user on writes"], secretNames: [] },
+						sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet", "LedgerEntry"], description: "Wallet contracts" }],
+						integrationRules: ["Integer fils only"],
+						unsupportedCapabilities: [],
+						domains: [
+							isCore
+								? {
+										domainKey: "ledger",
+										title: "Wallets & Ledger",
+										layer: "pages",
+										description: "Core wallet ledger",
+										requirementIds: ["REQ-001", "REQ-002", "REQ-003"],
+										dependsOn: [],
+										targetPaths: ["src/pages/Wallets.tsx", "src/components/LedgerTable.tsx"],
+									}
+								: {
+										domainKey: "ui_shell",
+										title: "Dashboard & History",
+										layer: "ui",
+										description: "Overview UI",
+										requirementIds: ["REQ-004"],
+										dependsOn: ["ledger_grp_b"],
+										targetPaths: ["src/Home.tsx"],
+									},
+						],
+					});
+				}
+
+				if (user.includes('"domainKey":"ledger"') && truncatedLedgerOnce) {
+					truncatedLedgerOnce = false;
+					return Response.json({
+						content: [{ type: "text", text: '{"dataModel":[{"table":"wallets"' }],
+						stop_reason: "max_tokens",
+						usage: { input_tokens: 600, output_tokens: 6144 },
+					});
+				}
+
+				const isLedgerA = user.includes('"domainKey":"ledger_a"');
+				const isLedgerB = user.includes('"domainKey":"ledger_b"');
+				if (isLedgerA || isLedgerB) {
+					return modelJson({
+						dataModel: [
+							{
+								table: isLedgerA ? "wallets" : "ledger_entries",
+								columns: ["id INTEGER PRIMARY KEY", "balance_fils INTEGER"],
+								relations: [],
+							},
+						],
+						apiContracts: [
+							{
+								method: isLedgerA ? "GET" : "POST",
+								path: isLedgerA ? "/api/wallets" : "/api/transfers",
+								authRequired: true,
+								summary: "Wallet op",
+							},
+						],
+						moduleGroups: [
+							{
+								groupKey: isLedgerA ? "ledger_grp_a" : "ledger_grp_b",
+								layer: "pages",
+								description: isLedgerA ? "Wallets" : "Ledger",
+								targetPaths: [isLedgerA ? "src/pages/Wallets.tsx" : "src/components/LedgerTable.tsx"],
+								dependsOn: [],
+								requirementIds: isLedgerA ? ["REQ-001", "REQ-002"] : ["REQ-003"],
+							},
+						],
+					});
+				}
+
+				return modelJson({
+					dataModel: [],
+					apiContracts: [],
+					moduleGroups: [
+						{
+							groupKey: "ui_shell",
+							layer: "ui",
+							description: "Home shell",
+							targetPaths: ["src/Home.tsx"],
+							dependsOn: ["ledger_grp_b"],
+							requirementIds: ["REQ-004"],
+						},
+					],
+				});
+			}),
+		);
+
+		const arch = await planArchitecture(
+			API_KEY,
+			makeCtx({ prompt: "Build a complex multi-domain AED wallet with SWIFT banking rail clearing" }),
+			reqs,
+			{
+				complexity: "complex",
+				onSplit: async (fromKey, intoKeys) => {
+					splits.push([fromKey, intoKeys]);
+				},
+			},
+		);
+
+		expect(splits.some(([k]) => k === "arch_blueprint")).toBe(true);
+		expect(splits.some(([k]) => k === "ledger")).toBe(true);
+		expect(arch.dataModel.map((t) => t.table)).toEqual(["wallets", "ledger_entries"]);
+		expect(arch.apiContracts.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /api/wallets", "POST /api/transfers"]);
+		expect(arch.unsupportedCapabilities?.some((c) => c.capability.includes("bank settlement"))).toBe(true);
+	});
+
+	it("detects circular dependencies, conflicting table keys, reserved tables, and conflicting route auth", () => {
+		const reqs: RequirementsRecord = {
+			appTitle: "Bad Arch",
+			summary: "Summary",
+			mustPreserveRequirements: ["Auth"],
+			userRoles: [],
+			features: [],
+			dataEntities: [],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+		};
+
+		expect(() =>
+			validateArchitecturePlanConsistency(
+				{
+					summary: "Cycle",
+					designTokens: "",
+					dataModel: [],
+					apiContracts: [],
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					moduleGroups: [
+						{ groupKey: "a", layer: "ui", description: "A", targetPaths: ["src/A.tsx"], dependsOn: ["b"] },
+						{ groupKey: "b", layer: "ui", description: "B", targetPaths: ["src/B.tsx"], dependsOn: ["a"] },
+					],
+				},
+				reqs,
+			),
+		).toThrow(/circular/i);
+
+		expect(() =>
+			validateArchitecturePlanConsistency(
+				{
+					summary: "Conflicting route auth",
+					designTokens: "",
+					dataModel: [],
+					apiContracts: [
+						{ method: "GET", path: "/api/wallets", authRequired: true, summary: "Private" },
+						{ method: "GET", path: "/api/wallets", authRequired: false, summary: "Public" },
+					],
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+				},
+				reqs,
+			),
+		).toThrow(/conflicting authorization/i);
+
+		expect(() =>
+			validateArchitecturePlanConsistency(
+				{
+					summary: "Reserved table override",
+					designTokens: "",
+					dataModel: [{ table: "users", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+					apiContracts: [],
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+				},
+				reqs,
+			),
+		).toThrow(/reserved table/i);
+
+		expect(() =>
+			validateAndOrderPlan({
+				summary: "File cycle",
+				files: [
+					{ path: "src/a.ts", action: "create", purpose: "A", interface: "A", imports: ["./b"] },
+					{ path: "src/b.ts", action: "create", purpose: "B", interface: "B", imports: ["./a"] },
+				],
+				existingPaths: [],
+				protectedPaths: [],
+			}),
+		).toThrow(/circular/i);
+	});
+
+	it("plans complex backends cleanly across dependency groups, recovers from truncation, and numbers split migrations sequentially", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "AED wallet with PCI card vaulting request",
+			mustPreserveRequirements: ["Support wallets, ledger entries, KYC tiers, card number vault"],
+			userRoles: ["user", "admin"],
+			features: ["Wallets", "Ledger"],
+			dataEntities: ["wallets", "ledger_entries", "kyc_profiles", "transfers", "audit_logs"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+		};
+		const arch: ArchitecturePlan = {
+			summary: "AED Wallet",
+			designTokens: "Dark slate",
+			dataModel: [
+				{ table: "wallets", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+				{ table: "ledger_entries", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+				{ table: "kyc_profiles", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+				{ table: "transfers", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+				{ table: "audit_logs", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+			],
+			apiContracts: Array.from({ length: 10 }, (_, i) => ({
+				method: "GET" as const,
+				path: `/api/r${i}`,
+				authRequired: true,
+				summary: `Route ${i}`,
+			})),
+			authAndSecurity: { authRequired: true, rules: ["Require user"], secretNames: [] },
+			sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet"], description: "Types" }],
+			moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+		};
+
+		expect(analyzeBackendCapabilities(reqs, arch).some((c) => c.capability.includes("PCI"))).toBe(true);
+
+		let truncatedRouteOnce = true;
+		const splits: string[] = [];
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+
+				if (user.includes("Group: db_migrations")) {
+					return modelJson({
+						files: [
+							{ path: "migrations/0003_wallets.sql", action: "create", purpose: "Wallets table", interface: "wallets", imports: [] },
+						],
+					});
+				}
+				if (user.includes("Group: routes_g0 ")) {
+					if (truncatedRouteOnce) {
+						truncatedRouteOnce = false;
+						return Response.json({
+							content: [{ type: "text", text: '{"files":[{"path":"src/server/wallets.ts"' }],
+							stop_reason: "max_tokens",
+							usage: { input_tokens: 500, output_tokens: 16000 },
+						});
+					}
+				}
+				if (user.includes("Group: routes_g0_a")) {
+					return modelJson({
+						files: [
+							// Intentional duplicate migration number from split batch verifies sequential renumbering.
+							{ path: "migrations/0003_kyc.sql", action: "create", purpose: "KYC extra", interface: "kyc", imports: [] },
+							{ path: "src/server/wallets.ts", action: "create", purpose: "Wallet routes", interface: "walletRoutes", imports: [] },
+						],
+					});
+				}
+				if (user.includes("Group: routes_g0_b")) {
+					return modelJson({
+						files: [{ path: "src/server/ledger.ts", action: "create", purpose: "Ledger routes", interface: "ledgerRoutes", imports: [] }],
+					});
+				}
+				if (user.includes("Group: routes_g1")) {
+					return modelJson({
+						files: [{ path: "src/server/transfers.ts", action: "create", purpose: "Transfer routes", interface: "transferRoutes", imports: [] }],
+					});
+				}
+				return modelJson({
+					files: [
+						{
+							path: "src/server/routes.ts",
+							action: "edit",
+							purpose: "Wire routers",
+							interface: "registerAppRoutes",
+							imports: ["./wallets", "./ledger", "./transfers"],
+						},
+					],
+				});
+			}),
+		);
+
+		const files = await planBackendFiles(
+			API_KEY,
+			makeCtx({ existingPaths: ["migrations/0001_init.sql", "migrations/0002_items.sql", "src/server/routes.ts"] }),
+			reqs,
+			arch,
+			{
+				complexity: "complex",
+				onSplit: async (fromKey) => {
+					splits.push(fromKey);
+				},
+			},
+		);
+
+		expect(splits).toEqual(["routes_g0"]);
+		expect(files.some((f) => f.path === "migrations/0003_wallets.sql")).toBe(true);
+		expect(files.some((f) => f.path === "migrations/0004_kyc.sql")).toBe(true);
+		expect(files.some((f) => f.path === "src/server/wallets.ts")).toBe(true);
+		expect(files.some((f) => f.path === "src/server/routes.ts")).toBe(true);
 	});
 });

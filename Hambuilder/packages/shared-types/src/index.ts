@@ -642,6 +642,9 @@ export type GenerationProgressEvent = {
 	currentItem?: string;
 	completedFiles?: number;
 	totalPlannedFiles?: number;
+	completedSteps?: number;
+	totalSteps?: number;
+	stepUnit?: string;
 	activeFiles?: string[];
 	waitingOnModel?: boolean;
 	requestLabel?: string;

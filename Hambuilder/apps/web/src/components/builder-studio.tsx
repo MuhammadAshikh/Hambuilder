@@ -439,6 +439,7 @@ export function BuilderStudio({
 	const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
 	const [runEndedAt, setRunEndedAt] = useState<number | null>(null);
 	const [activeFiles, setActiveFiles] = useState<string[]>([]);
+	const [stepProgress, setStepProgress] = useState<{ completed: number; total: number; unit: string } | null>(null);
 	const [waitingOnModel, setWaitingOnModel] = useState(false);
 	const [requestLabel, setRequestLabel] = useState<string | null>(null);
 	const [currentItem, setCurrentItem] = useState<string | null>(null);
@@ -757,6 +758,15 @@ export function BuilderStudio({
 				totalPlannedFiles: event.totalPlannedFiles ?? prev.totalPlannedFiles,
 			}));
 		}
+		if (event.totalSteps !== undefined && event.totalSteps > 1) {
+			setStepProgress({
+				completed: event.completedSteps ?? 0,
+				total: event.totalSteps,
+				unit: event.stepUnit ?? "groups",
+			});
+		} else if (prevStage !== nextStage || event.totalSteps === 1) {
+			setStepProgress(null);
+		}
 		if (event.activeFiles !== undefined) {
 			setActiveFiles(event.activeFiles);
 		}
@@ -774,12 +784,14 @@ export function BuilderStudio({
 			terminalReachedRef.current = true;
 			setWaitingOnModel(false);
 			setActiveFiles([]);
+			setStepProgress(null);
 			setRunEndedAt(now);
 			setLiveStatus("completed");
 		} else if (event.phaseStatus === "paused" || event.phaseStatus === "cancelled" || event.phaseStatus === "failed") {
 			terminalReachedRef.current = true;
 			setWaitingOnModel(false);
 			setActiveFiles([]);
+			setStepProgress(null);
 			setRunEndedAt(now);
 			setGenerationErrorDetail({
 				message: event.errorMessage ?? null,
@@ -819,6 +831,7 @@ export function BuilderStudio({
 			setStreamedFiles([]);
 			setActivityLog([]);
 			setActiveFiles([]);
+			setStepProgress(null);
 			setWaitingOnModel(false);
 			setCurrentItem(null);
 			setRequestLabel(resumeRunId ? "Resuming saved build checkpoint…" : "Analyzing user requirements…");
@@ -1823,6 +1836,7 @@ export function BuilderStudio({
 											runEndedAt={panelRunEndedAt}
 											completedFiles={panelCompletedFiles}
 											totalPlannedFiles={panelTotalPlannedFiles}
+											stepProgress={liveStatus !== "idle" ? stepProgress : null}
 											activeFiles={liveStatus !== "idle" ? activeFiles : []}
 											waitingOnModel={liveStatus !== "idle" ? waitingOnModel : false}
 											requestLabel={panelRequestLabel}

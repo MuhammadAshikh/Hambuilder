@@ -96,6 +96,7 @@ export function LiveBuildPanel(props: {
 	runEndedAt: number | null;
 	completedFiles: number;
 	totalPlannedFiles: number;
+	stepProgress?: { completed: number; total: number; unit: string } | null;
 	activeFiles: string[];
 	waitingOnModel: boolean;
 	requestLabel: string | null;
@@ -131,9 +132,13 @@ export function LiveBuildPanel(props: {
 		props.visibleStages.findIndex((stage) => stage.id === props.currentStage),
 	);
 	const hasFileProgress = props.currentStage === "generating_files" && props.totalPlannedFiles > 0;
-	const filePercent = hasFileProgress
+	const hasStepProgress = !hasFileProgress && Boolean(props.stepProgress && props.stepProgress.total > 1);
+	const hasDeterminateProgress = hasFileProgress || hasStepProgress;
+	const progressPercent = hasFileProgress
 		? Math.min(100, Math.round((props.completedFiles / props.totalPlannedFiles) * 100))
-		: 0;
+		: hasStepProgress
+			? Math.min(100, Math.round((props.stepProgress!.completed / props.stepProgress!.total) * 100))
+			: 0;
 
 	const heartbeatAgeSec = props.lastHeartbeatAt ? Math.max(0, Math.floor((now - props.lastHeartbeatAt) / 1000)) : null;
 
@@ -236,17 +241,35 @@ export function LiveBuildPanel(props: {
 				<div className="mt-2.5 space-y-1">
 					<div
 						role="progressbar"
-						aria-label={hasFileProgress ? "File generation progress" : "Build stage in progress"}
+						aria-label={
+							hasFileProgress
+								? "File generation progress"
+								: hasStepProgress
+									? `${props.stepProgress!.unit} progress`
+									: "Build stage in progress"
+						}
 						aria-valuemin={0}
-						aria-valuemax={hasFileProgress ? props.totalPlannedFiles : undefined}
-						aria-valuenow={hasFileProgress ? props.completedFiles : undefined}
+						aria-valuemax={
+							hasFileProgress
+								? props.totalPlannedFiles
+								: hasStepProgress
+									? props.stepProgress!.total
+									: undefined
+						}
+						aria-valuenow={
+							hasFileProgress
+								? props.completedFiles
+								: hasStepProgress
+									? props.stepProgress!.completed
+									: undefined
+						}
 						style={{ backgroundColor: "var(--hb-build-track)" }}
 						className="h-1.5 w-full overflow-hidden rounded-full"
 					>
-						{hasFileProgress ? (
+						{hasDeterminateProgress ? (
 							<div
 								style={{
-									width: `${filePercent}%`,
+									width: `${progressPercent}%`,
 									backgroundColor: "var(--hb-build-accent)",
 								}}
 								className="h-full rounded-full transition-all duration-300 motion-reduce:transition-none"
@@ -263,7 +286,9 @@ export function LiveBuildPanel(props: {
 						<span className="shrink-0 tabular-nums">
 							{hasFileProgress
 								? `${props.completedFiles} / ${props.totalPlannedFiles} files`
-								: `Stage ${formatDuration(stageElapsedMs)}`}
+								: hasStepProgress
+									? `${props.stepProgress!.completed} / ${props.stepProgress!.total} ${props.stepProgress!.unit} · ${formatDuration(stageElapsedMs)}`
+									: `Stage ${formatDuration(stageElapsedMs)}`}
 						</span>
 					</div>
 				</div>

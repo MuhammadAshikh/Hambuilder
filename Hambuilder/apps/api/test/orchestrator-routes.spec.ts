@@ -3,8 +3,9 @@ import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
+import { createGenerationRun } from "../src/ai/checkpoint-store";
 import { startOrchestratedGeneration } from "../src/ai/orchestrator";
-import { generationRun, usageRecord } from "../src/db/schema";
+import { generationPhase, generationRun, project, usageRecord } from "../src/db/schema";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -862,5 +863,552 @@ describe("orchestrated phased generation routes", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("recovers from requirements truncation via adaptive splitting, checkpoints completed groups, resumes cleanly, and transitions to architecture", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("AED Wallet Prod Repro");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const walletPrompt = [
+			"# AED Digital Wallet & Escrow Suite",
+			...Array.from(
+				{ length: 12 },
+				(_, i) =>
+					`## ${i + 1}. Module ${i + 1}\n` +
+					`- Must preserve immutable AED fils ledger entry validation for section ${i + 1}.\n` +
+					`- Never fake transfer success or store secrets in client code for section ${i + 1}.\n` +
+					"Detailed ledger compliance rules, daily transfer caps, KYC gating, and webhook idempotency verification. ".repeat(
+						9,
+					),
+			),
+		].join("\n\n");
+		expect(walletPrompt.length).toBeGreaterThan(10_000);
+
+		const reqGroupCalls: string[] = [];
+		let truncatedFirstGroup = true;
+		let failGroupG1Once = true;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = String(body.messages[0]?.content ?? "");
+
+				if (sys.includes("requirements analyst")) {
+					const groupMatch = user.match(/Target section \(([^,]+), group \d+\/\d+\)/);
+					const label = groupMatch?.[1] ?? "single";
+					reqGroupCalls.push(label);
+
+					// Truncate the very first requirements group once -> forces adaptive binary split (g0 -> g0_a, g0_b).
+					if (truncatedFirstGroup && user.includes("Module 1\n")) {
+						truncatedFirstGroup = false;
+						return aiJsonResponse('{"appTitle":"AED Wallet","requirements":[{"category":"functional"', "max_tokens", 1200, 4096);
+					}
+					// Fail on Module 4 chunk after g0_a/g0_b complete to test mid-requirements resume without repeating completed chunks.
+					if (failGroupG1Once && user.includes("## 4. Module 4")) {
+						failGroupG1Once = false;
+						return Response.json({ error: { message: "Bad request test failure" } }, { status: 400 });
+					}
+
+					return aiJsonResponse({
+						appTitle: "AED Wallet Suite",
+						groupSummary: `Summary for ${label}`,
+						requirements: [
+							{
+								category: "security",
+								text: `Enforce idempotent AED fils accounting for ${label}.`,
+							},
+						],
+						userRoles: ["customer", "compliance"],
+						dataEntities: ["wallets", "ledger_entries"],
+						authRequired: true,
+						storageRequired: false,
+						visualRequirements: ["Clean wallet balance card"],
+						crossGroupDependencies: ["KYC check required before payout"],
+						globalConstraints: ["Never fake transfer settlements"],
+					});
+				}
+				if (sys.includes("software architect")) {
+					// Confirm merged REQ-xxx items and constraints reached architecture planning.
+					expect(user).toContain("REQ-001");
+					expect(user).toContain("Never fake transfer settlements");
+					return aiJsonResponse({
+						...sampleArchitecture(true),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "Wallet UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("backend architect")) {
+					return aiJsonResponse({
+						files: [
+							{
+								path: "migrations/0003_wallets.sql",
+								action: "create",
+								purpose: "Wallets table",
+								interface: "wallets table",
+								imports: [],
+							},
+						],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Wallet Home", interface: "export function Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse('import type { User } from "./lib/api";\nexport function Home({ user }: { user: User; onSignOut: () => void }) { return <main>{user.email}</main>; }\n');
+			}),
+		);
+
+		const firstRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				body: JSON.stringify({ prompt: walletPrompt }),
+			},
+			aiEnv,
+		);
+		expect(firstRes.status).toBe(502);
+		const firstBody = (await firstRes.json()) as { runId: string; resumable: boolean };
+		expect(firstBody.resumable).toBe(true);
+
+		const callsBeforeResume = reqGroupCalls.length;
+		const db = drizzle(env.DB);
+		const phasesBefore = await db.select().from(generationPhase).where(eq(generationPhase.runId, firstBody.runId));
+		expect(phasesBefore.some((p) => p.phaseKey === "req_manifest" && p.status === "completed")).toBe(true);
+		expect(phasesBefore.some((p) => p.phaseKey === "req_g0" && p.status === "split")).toBe(true);
+		expect(phasesBefore.some((p) => p.phaseKey === "req_g0_a" && p.status === "completed")).toBe(true);
+
+		const [runBeforeResume] = await db.select().from(generationRun).where(eq(generationRun.id, firstBody.runId));
+		expect(runBeforeResume.splitCount).toBe(1);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${firstBody.runId}/resume`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "text/event-stream",
+					Origin: APP_ORIGIN,
+					Cookie: cookie,
+				},
+			},
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(sseText).toContain('"stage":"analyzing_requirements"');
+		expect(sseText).toContain('"stepUnit":"groups"');
+		expect(sseText).toContain('"stage":"planning_architecture"');
+		expect(sseText).toContain('"revisionNumber":1');
+
+		const [runAfter] = await db.select().from(generationRun).where(eq(generationRun.id, firstBody.runId));
+		expect(runAfter.status).toBe("completed");
+		// Completed groups saved prior to resume were NOT re-fetched via AI.
+		expect(reqGroupCalls.length - callsBeforeResume).toBeLessThan(callsBeforeResume + 5);
+	});
+
+	it("supports cancellation during requirements analysis without leaving stale publish ability", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Req Cancel App");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const longPrompt = Array.from({ length: 10 }, (_, i) => `## Section ${i + 1}\n- Must verify rule ${i + 1} `.repeat(15)).join("\n\n");
+		let abortedObserved = false;
+		let signalSecondGroup!: () => void;
+		const secondGroupStarted = new Promise<void>((r) => {
+			signalSecondGroup = r;
+		});
+		let callNum = 0;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				callNum++;
+				if (callNum === 1) {
+					return aiJsonResponse({
+						appTitle: "Req Cancel",
+						groupSummary: "Group 1",
+						requirements: [{ category: "functional", text: "Rule 1" }],
+						globalConstraints: [],
+						crossGroupDependencies: [],
+					});
+				}
+				signalSecondGroup();
+				return await new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => {
+						abortedObserved = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					});
+				});
+			}),
+		);
+
+		const genPromise = app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				body: JSON.stringify({ prompt: longPrompt }),
+			},
+			aiEnv,
+		);
+		await secondGroupStarted;
+
+		const runsRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations`,
+			{ headers: { Cookie: cookie } },
+			aiEnv,
+		);
+		const runs = ((await runsRes.json()) as { runs: Array<{ id: string }> }).runs;
+		const cancelRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runs[0].id}/cancel`,
+			{ method: "POST", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
+			aiEnv,
+		);
+		expect(cancelRes.status).toBe(200);
+		const genRes = await genPromise;
+		const sseBody = await genRes.text();
+		expect(abortedObserved).toBe(true);
+		expect(sseBody).toContain('"phaseStatus":"cancelled"');
+	});
+
+	it("recovers from architecture and backend truncation with checkpoints, reserves downstream split budget, and resumes legacy failed checkpoints", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Full Adaptive Wallet");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const walletPrompt = [
+			"# AED Wallet Enterprise Spec",
+			...Array.from(
+				{ length: 12 },
+				(_, i) =>
+					`## ${i + 1}. Domain ${i + 1}\n` +
+					`- Must preserve integer fils ledger consistency for domain ${i + 1}.\n` +
+					`- Never fake clearinghouse settlement for domain ${i + 1}.\n` +
+					"Compliance validation rules, RBAC approvals, audit logging, and idempotency protections across endpoints. ".repeat(
+						8,
+					),
+			),
+		].join("\n\n");
+
+		let reqSplitsLeft = 1;
+		let archTruncOnce = true;
+		let archFailOnce = true;
+		let backendTruncOnce = true;
+		const calledPhases: string[] = [];
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = String(body.messages[0]?.content ?? "");
+
+				if (sys.includes("requirements analyst")) {
+					calledPhases.push("req");
+					if (reqSplitsLeft > 0 && user.includes("## 1. Domain 1")) {
+						reqSplitsLeft--;
+						return aiJsonResponse('{"appTitle":"AED"', "max_tokens", 1200, 4096);
+					}
+					return aiJsonResponse({
+						appTitle: "AED Enterprise",
+						groupSummary: "Summary",
+						requirements: [
+							{ category: "business", text: "Integer fils wallet ledger" },
+							{ category: "security", text: "Require auth on all wallet routes" },
+						],
+						userRoles: ["user", "auditor"],
+						dataEntities: ["wallets", "ledger_entries", "transfers", "audit_logs"],
+						authRequired: true,
+						storageRequired: false,
+						visualRequirements: ["Slate dashboard"],
+						crossGroupDependencies: ["Transfers depend on wallet balance checks"],
+						globalConstraints: ["Never fake settlement"],
+					});
+				}
+				if (sys.includes("partition the app into bounded domain groups")) {
+					calledPhases.push("arch_bp");
+					return aiJsonResponse({
+						summary: "AED Enterprise Wallet",
+						designTokens: "Slate Emerald",
+						authAndSecurity: { authRequired: true, rules: ["Require user on writes"], secretNames: [] },
+						sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet"], description: "Shared wallet type" }],
+						integrationRules: ["JSON REST"],
+						unsupportedCapabilities: [],
+						domains: [
+							{
+								domainKey: "ledger",
+								title: "Ledger & Transfers",
+								layer: "pages",
+								description: "Ledger backend & UI",
+								requirementIds: ["REQ-001", "REQ-002"],
+								dependsOn: [],
+								targetPaths: ["src/pages/Wallets.tsx"],
+							},
+						],
+					});
+				}
+				if (sys.includes("Produce detailed dataModel, apiContracts, and moduleGroups ONLY")) {
+					const m = user.match(/"domainKey":"([^"]+)"/);
+					const dk = m?.[1] ?? "domain";
+					calledPhases.push(`arch_${dk}`);
+					if (archTruncOnce && dk === "ledger") {
+						archTruncOnce = false;
+						return aiJsonResponse('{"dataModel":[{"table":"wallets"', "max_tokens", 800, 6144);
+					}
+					if (archFailOnce && dk === "ledger_b") {
+						archFailOnce = false;
+						return Response.json({ error: { message: "Transient arch failure" } }, { status: 400 });
+					}
+					return aiJsonResponse({
+						dataModel: [
+							...(dk === "ledger_a"
+								? [
+										{ table: "wallets", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+										{ table: "ledger_entries", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+									]
+								: [
+										{ table: "transfers", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+										{ table: "audit_logs", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+									]),
+						],
+						apiContracts:
+							dk === "ledger_a"
+								? [
+										{ method: "GET", path: "/api/wallets", authRequired: true, summary: "List wallets" },
+										{ method: "POST", path: "/api/wallets", authRequired: true, summary: "Create wallet" },
+									]
+								: [
+										{ method: "GET", path: "/api/transfers", authRequired: true, summary: "List transfers" },
+										{ method: "POST", path: "/api/transfers", authRequired: true, summary: "Submit transfer" },
+									],
+						moduleGroups: [
+							{
+								groupKey: dk,
+								layer: "pages",
+								description: `UI for ${dk}`,
+								targetPaths: [dk === "ledger_a" ? "src/Home.tsx" : "src/pages/Wallets.tsx"],
+								dependsOn: [],
+								requirementIds: dk === "ledger_a" ? ["REQ-001"] : ["REQ-002"],
+							},
+						],
+					});
+				}
+				if (sys.includes("backend architect")) {
+					const m = user.match(/Group: ([^\s(]+)/);
+					const bk = m?.[1] ?? "backend";
+					calledPhases.push(`backend_${bk}`);
+					if (bk === "db_migrations") {
+						return aiJsonResponse({
+							files: [{ path: "migrations/0003_wallet.sql", action: "create", purpose: "Schema", interface: "tables", imports: [] }],
+						});
+					}
+					if (bk === "routes_main" && backendTruncOnce) {
+						backendTruncOnce = false;
+						return aiJsonResponse('{"files":[{"path":"src/server/wallets.ts"', "max_tokens", 700, 16000);
+					}
+					if (bk === "routes_main_a") {
+						return aiJsonResponse({
+							files: [{ path: "src/server/wallets.ts", action: "create", purpose: "Wallets", interface: "walletRoutes", imports: [] }],
+						});
+					}
+					if (bk === "routes_main_b") {
+						return aiJsonResponse({
+							files: [{ path: "src/server/transfers.ts", action: "create", purpose: "Transfers", interface: "transferRoutes", imports: [] }],
+						});
+					}
+					return aiJsonResponse({
+						files: [{ path: "src/server/routes.ts", action: "edit", purpose: "Router", interface: "registerAppRoutes", imports: ["./wallets", "./transfers"] }],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					if (user.includes("Module group: ledger_a")) {
+						return aiJsonResponse({
+							files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home", imports: [] }],
+						});
+					}
+					return aiJsonResponse({
+						files: [{ path: "src/pages/Wallets.tsx", action: "create", purpose: "Wallets", interface: "export function Wallets", imports: [] }],
+					});
+				}
+				if (user.includes("Target file: src/Home.tsx")) {
+					return aiJsonResponse('import type { User } from "./lib/api";\nimport { Wallets } from "./pages/Wallets";\nexport function Home({ user }: { user: User; onSignOut: () => void }) { return <main>{user.email}<Wallets /></main>; }\n');
+				}
+				if (user.includes("Target file: src/pages/Wallets.tsx")) {
+					return aiJsonResponse("export function Wallets() { return <section>Wallets</section>; }\n");
+				}
+				return aiJsonResponse("// ok\nexport {};\n");
+			}),
+		);
+
+		const res1 = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				body: JSON.stringify({ prompt: walletPrompt }),
+			},
+			aiEnv,
+		);
+		expect(res1.status).toBe(502);
+		const body1 = (await res1.json()) as { runId: string; resumable: boolean };
+		expect(body1.resumable).toBe(true);
+
+		const archCallsBefore = calledPhases.filter((p) => p === "arch_ledger_a" || p === "arch_bp").length;
+		const reqCallsBefore = calledPhases.filter((p) => p === "req").length;
+
+		// Resume via SSE -> must reuse requirements, arch_blueprint, and arch_ledger_a checkpoints without repeating them!
+		const res2 = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${body1.runId}/resume`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "text/event-stream",
+					Origin: APP_ORIGIN,
+					Cookie: cookie,
+				},
+			},
+			aiEnv,
+		);
+		expect(res2.status).toBe(200);
+		const sse = await res2.text();
+		expect(sse).toContain('"stage":"planning_architecture"');
+		expect(sse).toContain('"stage":"planning_backend"');
+		expect(sse).toContain('"stepUnit":"groups"');
+		expect(sse).toContain('"revisionNumber":1');
+
+		expect(calledPhases.filter((p) => p === "req").length).toBe(reqCallsBefore);
+		expect(calledPhases.filter((p) => p === "arch_ledger_a" || p === "arch_bp").length).toBe(archCallsBefore);
+
+		const db = drizzle(env.DB);
+		const phases = await db.select().from(generationPhase).where(eq(generationPhase.runId, body1.runId));
+		expect(phases.some((p) => p.phaseKey === "arch_ledger" && p.status === "split")).toBe(true);
+		expect(phases.some((p) => p.phaseKey === "backend_routes_main" && p.status === "split")).toBe(true);
+		expect(phases.some((p) => p.phaseKey === "backend_routes_main_a" && p.status === "completed")).toBe(true);
+
+		const [finalRun] = await db.select().from(generationRun).where(eq(generationRun.id, body1.runId));
+		expect(finalRun.status).toBe("completed");
+		expect(finalRun.splitCount).toBe(3);
+
+		// Legacy failed checkpoint compatibility: create a failed run mimicking pre-upgrade deployment (no req_manifest) and verify /resume recovers cleanly.
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const legacyRunId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId: legacyRunId,
+			orgId: projRow!.organizationId,
+			projectId,
+			userId: projRow!.createdBy,
+			baseVersionId: finalRun.resultVersionId,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Add compliance export view to existing AED wallet", requestedTemplate: "auto" },
+		});
+		await db
+			.update(generationRun)
+			.set({ status: "failed", currentStage: "failed", failureReason: "truncated", failedPhase: "requirements" })
+			.where(eq(generationRun.id, legacyRunId));
+
+		// Stub compact single-group responses for incremental legacy resume.
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("requirements analyst")) {
+					return aiJsonResponse({
+						appTitle: "AED Enterprise",
+						groupSummary: "Compliance export",
+						requirements: [{ category: "functional", text: "Export compliance CSV" }],
+						globalConstraints: [],
+						crossGroupDependencies: [],
+					});
+				}
+				if (sys.includes("partition the app") || sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(true),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "Export button", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("backend architect")) {
+					return aiJsonResponse({ files: [] });
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse('import type { User } from "./lib/api";\nexport function Home({ user }: { user: User; onSignOut: () => void }) { return <main>{user.email} CSV</main>; }\n');
+			}),
+		);
+
+		const legacyResume = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${legacyRunId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie } },
+			aiEnv,
+		);
+		expect(legacyResume.status).toBe(200);
+		expect(((await legacyResume.json()) as { version: { revisionNumber: number } }).version.revisionNumber).toBe(2);
+	});
+
+	it("cancels cleanly during planning_architecture without completing or publishing", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Cancel Arch App");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		let signalArchStarted!: () => void;
+		const archStarted = new Promise<void>((r) => {
+			signalArchStarted = r;
+		});
+		let abortedInArch = false;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("requirements analyst")) return aiJsonResponse(sampleRequirements(true));
+				signalArchStarted();
+				return await new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener("abort", () => {
+						abortedInArch = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					});
+				});
+			}),
+		);
+
+		const genPromise = app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				body: JSON.stringify({ prompt: "Build a multi-role enterprise ledger and invoicing suite with analytics" }),
+			},
+			aiEnv,
+		);
+		await archStarted;
+
+		const runsRes = await app.request(`${API_ORIGIN}/api/projects/${projectId}/generations`, { headers: { Cookie: cookie } }, aiEnv);
+		const runId = ((await runsRes.json()) as { runs: Array<{ id: string }> }).runs[0].id;
+
+		const cancelRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/cancel`,
+			{ method: "POST", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
+			aiEnv,
+		);
+		expect(cancelRes.status).toBe(200);
+		const sseText = await (await genPromise).text();
+		expect(abortedInArch).toBe(true);
+		expect(sseText).toContain('"phaseStatus":"cancelled"');
 	});
 });

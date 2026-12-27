@@ -543,8 +543,10 @@ export async function repairImportProblems(
 	}
 	if (problems.size === 0) return files;
 
+	const repairTargets = new Set([...problems.keys()].slice(0, 8));
 	const repaired = await Promise.all(
 		files.map(async (file) => {
+			if (!repairTargets.has(file.path)) return file;
 			const found = problems.get(file.path);
 			if (!found) return file;
 			input.onActivity?.({ kind: "repair", path: file.path });
