@@ -20,8 +20,8 @@ import {
 	CheckpointIncompatibleError,
 	GenerationCancelledError,
 	GenerationConflictError,
-	getGenerationRun,
-	listGenerationRuns,
+	getReconciledGenerationSummary,
+	listReconciledGenerationSummaries,
 	recordAiUsageAndRetries,
 	StaleGenerationExecutionError,
 	toGenerationRunSummary,
@@ -266,8 +266,8 @@ export async function handleListGenerations(context: RouteContext, helpers: Rout
 	if (!access) {
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
-	const runs = await listGenerationRuns(drizzle(context.env.DB), projectId);
-	return context.json(generationRunListSchema.parse({ runs: runs.map((row) => toGenerationRunSummary(row)) }));
+	const runs = await listReconciledGenerationSummaries(drizzle(context.env.DB), projectId);
+	return context.json(generationRunListSchema.parse({ runs }));
 }
 
 export async function handleGetGeneration(context: RouteContext, helpers: RouteHelpers): Promise<Response> {
@@ -277,11 +277,11 @@ export async function handleGetGeneration(context: RouteContext, helpers: RouteH
 	if (!access) {
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
-	const run = await getGenerationRun(drizzle(context.env.DB), projectId, runId);
+	const run = await getReconciledGenerationSummary(drizzle(context.env.DB), projectId, runId);
 	if (!run) {
 		return context.json(apiErrorResponseSchema.parse({ error: "Build checkpoint not found." }), 404);
 	}
-	return context.json(generationRunSummarySchema.parse(toGenerationRunSummary(run)));
+	return context.json(generationRunSummarySchema.parse(run));
 }
 
 export async function handleResumeGeneration(context: RouteContext, helpers: RouteHelpers): Promise<Response> {

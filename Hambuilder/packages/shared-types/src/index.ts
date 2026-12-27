@@ -621,6 +621,13 @@ export const generationRunSummarySchema = z.object({
 	repairCount: z.number().int().nonnegative(),
 	resultVersionId: identifierSchema.nullable(),
 	resumable: z.boolean(),
+	activeElapsedMs: z.number().int().nonnegative().default(0),
+	pausedDurationMs: z.number().int().nonnegative().default(0),
+	activeSegmentStartedAt: z.number().int().nonnegative().nullable().default(null),
+	lastCompletedStage: generationStageSchema.nullable().default(null),
+	baseVersionCompatible: z.boolean().default(true),
+	checkpointExpired: z.boolean().default(false),
+	lockHeld: z.boolean().default(false),
 	expiresAt: z.iso.datetime(),
 	createdAt: z.iso.datetime(),
 	updatedAt: z.iso.datetime(),
@@ -639,6 +646,9 @@ export type GenerationProgressEvent = {
 	phaseStatus?: GenerationPhaseStatus;
 	stageStartedAt?: number;
 	runStartedAt?: number;
+	priorActiveMs?: number;
+	pausedDurationMs?: number;
+	lastCompletedStage?: GenerationStage | null;
 	currentItem?: string;
 	completedFiles?: number;
 	totalPlannedFiles?: number;

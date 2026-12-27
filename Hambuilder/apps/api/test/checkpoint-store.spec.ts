@@ -12,6 +12,8 @@ import {
 	createGenerationRun,
 	GenerationCancelledError,
 	GenerationConflictError,
+	getGenerationRun,
+	listReconciledGenerationSummaries,
 	loadCompletedCheckpointFiles,
 	loadCompletedPhaseArtifact,
 	recordAiUsageAndRetries,
@@ -22,6 +24,7 @@ import {
 	savePhaseCheckpoint,
 	settleAiCallBudget,
 	StaleGenerationExecutionError,
+		updateGenerationRunState,
 } from "../src/ai/checkpoint-store";
 import { generationRun, usageRecord } from "../src/db/schema";
 import { commitRevision, getCurrentHead, listVersions } from "../src/vcs/service";
@@ -636,5 +639,132 @@ describe("generation checkpoint store and locking", () => {
 		const head = await getCurrentHead(db, projectId);
 		expect(head?.currentVersionId).toBe(baseline.version.id);
 		expect(await listVersions(db, projectId)).toHaveLength(1);
+	});
+
+	it("tracks active vs paused durations across interrupts and resumes, reconciles stale running locks, and validates UI restoration state", async () => {
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const t0 = 1_798_000_000_000;
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-timing",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: {},
+			request: { prompt: "Timer test", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+		const lock1 = await acquireGenerationLock(db, { projectId, runId: "run-timing", userId, nowMs: t0, ttlMs: 90_000 });
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-timing",
+			fencingToken: lock1.fencingToken,
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			nowMs: t0 + 80_000,
+		});
+
+		// Simulate lock expiring after worker crash while status stayed 'running' in D1.
+		// Listing 51 minutes later must reconcile it to 'paused', freeze activeElapsedMs at 80s (NOT 51m!), and track pausedDurationMs.
+		const tReconcile = t0 + 80_000 + 51 * 60 * 1000;
+		const summariesPaused = await listReconciledGenerationSummaries(db, projectId, tReconcile);
+		expect(summariesPaused).toHaveLength(1);
+		expect(summariesPaused[0].status).toBe("paused");
+		expect(summariesPaused[0].resumable).toBe(true);
+		expect(summariesPaused[0].currentStage).toBe("planning_architecture");
+		expect(summariesPaused[0].lastCompletedStage).toBe("analyzing_requirements");
+		expect(summariesPaused[0].activeElapsedMs).toBe(80_000);
+		expect(summariesPaused[0].pausedDurationMs).toBe(51 * 60 * 1000);
+
+		// Resume at tReconcile + 60s, run for 30s, then complete.
+		const tResume = tReconcile + 60_000;
+		const lock2 = await acquireGenerationLock(db, { projectId, runId: "run-timing", userId, nowMs: tResume });
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-timing",
+			fencingToken: lock2.fencingToken,
+			status: "running",
+			resumed: true,
+			nowMs: tResume,
+		});
+		const duringResume = await listReconciledGenerationSummaries(db, projectId, tResume + 10_000);
+		expect(duringResume[0].status).toBe("running");
+		expect(duringResume[0].lockHeld).toBe(true);
+		expect(duringResume[0].activeElapsedMs).toBe(90_000);
+
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-timing",
+			fencingToken: lock2.fencingToken,
+			status: "completed",
+			currentStage: "completed",
+			lastCompletedStage: "completed",
+			nowMs: tResume + 30_000,
+		});
+		const finished = await getGenerationRun(db, projectId, "run-timing");
+		expect(finished?.status).toBe("completed");
+		const afterFinish = await listReconciledGenerationSummaries(db, projectId, tResume + 120_000);
+		// Active elapsed stays frozen at 80s + 30s = 110s even 90s later; 52m paused time is excluded!
+		expect(afterFinish[0].activeElapsedMs).toBe(110_000);
+		expect(afterFinish[0].pausedDurationMs).toBe(52 * 60 * 1000);
+
+		// Verify expired checkpoint flags and frontend selection/timer helpers across multiple generation records.
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-expired",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "standard",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Expired run", requestedTemplate: "auto" },
+			nowMs: t0,
+			ttlMs: 1_000,
+		});
+		const withExpired = await listReconciledGenerationSummaries(db, projectId, t0 + 10_000);
+		const expSummary = withExpired.find((s) => s.id === "run-expired")!;
+		expect(expSummary.checkpointExpired).toBe(true);
+		expect(expSummary.resumable).toBe(false);
+
+		const { selectRestoredGenerationRun, computeActiveElapsedMs, computePausedDurationMs } = await import(
+			"../../web/src/components/live-build-state"
+		);
+		expect(
+			selectRestoredGenerationRun([expSummary, { ...summariesPaused[0], id: "run-paused-compat" }], null)?.id,
+		).toBe("run-paused-compat");
+		expect(selectRestoredGenerationRun([afterFinish[0]], null)).toBeNull();
+		expect(
+			computeActiveElapsedMs({
+				isActive: false,
+				baseActiveMs: 95_000,
+				segmentClientStartedAt: t0,
+				frozenActiveMs: 95_000,
+				nowMs: t0 + 5_000_000,
+			}),
+		).toBe(95_000);
+		expect(
+			computeActiveElapsedMs({
+				isActive: true,
+				baseActiveMs: 95_000,
+				segmentClientStartedAt: tResume,
+				frozenActiveMs: null,
+				nowMs: tResume + 12_000,
+			}),
+		).toBe(107_000);
+		expect(
+			computePausedDurationMs({
+				status: "paused",
+				basePausedMs: 3_060_000,
+				pausedClientAt: tReconcile,
+				nowMs: tReconcile + 4_000,
+			}),
+		).toBe(3_064_000);
 	});
 });

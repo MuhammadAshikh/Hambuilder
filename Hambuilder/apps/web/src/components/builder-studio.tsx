@@ -35,6 +35,7 @@ import {
 	type LiveBuildStatus,
 	type StageTiming,
 } from "./live-build-panel";
+import { selectRestoredGenerationRun } from "./live-build-state";
 import {
 	ApiError,
 	cancelProjectGeneration,
@@ -109,13 +110,6 @@ function describeActivity(activity: GenerationActivity): string {
 		case "validate":
 			return activity.message ?? (activity.path ? `Validated ${activity.path}` : "Validated dependencies and integration.");
 	}
-}
-
-function parseApiTimestamp(raw: string | null | undefined): number | null {
-	if (!raw) return null;
-	const normalized = raw.includes("T") ? raw : `${raw.replace(" ", "T")}Z`;
-	const parsed = Date.parse(normalized);
-	return Number.isNaN(parsed) ? null : parsed;
 }
 
 type ChatImage = {
@@ -433,11 +427,19 @@ export function BuilderStudio({
 	const cancelRequestedRef = useRef(false);
 	const activeRunIdRef = useRef<string | null>(null);
 	const generationStageRef = useRef<GenerationStage>("analyzing_requirements");
+	const activeBaseMsRef = useRef(0);
+	const segmentClientStartedAtRef = useRef<number | null>(null);
+	const resumeLockRef = useRef(false);
 
 	const [liveStatus, setLiveStatus] = useState<"idle" | LiveBuildStatus>("idle");
 	const [stageTimings, setStageTimings] = useState<Record<string, StageTiming>>({});
-	const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
-	const [runEndedAt, setRunEndedAt] = useState<number | null>(null);
+	const [activeBaseMs, setActiveBaseMs] = useState(0);
+	const [segmentClientStartedAt, setSegmentClientStartedAt] = useState<number | null>(null);
+	const [frozenActiveMs, setFrozenActiveMs] = useState<number | null>(null);
+	const [pausedBaseMs, setPausedBaseMs] = useState(0);
+	const [pausedClientAt, setPausedClientAt] = useState<number | null>(null);
+	const [lastCompletedStage, setLastCompletedStage] = useState<GenerationStage | null>(null);
+	const [resumingRunId, setResumingRunId] = useState<string | null>(null);
 	const [activeFiles, setActiveFiles] = useState<string[]>([]);
 	const [stepProgress, setStepProgress] = useState<{ completed: number; total: number; unit: string } | null>(null);
 	const [waitingOnModel, setWaitingOnModel] = useState(false);
@@ -482,39 +484,41 @@ export function BuilderStudio({
 		enabled: Boolean(projectId),
 	});
 
+	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
+
 	const generationsQuery = useQuery({
 		queryKey: ["project-generations", projectId],
 		queryFn: () => listProjectGenerations(projectId),
 		enabled: Boolean(projectId),
+		refetchInterval: (query) => {
+			if (liveStatus !== "idle") return false;
+			const restored = selectRestoredGenerationRun(query.state.data ?? [], currentVersionId);
+			return restored?.status === "running" ? 1500 : false;
+		},
 	});
 
-	const latestRun = (generationsQuery.data ?? [])[0] ?? null;
-	const latestResumableRun = (generationsQuery.data ?? []).find((run) => run.resumable) ?? null;
-
-	const currentVersionId = versionsQuery.data?.currentVersionId ?? null;
-
 	// Derive displayed progress state: live stream state takes precedence; on refresh/reload before a live
-	// session starts, surface any interrupted/paused/cancelled/failed run from the database cleanly.
+	// session starts, restore the relevant in-progress, paused, failed, or cancelled run from server records.
 	const restoredRun =
-		liveStatus === "idle" &&
-		latestRun &&
-		(latestRun.resumable ||
-			latestRun.status === "paused" ||
-			latestRun.status === "cancelled" ||
-			latestRun.status === "failed" ||
-			latestRun.status === "running")
-			? latestRun
+		liveStatus === "idle"
+			? selectRestoredGenerationRun(generationsQuery.data ?? [], currentVersionId)
 			: null;
+
+	const restoredLockRunning = Boolean(restoredRun && restoredRun.status === "running" && restoredRun.lockHeld);
 
 	const panelStatus: LiveBuildStatus | null =
 		liveStatus !== "idle"
 			? liveStatus
 			: restoredRun
-				? restoredRun.status === "running" || restoredRun.status === "paused"
-					? "paused"
-					: restoredRun.status === "cancelled"
-						? "cancelled"
-						: "failed"
+				? restoredRun.status === "running"
+					? restoredRun.lockHeld
+						? "running"
+						: "paused"
+					: restoredRun.status === "paused"
+						? "paused"
+						: restoredRun.status === "cancelled"
+							? "cancelled"
+							: "failed"
 				: null;
 
 	const restoredStageCandidate = restoredRun?.currentStage;
@@ -529,20 +533,42 @@ export function BuilderStudio({
 						? "generating_files"
 						: "analyzing_requirements";
 
+	const panelLastCompletedStage =
+		liveStatus !== "idle" ? lastCompletedStage : (restoredRun?.lastCompletedStage ?? null);
+
 	const visibleGenerationStages = LIVE_BUILD_STAGES.filter(
 		(stage) =>
 			(stage.id !== "planning_backend" && stage.id !== "repairing_errors") ||
 			(liveStatus !== "idle" ? visitedStages.has(stage.id) : false) ||
-			panelStage === stage.id,
+			panelStage === stage.id ||
+			panelLastCompletedStage === stage.id,
 	);
 	const panelCompletedFiles =
 		liveStatus !== "idle" ? (generationCounts.completedFiles ?? streamedFiles.length) : (restoredRun?.completedFiles ?? 0);
 	const panelTotalPlannedFiles =
 		liveStatus !== "idle" ? (generationCounts.totalPlannedFiles ?? 0) : (restoredRun?.totalPlannedFiles ?? 0);
-	const panelRunStartedAt =
-		liveStatus !== "idle" ? runStartedAt : parseApiTimestamp(restoredRun?.createdAt);
-	const panelRunEndedAt =
-		liveStatus !== "idle" ? runEndedAt : parseApiTimestamp(restoredRun?.updatedAt);
+	const panelActiveBaseMs =
+		liveStatus !== "idle" ? activeBaseMs : (restoredRun?.activeElapsedMs ?? 0);
+	const panelSegmentClientStartedAt =
+		liveStatus !== "idle"
+			? segmentClientStartedAt
+			: restoredLockRunning
+				? (generationsQuery.dataUpdatedAt || null)
+				: null;
+	const panelFrozenActiveMs =
+		liveStatus !== "idle"
+			? frozenActiveMs
+			: restoredLockRunning
+				? null
+				: (restoredRun?.activeElapsedMs ?? 0);
+	const panelPausedBaseMs =
+		liveStatus !== "idle" ? pausedBaseMs : (restoredRun?.pausedDurationMs ?? 0);
+	const panelPausedClientAt =
+		liveStatus !== "idle"
+			? pausedClientAt
+			: restoredRun && restoredRun.status === "paused"
+				? (generationsQuery.dataUpdatedAt || null)
+				: null;
 	const panelConnectionState: "connected" | "disconnected" =
 		liveStatus !== "idle" ? connectionState : "disconnected";
 	const panelRequestLabel =
@@ -550,7 +576,9 @@ export function BuilderStudio({
 			? requestLabel
 			: restoredRun
 				? restoredRun.status === "running"
-					? "Previous connection interrupted before completion."
+					? restoredRun.lockHeld
+						? "Build active in another session…"
+						: "Checking interrupted build checkpoint…"
 					: restoredRun.status === "paused"
 						? "Build paused at saved checkpoint."
 						: restoredRun.status === "cancelled"
@@ -558,16 +586,25 @@ export function BuilderStudio({
 							: "Build did not complete."
 				: null;
 	const panelErrorMessage =
-		liveStatus !== "idle" ? (generationErrorDetail?.message ?? null) : (restoredRun?.errorMessage ?? null);
+		liveStatus !== "idle"
+			? (generationErrorDetail?.message ?? null)
+			: (restoredRun?.errorMessage ??
+				(restoredRun?.status === "paused"
+					? "Previous build session was interrupted. Completed phases and files are preserved — resume to continue."
+					: null));
 	const panelFailureReason =
 		liveStatus !== "idle" ? (generationErrorDetail?.reason ?? null) : (restoredRun?.failureReason ?? null);
 	const panelFailedPhase =
 		liveStatus !== "idle" ? (generationErrorDetail?.failedPhase ?? null) : (restoredRun?.failedPhase ?? null);
 	const panelResumable =
 		liveStatus !== "idle"
-			? (generationErrorDetail?.resumable ?? Boolean(latestResumableRun))
-			: Boolean(restoredRun?.resumable || latestResumableRun);
-	const resumeTargetRunId = activeRunId ?? restoredRun?.id ?? latestResumableRun?.id ?? null;
+			? (generationErrorDetail?.resumable ?? false)
+			: Boolean(
+					restoredRun &&
+						(restoredRun.status !== "running" || !restoredRun.lockHeld) &&
+						restoredRun.resumable,
+				);
+	const resumeTargetRunId = activeRunId ?? restoredRun?.id ?? null;
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -715,8 +752,15 @@ export function BuilderStudio({
 		setLastHeartbeatAt(now);
 		setConnectionState("connected");
 
-		if (event.runStartedAt) {
-			setRunStartedAt((prev) => prev ?? event.runStartedAt ?? null);
+		if (event.priorActiveMs !== undefined) {
+			activeBaseMsRef.current = event.priorActiveMs;
+			setActiveBaseMs(event.priorActiveMs);
+		}
+		if (event.pausedDurationMs !== undefined) {
+			setPausedBaseMs(event.pausedDurationMs);
+		}
+		if (event.lastCompletedStage !== undefined) {
+			setLastCompletedStage(event.lastCompletedStage);
 		}
 
 		if (event.heartbeat || event.phaseStatus === "heartbeat") {
@@ -782,17 +826,34 @@ export function BuilderStudio({
 
 		if (event.phaseStatus === "completed") {
 			terminalReachedRef.current = true;
+			const currentSegmentDelta =
+				segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
+			const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+			activeBaseMsRef.current = finalActive;
+			segmentClientStartedAtRef.current = null;
+			setActiveBaseMs(finalActive);
+			setSegmentClientStartedAt(null);
+			setFrozenActiveMs(finalActive);
+			setPausedClientAt(null);
+			setLastCompletedStage("completed");
 			setWaitingOnModel(false);
 			setActiveFiles([]);
 			setStepProgress(null);
-			setRunEndedAt(now);
 			setLiveStatus("completed");
 		} else if (event.phaseStatus === "paused" || event.phaseStatus === "cancelled" || event.phaseStatus === "failed") {
 			terminalReachedRef.current = true;
+			const currentSegmentDelta =
+				segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
+			const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+			activeBaseMsRef.current = finalActive;
+			segmentClientStartedAtRef.current = null;
+			setActiveBaseMs(finalActive);
+			setSegmentClientStartedAt(null);
+			setFrozenActiveMs(finalActive);
+			setPausedClientAt(now);
 			setWaitingOnModel(false);
 			setActiveFiles([]);
 			setStepProgress(null);
-			setRunEndedAt(now);
 			setGenerationErrorDetail({
 				message: event.errorMessage ?? null,
 				reason: event.reason ?? null,
@@ -821,12 +882,24 @@ export function BuilderStudio({
 		}) => {
 			const epoch = ++streamEpochRef.current;
 			const now = Date.now();
-			const seedRun = resumeRunId ? (generationsQuery.data ?? []).find((run) => run.id === resumeRunId) : undefined;
-			const initialStage: GenerationStage = seedRun?.currentStage ?? "analyzing_requirements";
+			const seedRun = resumeRunId
+				? ((generationsQuery.data ?? []).find((run) => run.id === resumeRunId) ?? restoredRun ?? undefined)
+				: undefined;
+			const initialStage: GenerationStage =
+				seedRun && seedRun.currentStage !== "failed" && seedRun.currentStage !== "cancelled" && seedRun.currentStage !== "completed"
+					? seedRun.currentStage
+					: "analyzing_requirements";
+			const seedActiveMs = resumeRunId
+				? (seedRun?.activeElapsedMs ?? frozenActiveMs ?? activeBaseMsRef.current ?? 0)
+				: 0;
+			const seedPausedMs = resumeRunId ? (seedRun?.pausedDurationMs ?? pausedBaseMs ?? 0) : 0;
+
 			cancelRequestedRef.current = false;
 			terminalReachedRef.current = false;
 			generationStageRef.current = initialStage;
 			activeRunIdRef.current = resumeRunId ?? null;
+			activeBaseMsRef.current = seedActiveMs;
+			segmentClientStartedAtRef.current = now;
 
 			setStreamedFiles([]);
 			setActivityLog([]);
@@ -837,8 +910,12 @@ export function BuilderStudio({
 			setRequestLabel(resumeRunId ? "Resuming saved build checkpoint…" : "Analyzing user requirements…");
 			setGenerationErrorDetail(null);
 			setLiveStatus("running");
-			setRunStartedAt(now);
-			setRunEndedAt(null);
+			setActiveBaseMs(seedActiveMs);
+			setSegmentClientStartedAt(now);
+			setFrozenActiveMs(null);
+			setPausedBaseMs(seedPausedMs);
+			setPausedClientAt(null);
+			setLastCompletedStage(seedRun?.lastCompletedStage ?? null);
 			setLastHeartbeatAt(now);
 			setConnectionState("connected");
 			setGenerationCounts(
@@ -847,7 +924,13 @@ export function BuilderStudio({
 					: {},
 			);
 			setGenerationStage(initialStage);
-			setVisitedStages(new Set([initialStage]));
+			setVisitedStages(
+				new Set(
+					seedRun?.lastCompletedStage && seedRun.lastCompletedStage !== initialStage
+						? [seedRun.lastCompletedStage, initialStage]
+						: [initialStage],
+				),
+			);
 			setStageTimings({ [initialStage]: { startedAt: now } });
 
 			const trackFile = (path: string, action: "edit" | "create") => {
@@ -859,11 +942,10 @@ export function BuilderStudio({
 				);
 			};
 
-			const trackRun = (runId: string, startedAt?: number) => {
+			const trackRun = (runId: string) => {
 				if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
 				activeRunIdRef.current = runId;
 				setActiveRunId(runId);
-				if (startedAt) setRunStartedAt(startedAt);
 				if (cancelRequestedRef.current) {
 					void cancelProjectGeneration(projectId, runId).catch(() => undefined);
 				}
@@ -900,15 +982,24 @@ export function BuilderStudio({
 			if (!terminalReachedRef.current) {
 				const now = Date.now();
 				terminalReachedRef.current = true;
+				const currentSegmentDelta =
+					segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
+				const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+				activeBaseMsRef.current = finalActive;
+				segmentClientStartedAtRef.current = null;
+				setActiveBaseMs(finalActive);
+				setSegmentClientStartedAt(null);
+				setFrozenActiveMs(finalActive);
+				setPausedClientAt(null);
 				setWaitingOnModel(false);
 				setActiveFiles([]);
-				setRunEndedAt(now);
 				setStageTimings((prev) => {
 					const current = prev[generationStageRef.current];
 					if (!current || current.endedAt) return prev;
 					return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
 				});
 				generationStageRef.current = "completed";
+				setLastCompletedStage("completed");
 				setGenerationStage("completed");
 				setLiveStatus("completed");
 				setRequestLabel("Project version saved");
@@ -929,9 +1020,17 @@ export function BuilderStudio({
 			if (!cancelRequestedRef.current) {
 				const now = Date.now();
 				terminalReachedRef.current = true;
+				const currentSegmentDelta =
+					segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
+				const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+				activeBaseMsRef.current = finalActive;
+				segmentClientStartedAtRef.current = null;
+				setActiveBaseMs(finalActive);
+				setSegmentClientStartedAt(null);
+				setFrozenActiveMs(finalActive);
+				setPausedClientAt(now);
 				setWaitingOnModel(false);
 				setActiveFiles([]);
-				setRunEndedAt(now);
 				setStageTimings((prev) => {
 					const current = prev[generationStageRef.current];
 					if (!current || current.endedAt) return prev;
@@ -966,6 +1065,8 @@ export function BuilderStudio({
 			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
 		},
 		onSettled: (_data, _error, variables) => {
+			resumeLockRef.current = false;
+			setResumingRunId(null);
 			if (buildAbortControllerRef.current === variables.controller) {
 				buildAbortControllerRef.current = null;
 			}
@@ -1058,7 +1159,7 @@ export function BuilderStudio({
 		setLiveStatus("stopping");
 		setWaitingOnModel(false);
 		setRequestLabel("Stopping build and preserving checkpoints…");
-		const runId = activeRunIdRef.current;
+		const runId = activeRunIdRef.current ?? (restoredRun?.status === "running" ? restoredRun.id : null);
 		let cancelledSummary: Awaited<ReturnType<typeof cancelProjectGeneration>> | null = null;
 		try {
 			if (runId) {
@@ -1070,7 +1171,17 @@ export function BuilderStudio({
 			buildAbortControllerRef.current?.abort();
 			terminalReachedRef.current = true;
 			const now = Date.now();
-			setRunEndedAt(now);
+			const currentSegmentDelta =
+				segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
+			const finalActive =
+				cancelledSummary?.activeElapsedMs ?? activeBaseMsRef.current + currentSegmentDelta;
+			activeBaseMsRef.current = finalActive;
+			segmentClientStartedAtRef.current = null;
+			setActiveBaseMs(finalActive);
+			setSegmentClientStartedAt(null);
+			setFrozenActiveMs(finalActive);
+			setPausedBaseMs(cancelledSummary?.pausedDurationMs ?? pausedBaseMs);
+			setPausedClientAt(now);
 			setActiveFiles([]);
 			setStageTimings((prev) => {
 				const current = prev[generationStageRef.current];
@@ -1093,7 +1204,9 @@ export function BuilderStudio({
 	}
 
 	function resumeBuild(runId: string) {
-		if (generate.isPending || !runId) return;
+		if (resumeLockRef.current || generate.isPending || resumingRunId !== null || !runId) return;
+		resumeLockRef.current = true;
+		setResumingRunId(runId);
 		const controller = new AbortController();
 		buildAbortControllerRef.current = controller;
 		const promptForResume = activeBuildPromptRef.current || "Resuming build";
@@ -1832,8 +1945,12 @@ export function BuilderStudio({
 											currentStage={panelStage}
 											visibleStages={visibleGenerationStages}
 											stageTimings={liveStatus !== "idle" ? stageTimings : {}}
-											runStartedAt={panelRunStartedAt}
-											runEndedAt={panelRunEndedAt}
+											activeBaseMs={panelActiveBaseMs}
+											segmentClientStartedAt={panelSegmentClientStartedAt}
+											frozenActiveMs={panelFrozenActiveMs}
+											pausedBaseMs={panelPausedBaseMs}
+											pausedClientAt={panelPausedClientAt}
+											lastCompletedStage={panelLastCompletedStage}
 											completedFiles={panelCompletedFiles}
 											totalPlannedFiles={panelTotalPlannedFiles}
 											stepProgress={liveStatus !== "idle" ? stepProgress : null}
@@ -1847,6 +1964,9 @@ export function BuilderStudio({
 											failureReason={panelFailureReason}
 											failedPhase={panelFailedPhase}
 											resumable={panelResumable}
+											resuming={resumingRunId !== null || (generate.isPending && liveStatus === "running")}
+											checkpointExpired={liveStatus === "idle" ? restoredRun?.checkpointExpired : false}
+											baseVersionCompatible={liveStatus === "idle" ? restoredRun?.baseVersionCompatible : true}
 											activities={liveStatus !== "idle" ? activityLog : []}
 											onStop={() => void stopBuild()}
 											onResume={() => {

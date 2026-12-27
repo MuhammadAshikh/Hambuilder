@@ -1,6 +1,7 @@
 import type { GenerationStage } from "@hambuilder/shared-types";
 import { AlertCircle, Check, ChevronDown, Clock, FileCode2, Loader2, Pause, Play, Square, Wifi, WifiOff } from "lucide-react";
 import { useEffect, useState } from "react";
+import { computeActiveElapsedMs, computePausedDurationMs, formatStageLabel } from "./live-build-state";
 
 export type LiveBuildStatus = "running" | "stopping" | "paused" | "cancelled" | "failed" | "completed";
 
@@ -92,8 +93,12 @@ export function LiveBuildPanel(props: {
 	currentStage: GenerationStage;
 	visibleStages: LiveStageSpec[];
 	stageTimings: Record<string, StageTiming>;
-	runStartedAt: number | null;
-	runEndedAt: number | null;
+	activeBaseMs: number;
+	segmentClientStartedAt: number | null;
+	frozenActiveMs: number | null;
+	pausedBaseMs?: number;
+	pausedClientAt?: number | null;
+	lastCompletedStage?: GenerationStage | null;
 	completedFiles: number;
 	totalPlannedFiles: number;
 	stepProgress?: { completed: number; total: number; unit: string } | null;
@@ -107,25 +112,41 @@ export function LiveBuildPanel(props: {
 	failureReason: string | null;
 	failedPhase: string | null;
 	resumable: boolean;
+	resuming?: boolean;
+	checkpointExpired?: boolean;
+	baseVersionCompatible?: boolean;
 	activities: LiveActivityEntry[];
 	onStop: () => void;
 	onResume: () => void;
 }) {
 	const isActive = props.status === "running" || props.status === "stopping";
+	const shouldTick = isActive || (props.status === "paused" && props.pausedClientAt !== null && props.pausedClientAt !== undefined);
 	const [now, setNow] = useState(() => Date.now());
 
 	useEffect(() => {
-		if (!isActive) return;
+		if (!shouldTick) return;
 		const timer = setInterval(() => setNow(Date.now()), 1000);
 		return () => clearInterval(timer);
-	}, [isActive]);
+	}, [shouldTick]);
 
-	const effectiveNow = isActive ? now : (props.runEndedAt ?? now);
-	const totalElapsedMs = props.runStartedAt ? Math.max(0, effectiveNow - props.runStartedAt) : 0;
+	const totalElapsedMs = computeActiveElapsedMs({
+		isActive,
+		baseActiveMs: props.activeBaseMs,
+		segmentClientStartedAt: props.segmentClientStartedAt,
+		frozenActiveMs: props.frozenActiveMs,
+		nowMs: now,
+	});
+	const pausedDurationMs = computePausedDurationMs({
+		status: props.status,
+		basePausedMs: props.pausedBaseMs ?? 0,
+		pausedClientAt: props.pausedClientAt ?? null,
+		nowMs: now,
+	});
 	const currentTiming = props.stageTimings[props.currentStage];
 	const stageElapsedMs = currentTiming
-		? Math.max(0, (isActive ? effectiveNow : (currentTiming.endedAt ?? effectiveNow)) - currentTiming.startedAt)
+		? Math.max(0, (isActive ? now : (currentTiming.endedAt ?? now)) - currentTiming.startedAt)
 		: 0;
+	const lastCompletedLabel = formatStageLabel(props.lastCompletedStage);
 
 	const currentIndex = Math.max(
 		0,
@@ -205,10 +226,16 @@ export function LiveBuildPanel(props: {
 				</div>
 
 				<div className="flex items-center gap-2.5 text-[11px] tabular-nums" style={{ color: "var(--hb-build-muted)" }}>
-					<span className="inline-flex items-center gap-1" title="Total build elapsed time">
+					<span className="inline-flex items-center gap-1" title="Active generation elapsed time">
 						<Clock size={11} aria-hidden="true" />
 						<span>{formatDuration(totalElapsedMs)}</span>
 					</span>
+					{pausedDurationMs >= 1000 && props.status !== "completed" && (
+						<span className="inline-flex items-center gap-1 opacity-80" title="Time spent paused or interrupted">
+							<Pause size={10} aria-hidden="true" />
+							<span>Paused {formatDuration(pausedDurationMs)}</span>
+						</span>
+					)}
 					{isActive && (
 						<span
 							className="inline-flex items-center gap-1"
@@ -417,26 +444,41 @@ export function LiveBuildPanel(props: {
 				})}
 			</ol>
 
-			{(props.errorMessage || props.failureReason) && !isActive && props.status !== "completed" && (
-				<div
-					role="alert"
-					style={{
-						backgroundColor: "var(--hb-build-surface)",
-						borderColor: "var(--hb-build-warn-border)",
-					}}
-					className="mt-3 rounded-lg border px-2.5 py-2 text-[11px]"
-				>
-					<p className="font-medium">
-						{props.errorMessage ?? "Build did not finish."}
-						{props.failedPhase ? ` (${props.failedPhase})` : ""}
-					</p>
-					{props.failureReason && (
-						<p className="mt-0.5 text-[10px]" style={{ color: "var(--hb-build-muted)" }}>
-							Reason: {props.failureReason}
+			{(props.errorMessage || props.failureReason || (props.status === "paused" && (lastCompletedLabel || props.totalPlannedFiles > 0))) &&
+				!isActive &&
+				props.status !== "completed" && (
+					<div
+						role="alert"
+						style={{
+							backgroundColor: "var(--hb-build-surface)",
+							borderColor: "var(--hb-build-warn-border)",
+						}}
+						className="mt-3 rounded-lg border px-2.5 py-2 text-[11px]"
+					>
+						<p className="font-medium">
+							{props.errorMessage ?? "Build paused at saved checkpoint."}
+							{props.failedPhase ? ` (${props.failedPhase})` : ""}
 						</p>
-					)}
-				</div>
-			)}
+						<div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px]" style={{ color: "var(--hb-build-muted)" }}>
+							{props.failureReason && <span>Reason: {props.failureReason}</span>}
+							{lastCompletedLabel && <span>Last completed: {lastCompletedLabel}</span>}
+							{props.totalPlannedFiles > 0 && (
+								<span>
+									Files saved: {props.completedFiles}/{props.totalPlannedFiles}
+								</span>
+							)}
+						</div>
+						{!props.resumable && (
+							<p className="mt-1 text-[10px] font-medium" style={{ color: "var(--hb-build-muted)" }}>
+								{props.checkpointExpired
+									? "This checkpoint has expired. Start a new build from the prompt input."
+									: props.baseVersionCompatible === false
+										? "The project changed after this checkpoint. Start a new build from the current version."
+										: "This build cannot be resumed. Start a new build from the prompt input."}
+							</p>
+						)}
+					</div>
+				)}
 
 			{recentActivities.length > 0 && (
 				<div className="mt-3 border-t pt-2" style={{ borderColor: "var(--hb-build-border)" }}>
@@ -494,12 +536,17 @@ export function LiveBuildPanel(props: {
 					{!isActive && props.resumable && props.status !== "completed" && (
 						<button
 							type="button"
+							disabled={Boolean(props.resuming)}
 							onClick={props.onResume}
 							style={{ backgroundColor: "var(--hb-build-accent)" }}
-							className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90"
+							className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
 						>
-							<Play size={10} fill="currentColor" aria-hidden="true" />
-							<span>Resume build</span>
+							{props.resuming ? (
+								<Loader2 size={10} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+							) : (
+								<Play size={10} fill="currentColor" aria-hidden="true" />
+							)}
+							<span>{props.resuming ? "Resuming build…" : "Resume build"}</span>
 						</button>
 					)}
 				</div>

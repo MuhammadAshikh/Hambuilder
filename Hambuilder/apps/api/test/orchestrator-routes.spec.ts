@@ -1902,4 +1902,120 @@ describe("orchestrated phased generation routes", () => {
 		expect(allErrorLogs).not.toContain("SENSITIVE_AED_MARKER_DO_NOT_LOG");
 		expect(allErrorLogs).not.toContain("RAW_SECRET_RESPONSE_NEVER_LOGGED");
 	});
+
+	it("reconciles stale running build into paused with frozen active time on /generations and resumes cleanly without repeating completed requests", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Stale Running Reconcile");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const { savePhaseCheckpoint, acquireGenerationLock, updateGenerationRunState } = await import("../src/ai/checkpoint-store");
+
+		const now = Date.now();
+		const runId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Build a multi-tab compliance portal with audit logs and KPI charts", requestedTemplate: "auto" },
+			nowMs: now - 52 * 60 * 1000,
+		});
+		// Simulate 25s of active execution followed by an isolate disconnect leaving status='running' and an expired 90s lock.
+		const lock = await acquireGenerationLock(db, {
+			projectId,
+			runId,
+			userId: projRow.createdBy,
+			nowMs: now - 52 * 60 * 1000,
+			ttlMs: 90_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: sampleRequirements(true),
+			nowMs: now - 52 * 60 * 1000 + 25_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			nowMs: now - 52 * 60 * 1000 + 25_000,
+		});
+
+		const listRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations`,
+			{ headers: { Cookie: cookie } },
+			aiEnv,
+		);
+		expect(listRes.status).toBe(200);
+		const listed = (await listRes.json()) as {
+			runs: Array<{
+				id: string;
+				status: string;
+				resumable: boolean;
+				activeElapsedMs: number;
+				pausedDurationMs: number;
+				currentStage: string;
+				lastCompletedStage: string | null;
+			}>;
+		};
+		expect(listed.runs).toHaveLength(1);
+		expect(listed.runs[0].status).toBe("paused");
+		expect(listed.runs[0].resumable).toBe(true);
+		expect(listed.runs[0].currentStage).toBe("planning_architecture");
+		expect(listed.runs[0].lastCompletedStage).toBe("analyzing_requirements");
+		expect(listed.runs[0].activeElapsedMs).toBe(25_000);
+		expect(listed.runs[0].pausedDurationMs).toBeGreaterThanOrEqual(50 * 60 * 1000);
+
+		let reqCalls = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("requirements analyst")) {
+					reqCalls++;
+					return aiJsonResponse(sampleRequirements(true));
+				}
+				if (sys.includes("partition the app") || sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(true),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("backend architect")) return aiJsonResponse({ files: [] });
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse('export function Home({ onSignOut }: { onSignOut: () => void }) { return <main><button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(sseText).toContain('"priorActiveMs":25000');
+		expect(sseText).toContain('"revisionNumber":1');
+		expect(reqCalls).toBe(0);
+	});
 });

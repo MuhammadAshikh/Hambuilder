@@ -26,6 +26,7 @@ import {
 	GenerationCancelledError,
 	GenerationConflictError,
 	getGenerationRun,
+	getGenerationRunTiming,
 	loadCompletedCheckpointFiles,
 	loadCompletedPhaseArtifact,
 	loadGenerationRequest,
@@ -296,6 +297,7 @@ export async function resumeOrchestratedGeneration(
 		runId: existingRun.id,
 		fencingToken,
 		status: "running",
+		resumed: true,
 		failureReason: null,
 		failedPhase: null,
 		errorMessage: null,
@@ -347,10 +349,17 @@ async function executeGenerationRun(
 	},
 ): Promise<OrchestratedBuildResult> {
 	const { run, request, fencingToken, callbacks } = input;
-	const runStartedAt = Date.now();
-	let activeStage: GenerationStage = "analyzing_requirements";
-	let stageStartedAt = runStartedAt;
-	let activePhaseKey = "requirements";
+	const timing = getGenerationRunTiming(run, Date.now());
+	const priorActiveMs = timing.accumulatedActiveMs;
+	const runPausedMs = timing.pausedMs;
+	const runStartedAt = timing.activeSegmentStartedAt ?? Date.now();
+	let activeStage: GenerationStage =
+		run.currentStage !== "failed" && run.currentStage !== "cancelled" && run.currentStage !== "completed"
+			? (run.currentStage as GenerationStage)
+			: "analyzing_requirements";
+	let stageStartedAt = Date.now();
+	let activePhaseKey = run.failedPhase || "requirements";
+	let lastCompletedStage: GenerationStage | null = timing.lastCompletedStage;
 
 	const lease = createGenerationLockLease(db, {
 		projectId: run.projectId,
@@ -378,15 +387,22 @@ async function executeGenerationRun(
 
 	const emitStage = async (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => {
 		if (stage !== activeStage) {
+			if (activeStage !== "completed" && activeStage !== "failed" && activeStage !== "cancelled") {
+				lastCompletedStage = activeStage;
+			}
 			stageStartedAt = Date.now();
 		}
 		activeStage = stage;
+		if (stage === "completed") {
+			lastCompletedStage = "completed";
+		}
 		await lease.renewIfNeeded();
 		await updateGenerationRunState(db, {
 			projectId: run.projectId,
 			runId: run.id,
 			fencingToken,
 			currentStage: stage,
+			lastCompletedStage,
 			...(detail?.completedFiles !== undefined ? { completedFiles: detail.completedFiles } : {}),
 			...(detail?.totalPlannedFiles !== undefined ? { totalPlannedFiles: detail.totalPlannedFiles } : {}),
 		});
@@ -395,6 +411,9 @@ async function executeGenerationRun(
 			phaseStatus: detail?.phaseStatus ?? "started",
 			stageStartedAt,
 			runStartedAt,
+			priorActiveMs,
+			pausedDurationMs: runPausedMs,
+			lastCompletedStage,
 			...detail,
 		});
 	};
@@ -407,7 +426,7 @@ async function executeGenerationRun(
 
 	const beforeAiCall = async () => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
+		if (priorActiveMs + Math.max(0, Date.now() - runStartedAt) > MAX_BUILD_WALL_MS) {
 			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
@@ -421,7 +440,7 @@ async function executeGenerationRun(
 	// Atomic per-call reservation: serializes token & retry budgets across parallel workers in D1.
 	const reserveCall: AiCallReserveHook = async (info) => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
+		if (priorActiveMs + Math.max(0, Date.now() - runStartedAt) > MAX_BUILD_WALL_MS) {
 			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
@@ -1013,7 +1032,8 @@ async function executeGenerationRun(
 					projectId: run.projectId,
 					runId: run.id,
 					status: "paused",
-					currentStage: "failed",
+					currentStage: activeStage,
+					lastCompletedStage,
 					failureReason: "cancelled",
 					failedPhase: activePhaseKey,
 					errorMessage: "Connection interrupted or stopped. Completed phases and files are preserved — resume to continue.",
@@ -1025,7 +1045,11 @@ async function executeGenerationRun(
 				phaseStatus: wasCancelled ? "cancelled" : "paused",
 				stageStartedAt,
 				runStartedAt,
+				priorActiveMs: priorActiveMs + Math.max(0, Date.now() - runStartedAt),
+				pausedDurationMs: runPausedMs,
+				lastCompletedStage,
 				reason: "cancelled",
+				resumable: !wasCancelled,
 				errorMessage: wasCancelled
 					? "Build cancelled. Completed phases and files are preserved."
 					: "Connection interrupted. Completed phases and files are preserved.",

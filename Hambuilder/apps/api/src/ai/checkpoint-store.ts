@@ -13,6 +13,7 @@ import {
 	generationPhase,
 	generationRun,
 	projectGenerationLock,
+	projectVersion,
 	usageRecord,
 } from "../db/schema";
 import { putDeduplicatedBlob, r2Keys } from "../storage/r2";
@@ -25,6 +26,7 @@ import {
 	GENERATION_LOCK_TTL_MS,
 	MAX_BUILD_INPUT_TOKENS,
 	MAX_BUILD_OUTPUT_TOKENS,
+	MAX_BUILD_WALL_MS,
 	MAX_ORG_DAILY_AI_TOKENS,
 	MAX_PHASE_SPLITS,
 	MAX_PROJECT_DAILY_AI_TOKENS,
@@ -78,11 +80,120 @@ export function isResumableStatus(status: GenerationRunStatus): boolean {
 	return status === "failed" || status === "paused" || status === "cancelled";
 }
 
-export function toGenerationRunSummary(
+export type GenerationRunTiming = {
+	accumulatedActiveMs: number;
+	activeSegmentStartedAt: number | null;
+	lastPausedAt: number | null;
+	pausedMs: number;
+	lastCompletedStage: GenerationStage | null;
+};
+
+type ParsedRunConfig = Record<string, unknown> & { timing?: Partial<GenerationRunTiming> };
+
+function parseRunConfig(configJson: string): ParsedRunConfig {
+	try {
+		const parsed = JSON.parse(configJson);
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as ParsedRunConfig) : {};
+	} catch {
+		return {};
+	}
+}
+
+export function getGenerationRunTiming(
 	row: typeof generationRun.$inferSelect,
 	nowMs = Date.now(),
+): GenerationRunTiming {
+	const parsed = parseRunConfig(row.configJson);
+	const raw = parsed.timing;
+	if (raw && typeof raw === "object") {
+		return {
+			accumulatedActiveMs:
+				typeof raw.accumulatedActiveMs === "number" && Number.isFinite(raw.accumulatedActiveMs)
+					? Math.max(0, raw.accumulatedActiveMs)
+					: 0,
+			activeSegmentStartedAt:
+				typeof raw.activeSegmentStartedAt === "number" && Number.isFinite(raw.activeSegmentStartedAt)
+					? raw.activeSegmentStartedAt
+					: null,
+			lastPausedAt:
+				typeof raw.lastPausedAt === "number" && Number.isFinite(raw.lastPausedAt) ? raw.lastPausedAt : null,
+			pausedMs: typeof raw.pausedMs === "number" && Number.isFinite(raw.pausedMs) ? Math.max(0, raw.pausedMs) : 0,
+			lastCompletedStage: (raw.lastCompletedStage as GenerationStage | null | undefined) ?? null,
+		};
+	}
+	// Legacy run rows created before timing tracking: never infer multi-minute idle gaps as active AI time.
+	const createdMs = row.createdAt.getTime();
+	const updatedMs = row.updatedAt.getTime();
+	const span = Math.max(0, updatedMs - createdMs);
+	const safeLegacyActive = span <= MAX_BUILD_WALL_MS ? span : 0;
+	const inferredPausedMs = span > MAX_BUILD_WALL_MS ? span : 0;
+	if (row.status === "running") {
+		return {
+			accumulatedActiveMs: 0,
+			activeSegmentStartedAt: span <= MAX_BUILD_WALL_MS ? createdMs : updatedMs,
+			lastPausedAt: null,
+			pausedMs: inferredPausedMs,
+			lastCompletedStage: null,
+		};
+	}
+	return {
+		accumulatedActiveMs: safeLegacyActive,
+		activeSegmentStartedAt: null,
+		lastPausedAt: row.status === "completed" ? null : updatedMs,
+		pausedMs: row.status === "completed" ? inferredPausedMs : Math.max(0, nowMs - updatedMs) + inferredPausedMs,
+		lastCompletedStage: row.status === "completed" ? "completed" : null,
+	};
+}
+
+function freezeActiveTiming(
+	timing: GenerationRunTiming,
+	freezeAtMs: number,
+	nextStatus: GenerationRunStatus,
+): GenerationRunTiming {
+	const addedActive =
+		timing.activeSegmentStartedAt !== null ? Math.max(0, freezeAtMs - timing.activeSegmentStartedAt) : 0;
+	const lastPausedAt =
+		nextStatus === "completed" ? null : (timing.lastPausedAt ?? freezeAtMs);
+	return {
+		...timing,
+		accumulatedActiveMs: timing.accumulatedActiveMs + addedActive,
+		activeSegmentStartedAt: null,
+		lastPausedAt,
+	};
+}
+
+export type GenerationSummaryContext = {
+	nowMs?: number;
+	currentVersionId?: string | null;
+	checkBaseVersion?: boolean;
+	lock?: { runId: string; lockedUntil: Date } | null;
+};
+
+export function toGenerationRunSummary(
+	row: typeof generationRun.$inferSelect,
+	nowMsOrContext: number | GenerationSummaryContext = Date.now(),
 ): GenerationRunSummary {
-	const notExpired = row.expiresAt.getTime() > nowMs;
+	const ctx: GenerationSummaryContext =
+		typeof nowMsOrContext === "number" ? { nowMs: nowMsOrContext } : nowMsOrContext;
+	const nowMs = ctx.nowMs ?? Date.now();
+	const checkpointExpired = row.expiresAt.getTime() <= nowMs;
+	const baseVersionCompatible = ctx.checkBaseVersion
+		? row.baseVersionId === (ctx.currentVersionId ?? null)
+		: true;
+	const lockHeld =
+		row.status === "running" &&
+		Boolean(ctx.lock && ctx.lock.runId === row.id && ctx.lock.lockedUntil.getTime() > nowMs);
+	const timing = getGenerationRunTiming(row, nowMs);
+	const parsedRawTiming = Boolean(parseRunConfig(row.configJson).timing);
+	const currentSegmentMs =
+		row.status === "running" && timing.activeSegmentStartedAt !== null
+			? Math.max(0, nowMs - timing.activeSegmentStartedAt)
+			: 0;
+	const ongoingPauseMs =
+		parsedRawTiming && row.status !== "running" && row.status !== "completed" && timing.lastPausedAt !== null
+			? Math.max(0, nowMs - timing.lastPausedAt)
+			: 0;
+
 	return generationRunSummarySchema.parse({
 		id: row.id,
 		projectId: row.projectId,
@@ -103,7 +214,14 @@ export function toGenerationRunSummary(
 		splitCount: row.splitCount,
 		repairCount: row.repairCount,
 		resultVersionId: row.resultVersionId,
-		resumable: notExpired && isResumableStatus(row.status),
+		resumable: !checkpointExpired && baseVersionCompatible && isResumableStatus(row.status),
+		activeElapsedMs: timing.accumulatedActiveMs + currentSegmentMs,
+		pausedDurationMs: timing.pausedMs + ongoingPauseMs,
+		activeSegmentStartedAt: row.status === "running" ? timing.activeSegmentStartedAt : null,
+		lastCompletedStage: timing.lastCompletedStage,
+		baseVersionCompatible,
+		checkpointExpired,
+		lockHeld,
 		expiresAt: row.expiresAt.toISOString(),
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString(),
@@ -457,7 +575,16 @@ export async function createGenerationRun(
 		mode: input.mode,
 		complexity: input.complexity,
 		templateId: input.templateId,
-		configJson: JSON.stringify(input.config),
+		configJson: JSON.stringify({
+			...input.config,
+			timing: {
+				accumulatedActiveMs: 0,
+				activeSegmentStartedAt: nowMs,
+				lastPausedAt: null,
+				pausedMs: 0,
+				lastCompletedStage: null,
+			} satisfies GenerationRunTiming,
+		}),
 		status: "running",
 		currentStage: "analyzing_requirements",
 		failureReason: null,
@@ -510,6 +637,8 @@ export async function updateGenerationRunState(
 		runId: string;
 		fencingToken?: number;
 		status?: GenerationRunStatus;
+		resumed?: boolean;
+		lastCompletedStage?: GenerationStage | null;
 		currentStage?: GenerationStage;
 		failureReason?: AiFailureReason | null;
 		failedPhase?: string | null;
@@ -531,6 +660,37 @@ export async function updateGenerationRunState(
 			nowMs,
 		});
 	}
+
+	let nextConfigJson: string | undefined;
+	if (input.status !== undefined || input.resumed || input.lastCompletedStage !== undefined) {
+		const existing = await getGenerationRun(db, input.projectId, input.runId);
+		if (existing) {
+			const parsed = parseRunConfig(existing.configJson);
+			let timing = getGenerationRunTiming(existing, nowMs);
+			if (input.resumed && input.status === "running") {
+				const addedPause =
+					timing.lastPausedAt !== null ? Math.max(0, nowMs - timing.lastPausedAt) : 0;
+				timing = {
+					...timing,
+					pausedMs: timing.pausedMs + addedPause,
+					lastPausedAt: null,
+					activeSegmentStartedAt: nowMs,
+				};
+			} else if (
+				input.status === "paused" ||
+				input.status === "failed" ||
+				input.status === "cancelled" ||
+				input.status === "completed"
+			) {
+				timing = freezeActiveTiming(timing, nowMs, input.status);
+			}
+			if (input.lastCompletedStage !== undefined) {
+				timing = { ...timing, lastCompletedStage: input.lastCompletedStage };
+			}
+			nextConfigJson = JSON.stringify({ ...parsed, timing });
+		}
+	}
+
 	await db
 		.update(generationRun)
 		.set({
@@ -548,6 +708,7 @@ export async function updateGenerationRunState(
 				? { repairCount: sql`${generationRun.repairCount} + ${input.repairCountDelta}` }
 				: {}),
 			...(input.resultVersionId !== undefined ? { resultVersionId: input.resultVersionId } : {}),
+			...(nextConfigJson !== undefined ? { configJson: nextConfigJson } : {}),
 			...(input.status === "paused" || input.status === "failed" || input.status === "cancelled"
 				? { reservedInputTokens: 0, reservedOutputTokens: 0, reservedRetries: 0 }
 				: {}),
@@ -1268,12 +1429,127 @@ export async function listGenerationRuns(
 		.limit(limit);
 }
 
+// Reconciles any stale 'running' run whose worker lock is missing or expired into a resumable 'paused' state
+// and returns summaries enriched with server-authoritative active/paused elapsed durations and head compatibility.
+export async function listReconciledGenerationSummaries(
+	db: Database,
+	projectId: string,
+	nowMs = Date.now(),
+	limit = 20,
+): Promise<GenerationRunSummary[]> {
+	const [runs, lockRows, latestVersionRows] = await Promise.all([
+		listGenerationRuns(db, projectId, limit),
+		db
+			.select({
+				runId: projectGenerationLock.runId,
+				lockedUntil: projectGenerationLock.lockedUntil,
+			})
+			.from(projectGenerationLock)
+			.where(eq(projectGenerationLock.projectId, projectId))
+			.limit(1),
+		db
+			.select({ id: projectVersion.id })
+			.from(projectVersion)
+			.where(eq(projectVersion.projectId, projectId))
+			.orderBy(desc(projectVersion.revisionNumber))
+			.limit(1),
+	]);
+
+	const lock = lockRows[0] ?? null;
+	const currentVersionId = latestVersionRows[0]?.id ?? null;
+
+	const reconciled: (typeof generationRun.$inferSelect)[] = [];
+	for (const row of runs) {
+		const hasActiveLock =
+			row.status === "running" &&
+			Boolean(lock && lock.runId === row.id && lock.lockedUntil.getTime() > nowMs);
+		if (row.status === "running" && !hasActiveLock) {
+			const parsed = parseRunConfig(row.configJson);
+			const timing = getGenerationRunTiming(row, nowMs);
+			const segStart = timing.activeSegmentStartedAt ?? row.updatedAt.getTime();
+			const freezeAt = Math.min(nowMs, Math.max(row.updatedAt.getTime(), segStart));
+			const frozenTiming = freezeActiveTiming(timing, freezeAt, "paused");
+			const nextConfigJson = JSON.stringify({ ...parsed, timing: frozenTiming });
+			const errorMessage =
+				row.errorMessage ??
+				"Previous build session ended before completion. Completed phases and files are preserved — resume to continue.";
+			await db
+				.update(generationRun)
+				.set({
+					status: "paused",
+					failureReason: row.failureReason ?? "cancelled",
+					failedPhase: row.failedPhase ?? row.currentStage,
+					errorMessage,
+					configJson: nextConfigJson,
+					reservedInputTokens: 0,
+					reservedOutputTokens: 0,
+					reservedRetries: 0,
+					updatedAt: new Date(freezeAt),
+				})
+				.where(and(eq(generationRun.id, row.id), eq(generationRun.projectId, projectId), eq(generationRun.status, "running")));
+			const updated = await getGenerationRun(db, projectId, row.id);
+			reconciled.push(updated ?? row);
+		} else {
+			reconciled.push(row);
+		}
+	}
+
+	return reconciled.map((row) =>
+		toGenerationRunSummary(row, {
+			nowMs,
+			currentVersionId,
+			checkBaseVersion: true,
+			lock,
+		}),
+	);
+}
+
+export async function getReconciledGenerationSummary(
+	db: Database,
+	projectId: string,
+	runId: string,
+	nowMs = Date.now(),
+): Promise<GenerationRunSummary | null> {
+	const list = await listReconciledGenerationSummaries(db, projectId, nowMs, 30);
+	const found = list.find((item) => item.id === runId);
+	if (found) return found;
+	const row = await getGenerationRun(db, projectId, runId);
+	if (!row) return null;
+	const [latestVersionRows, lockRows] = await Promise.all([
+		db
+			.select({ id: projectVersion.id })
+			.from(projectVersion)
+			.where(eq(projectVersion.projectId, projectId))
+			.orderBy(desc(projectVersion.revisionNumber))
+			.limit(1),
+		db
+			.select({ runId: projectGenerationLock.runId, lockedUntil: projectGenerationLock.lockedUntil })
+			.from(projectGenerationLock)
+			.where(eq(projectGenerationLock.projectId, projectId))
+			.limit(1),
+	]);
+	return toGenerationRunSummary(row, {
+		nowMs,
+		currentVersionId: latestVersionRows[0]?.id ?? null,
+		checkBaseVersion: true,
+		lock: lockRows[0] ?? null,
+	});
+}
+
 export async function cancelGenerationRun(
 	db: Database,
 	input: { projectId: string; runId: string; nowMs?: number },
 ): Promise<typeof generationRun.$inferSelect | null> {
 	const nowMs = input.nowMs ?? Date.now();
 	const cancelMessage = "Build cancelled by user. Completed phases and files are preserved.";
+	const existingBefore = await getGenerationRun(db, input.projectId, input.runId);
+	if (!existingBefore) return null;
+	if (existingBefore.status === "completed") {
+		throw new GenerationConflictError("A completed build cannot be cancelled.", existingBefore.id);
+	}
+	const parsed = parseRunConfig(existingBefore.configJson);
+	const frozenTiming = freezeActiveTiming(getGenerationRunTiming(existingBefore, nowMs), nowMs, "cancelled");
+	const nextConfigJson = JSON.stringify({ ...parsed, timing: frozenTiming });
 
 	// Atomically transition generation_run to 'cancelled' (only if not yet completed) and invalidate its lock
 	// in a single D1 batch transaction so cancellation cannot race publication.
@@ -1285,6 +1561,7 @@ export async function cancelGenerationRun(
 				currentStage: "cancelled",
 				failureReason: "cancelled",
 				errorMessage: cancelMessage,
+				configJson: nextConfigJson,
 				reservedInputTokens: 0,
 				reservedOutputTokens: 0,
 				reservedRetries: 0,
