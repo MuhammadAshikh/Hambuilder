@@ -160,13 +160,14 @@ export async function callModel(
 		onUsage?: (usage: { inputTokens: number; outputTokens: number }) => void | Promise<void>;
 		onRetryAttempt?: () => void | Promise<void>;
 		reserveCall?: AiCallReserveHook;
+		initialIsRetry?: boolean;
 		// Short name for logs, such as "plan" or a file path.
 		label: string;
 	},
 ) {
 	const estimatedInputTokens = estimateAiInputTokens(options.system, options.user);
 	for (let attempt = 1; ; attempt++) {
-		const isRetry = attempt > 1;
+		const isRetry = Boolean(options.initialIsRetry) || attempt > 1;
 		const settle = options.reserveCall
 			? await options.reserveCall({
 					estimatedInputTokens,
@@ -175,6 +176,9 @@ export async function callModel(
 				})
 			: undefined;
 		if (!settle && options.beforeCall) await options.beforeCall();
+		if (!settle && options.initialIsRetry && attempt === 1) {
+			await options.onRetryAttempt?.();
+		}
 		const startedAt = Date.now();
 		const timeout = AbortSignal.timeout(options.timeoutMs);
 		let response: Response;

@@ -1411,4 +1411,209 @@ describe("orchestrated phased generation routes", () => {
 		expect(abortedInArch).toBe(true);
 		expect(sseText).toContain('"phaseStatus":"cancelled"');
 	});
+
+	it("recovers g0 invalid_output in AED wallet prompt via budgeted correction retry and supports cancellation before retry", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("AED Invalid Output Recovery");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const aedPrompt = [
+			"# AED Multi-Currency Digital Wallet & Escrow Platform",
+			...Array.from(
+				{ length: 8 },
+				(_, i) =>
+					`## ${i + 1}. Wallet Domain ${i + 1}\n` +
+					`- Must preserve AED (د.إ) integer fils accounting for domain ${i + 1}.\n` +
+					`- Never store raw card CVV or fake clearing settlements in domain ${i + 1}.\n` +
+					"Audit trails, KYC verification tiers, maker-checker approvals, and idempotent transfers. ".repeat(7),
+			),
+		].join("\n\n");
+
+		let g0InvalidOnce = true;
+		let sawCorrectionForG0 = false;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = String(body.messages[0]?.content ?? "");
+
+				if (sys.includes("requirements analyst")) {
+					if (g0InvalidOnce && user.includes("Domain 1")) {
+						g0InvalidOnce = false;
+						// Reproduce exact production failure pattern: valid JSON response on g0 rejected due to invalid field types/missing shape.
+						return aiJsonResponse({ appTitle: "AED Wallet", requirements: "invalid-string-type" }, "end_turn", 1402, 3548);
+					}
+					if (user.includes("CORRECTION REQUIRED")) {
+						sawCorrectionForG0 = true;
+					}
+					return aiJsonResponse({
+						appTitle: "AED Wallet",
+						groupSummary: "Extracted wallet group",
+						requirements: [{ category: "Compliance", text: "Enforce AED integer fils accounting." }],
+						userRoles: ["user"],
+						dataEntities: ["wallets"],
+						authRequired: true,
+						storageRequired: false,
+						visualRequirements: ["Slate emerald UI"],
+						crossGroupDependencies: [],
+						globalConstraints: ["Never fake settlements"],
+					});
+				}
+				if (sys.includes("partition the app") || sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(true),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("backend architect")) {
+					return aiJsonResponse({ files: [] });
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse('import type { User } from "./lib/api";\nexport function Home({ user }: { user: User; onSignOut: () => void }) { return <main>{user.email}</main>; }\n');
+			}),
+		);
+
+		const genRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				body: JSON.stringify({ prompt: aedPrompt }),
+			},
+			aiEnv,
+		);
+		expect(genRes.status).toBe(201);
+		expect(sawCorrectionForG0).toBe(true);
+
+		const db = drizzle(env.DB);
+		const runs = await db.select().from(generationRun).where(eq(generationRun.projectId, projectId));
+		const completedRun = runs.find((r) => r.status === "completed");
+		expect(completedRun).toBeDefined();
+		// Bounded correction retry must count toward generation_run.retry_count and cumulative ai_tokens!
+		expect(completedRun!.retryCount).toBeGreaterThanOrEqual(1);
+
+		const tokens = await db
+			.select()
+			.from(usageRecord)
+			.where(and(eq(usageRecord.projectId, projectId), eq(usageRecord.kind, "ai_tokens")));
+		expect(tokens.some((t) => t.quantity === 4950)).toBe(true);
+
+		// Cancellation during recovery: if build is aborted right before correction retry would fire, cancel stops immediately without dispatching correction call.
+		let recoveryAttemptCount = 0;
+		let signalInvalidStarted!: () => void;
+		const invalidStarted = new Promise<void>((r) => {
+			signalInvalidStarted = r;
+		});
+		let releaseHang!: () => void;
+		const waitBeforeInvalid = new Promise<void>((r) => {
+			releaseHang = r;
+		});
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: unknown }> };
+				const user = String(body.messages[0]?.content ?? "");
+				if (user.includes("CORRECTION REQUIRED")) {
+					recoveryAttemptCount++;
+					return aiJsonResponse({ appTitle: "X", requirements: [{ category: "functional", text: "ok" }] });
+				}
+				signalInvalidStarted();
+				await Promise.race([
+					waitBeforeInvalid,
+					new Promise<void>((_r, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")))),
+				]);
+				return aiJsonResponse({ foo: "invalid-trigger" });
+			}),
+		);
+
+		const cancelProj = await createUserProject("Cancel During Recovery");
+		const cancelStreamPromise = app.request(
+			`${API_ORIGIN}/api/projects/${cancelProj.projectId}/generate/stream`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cancelProj.cookie },
+				body: JSON.stringify({ prompt: aedPrompt }),
+			},
+			aiEnv,
+		);
+		await invalidStarted;
+		const cRuns = ((await (await app.request(`${API_ORIGIN}/api/projects/${cancelProj.projectId}/generations`, { headers: { Cookie: cancelProj.cookie } }, aiEnv)).json()) as { runs: Array<{ id: string }> }).runs;
+		const cancelReq = await app.request(
+			`${API_ORIGIN}/api/projects/${cancelProj.projectId}/generations/${cRuns[0].id}/cancel`,
+			{ method: "POST", headers: { Origin: APP_ORIGIN, Cookie: cancelProj.cookie } },
+			aiEnv,
+		);
+		expect(cancelReq.status).toBe(200);
+		releaseHang();
+		const cancelSse = await (await cancelStreamPromise).text();
+		expect(cancelSse).toContain('"phaseStatus":"cancelled"');
+		expect(recoveryAttemptCount).toBe(0);
+
+		// Cross-resume persistent cap (max 4 invalid-output recoveries per run):
+		// Pre-seed req_manifest with invalidRecoveriesUsed = 4 and verify /resume dispatches ZERO further correction calls.
+		const [cappedProjRow] = await db.select().from(project).where(eq(project.id, cancelProj.projectId));
+		const cappedRunId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId: cappedRunId,
+			orgId: cappedProjRow.organizationId,
+			projectId: cancelProj.projectId,
+			userId: cappedProjRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: aedPrompt, requestedTemplate: "auto" },
+		});
+		const { savePhaseCheckpoint, acquireGenerationLock, releaseGenerationLock } = await import("../src/ai/checkpoint-store");
+		const { fencingToken } = await acquireGenerationLock(db, {
+			projectId: cancelProj.projectId,
+			runId: cappedRunId,
+			userId: cappedProjRow.createdBy,
+		});
+		const { buildInitialRequirementsGroups } = await import("../src/ai/planner");
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: cappedProjRow.organizationId,
+			projectId: cancelProj.projectId,
+			runId: cappedRunId,
+			fencingToken,
+			phaseKey: "req_manifest",
+			phaseOrder: 0,
+			status: "completed",
+			artifact: {
+				groups: buildInitialRequirementsGroups(aedPrompt, "complex"),
+				invalidRecoveriesUsed: 4,
+				retriedGroupKeys: ["g1", "g2", "g3", "g4"],
+			},
+		});
+		await releaseGenerationLock(db, { projectId: cancelProj.projectId, runId: cappedRunId, fencingToken });
+
+		let postResumeCorrections = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: unknown }> };
+				const user = String(body.messages[0]?.content ?? "");
+				if (user.includes("CORRECTION REQUIRED")) {
+					postResumeCorrections++;
+				}
+				return aiJsonResponse({ foo: "still-invalid" });
+			}),
+		);
+
+		const cappedResumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${cancelProj.projectId}/generations/${cappedRunId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cancelProj.cookie } },
+			aiEnv,
+		);
+		expect(cappedResumeRes.status).toBe(502);
+		expect(postResumeCorrections).toBe(0);
+	});
 });

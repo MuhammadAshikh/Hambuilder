@@ -766,4 +766,252 @@ describe("phased planner", () => {
 		expect(files.some((f) => f.path === "src/server/wallets.ts")).toBe(true);
 		expect(files.some((f) => f.path === "src/server/routes.ts")).toBe(true);
 	});
+
+	it("accepts normalized categories, Unicode/currency/Markdown constraints, and empty header groups without weakening type checks", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const prompt = [
+			"# **AED** & د.إ Multi-Currency Digital Wallet",
+			"## 1. Overview",
+			"Introduction and background overview covering platform context and terminology across teams. ".repeat(7),
+			"## 2. Ledger & Negative Rules",
+			"- Support **AED** (فلس / fils) ledger precision `100`.",
+			"- Never simulate real banking settlement or expose secret keys.",
+			"## 3. Compliance & Tier Rules",
+			"- Enforce audit log checks on tier 2 limits and KYC approvals.",
+			"## 4. Treasury & Reconciliation",
+			"- Reconcile daily AED balances using integer arithmetic across ledger rows. ".repeat(25),
+		].join("\n\n");
+
+		let groupIdx = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				groupIdx++;
+				if (groupIdx === 1) {
+					// Header-only / empty requirements group must be tolerated cleanly.
+					return modelJson({
+						appTitle: "AED Wallet (د.إ)",
+						groupSummary: "Intro overview section",
+						requirements: [],
+					});
+				}
+				return modelJson({
+					appTitle: null,
+					groupSummary: "Normalized schema aliases and nulls",
+					requirements: [
+						{ category: "Compliance", text: "Support AED (د.إ) integer fils ledger checks.", dependsOn: null },
+						{ category: "Audit", text: "Never simulate real banking settlement.", dependsOn: ["ledger"] },
+					],
+					userRoles: ["wallet_user"],
+					dataEntities: ["wallets", "ledger_entries"],
+					authRequired: true,
+					storageRequired: false,
+					visualRequirements: [],
+					crossGroupDependencies: ["Transfers require tier 2 KYC audit check"],
+					globalConstraints: ["Never expose private keys"],
+				});
+			}),
+		);
+
+		const record = await extractRequirementsRecord(API_KEY, makeCtx({ prompt }), { complexity: "complex" });
+		expect(record.appTitle).toContain("AED Wallet");
+		expect(record.mustPreserveRequirements.some((r) => r.includes("AED") && r.includes("fils"))).toBe(true);
+		expect(record.mustPreserveRequirements.some((r) => r.includes("Never simulate"))).toBe(true);
+		expect(record.mustPreserveRequirements.some((r) => r.includes("(business:compliance)"))).toBe(true);
+		expect(record.mustPreserveRequirements.some((r) => r.includes("(security:audit)"))).toBe(true);
+		expect(record.crossGroupDependencies).toContain("Transfers require tier 2 KYC audit check");
+	});
+
+	it("preserves long requirements without clamping, rejects nullable arrays and unknown categories, blocks empty substantive chunks, and keeps diagnostic logs redacted", async () => {
+		const errorLogs: string[] = [];
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation((...args) => {
+			errorLogs.push(args.map((a) => String(a)).join(" "));
+		});
+
+		// 1. Long >550-char requirement with trailing exception and numeric limit must remain 100% lossless (never sliced at 300/400).
+		const trailingException = "except when approved by 2 compliance officers within max limit 100000 AED and zero pending holds";
+		const longReq =
+			"Every wallet ledger disbursement must verify maker-checker segregation, daily velocity thresholds, source-of-funds attestation, immutable journal sequence checksum, and real-time balance reservation before settlement " +
+			trailingException +
+			" — repeated audit metadata: " +
+			"abcdefg ".repeat(40);
+		expect(longReq.length).toBeGreaterThan(550);
+
+		const promptWithLongBullet = [
+			"# Long Constraint Spec",
+			`- Must enforce full settlement checks. ${"Detailed rule explanation for ledger atomicity and exception reporting. ".repeat(7)} Never bypass ${trailingException}.`,
+		].join("\n");
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				modelJson({
+					appTitle: "AED Treasury",
+					groupSummary: "Summary",
+					requirements: [{ category: "Compliance", text: longReq }],
+					globalConstraints: [],
+				}),
+			),
+		);
+
+		const longRecord = await extractRequirementsRecord(API_KEY, makeCtx({ prompt: promptWithLongBullet }), {
+			complexity: "simple",
+		});
+		expect(longRecord.requirementItems?.[0]?.subcategory).toBe("compliance");
+		expect(longRecord.requirementItems?.[0]?.text).toBe(longReq.trim());
+		expect(longRecord.mustPreserveRequirements.some((r) => r.includes("100000 AED and zero pending holds"))).toBe(true);
+
+		// 2. Rejects nullable arrays (`requirements: null`, `globalConstraints: null`), unknown categories, and keeps sensitive prompt/response text out of console logs.
+		const secretPromptTitle = "SECRET_WALLET_PROMPT_TOKEN_XYZ";
+		const secretModelCat = "SECRET_MODEL_CATEGORY_TOKEN_999";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				modelJson({
+					appTitle: "Test",
+					requirements: [{ category: secretModelCat, text: "Rule" }],
+					globalConstraints: null,
+				}),
+			),
+		);
+
+		await expect(
+			extractRequirementsRecord(API_KEY, makeCtx({ prompt: `# ${secretPromptTitle}\n- Must verify X\n- Must verify Y` }), {
+				complexity: "simple",
+			}),
+		).rejects.toMatchObject({ reason: "invalid_output" });
+
+		// Neither prompt content nor raw model value may appear in error logs.
+		const joinedLogs = errorLogs.join("\n");
+		expect(joinedLogs).toContain("ai_phase_invalid_output");
+		expect(joinedLogs).not.toContain(secretPromptTitle);
+		expect(joinedLogs).not.toContain(secretModelCat);
+
+		// 3. Rejects nullable `requirements: null` and empty `requirements: []` on substantive prompt chunks.
+		let emptyTries = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				emptyTries++;
+				return modelJson(
+					emptyTries === 1
+						? { appTitle: "Wallet", groupSummary: "Lazy", requirements: null }
+						: { appTitle: "Wallet", groupSummary: "Empty substantive", requirements: [] },
+				);
+			}),
+		);
+		await expect(
+			extractRequirementsRecord(
+				API_KEY,
+				makeCtx({ prompt: "## Rules\n- Must enforce dual custody.\n- Never bypass balance checks." }),
+				{ complexity: "simple" },
+			),
+		).rejects.toMatchObject({ reason: "invalid_output", message: expect.stringContaining("omitted requirements") });
+		expect(emptyTries).toBe(2);
+	});
+
+	it("recovers from malformed JSON, unexpected content blocks, wrong types, and missing fields with bounded retries, and rejects unrecoverable invalid shapes", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const aedPrompt = Array.from(
+			{ length: 6 },
+			(_, i) => `## ${i + 1}. AED Module ${i + 1}\n- Must validate AED transfer cap ${i + 1}.`,
+		).join("\n\n");
+
+		let attempt = 0;
+		const seenCorrections: string[] = [];
+		let retryCalls = 0;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				attempt++;
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+				if (user.includes("CORRECTION REQUIRED")) {
+					seenCorrections.push(user);
+					return modelJson({
+						appTitle: "AED Wallet",
+						groupSummary: "Recovered group",
+						requirements: [{ category: "business", text: "Validate AED transfer caps cleanly." }],
+						globalConstraints: ["Never store card CVV"],
+					});
+				}
+				if (attempt === 1) {
+					// Case A: Unexpected non-text Anthropic content block.
+					return Response.json({
+						content: [{ type: "thinking", text: undefined }],
+						stop_reason: "end_turn",
+						usage: { input_tokens: 300, output_tokens: 200 },
+					});
+				}
+				// Case B: Malformed JSON.
+				if (attempt === 3) {
+					return Response.json({
+						content: [{ type: "text", text: '{"appTitle":"AED","requirements":[{"category":"business"' }],
+						stop_reason: "end_turn",
+						usage: { input_tokens: 300, output_tokens: 200 },
+					});
+				}
+				return modelJson({
+					appTitle: "AED Wallet",
+					groupSummary: "Group ok",
+					requirements: [{ category: "functional", text: "Rule ok" }],
+				});
+			}),
+		);
+
+		const recovered = await extractRequirementsRecord(
+			API_KEY,
+			makeCtx({
+				prompt: aedPrompt,
+				onRetryAttempt: async () => {
+					retryCalls++;
+				},
+			}),
+			{ complexity: "complex" },
+		);
+		expect(seenCorrections.length).toBeGreaterThanOrEqual(1);
+		expect(retryCalls).toBeGreaterThanOrEqual(1);
+		expect(recovered.mustPreserveRequirements.some((r) => r.includes("AED transfer caps"))).toBe(true);
+
+		// Missing required fields (`{ "foo": "bar" }`) and invalid field types (`crossGroupDependencies: [123]`) fail specifically after bounded retry.
+		let persistentCalls = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				persistentCalls++;
+				return persistentCalls === 1
+					? modelJson({ foo: "bar" })
+					: modelJson({
+							appTitle: "AED",
+							groupSummary: "Bad deps",
+							requirements: [{ category: "functional", text: "Valid" }],
+							crossGroupDependencies: [123],
+						});
+			}),
+		);
+
+		await expect(
+			extractRequirementsRecord(API_KEY, makeCtx({ prompt: "Simple AED app" }), { complexity: "simple" }),
+		).rejects.toMatchObject({
+			reason: "invalid_output",
+			message: expect.stringContaining("crossGroupDependencies.0"),
+		});
+		expect(persistentCalls).toBe(2);
+
+		// Wrong primitive type on `requirements` cannot pass even on single retry -> rejects explicitly without silent loss.
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => modelJson({ appTitle: "AED", requirements: "should-be-array" })),
+		);
+		await expect(
+			extractRequirementsRecord(API_KEY, makeCtx({ prompt: "Simple AED app" }), { complexity: "simple" }),
+		).rejects.toMatchObject({
+			reason: "invalid_output",
+			message: expect.stringContaining("requirements"),
+		});
+	});
 });

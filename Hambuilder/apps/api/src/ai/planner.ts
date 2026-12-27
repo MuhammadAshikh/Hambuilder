@@ -49,27 +49,28 @@ export type RequirementCategory = z.infer<typeof requirementCategorySchema>;
 export const requirementItemSchema = z.object({
 	id: z.string().trim().min(1).max(24),
 	category: requirementCategorySchema,
-	text: z.string().trim().min(1).max(400),
+	subcategory: z.string().trim().min(1).max(48).optional(),
+	text: z.string().trim().min(1).max(1200),
 	groupKey: z.string().trim().max(64).optional(),
-	dependsOn: z.array(z.string().trim().max(120)).max(15).optional(),
+	dependsOn: z.array(z.string().trim().max(200)).max(20).optional(),
 });
 
 export type RequirementItem = z.infer<typeof requirementItemSchema>;
 
 export const requirementsRecordSchema = z.object({
-	appTitle: z.string().trim().min(1).max(120),
+	appTitle: z.string().trim().min(1).max(160),
 	summary: z.string().trim().min(1).max(4000),
-	mustPreserveRequirements: z.array(z.string().trim().min(1).max(500)).min(1).max(160),
-	userRoles: z.array(z.string().trim().min(1).max(120)).max(30).default([]),
-	features: z.array(z.string().trim().min(1).max(300)).max(80).default([]),
-	dataEntities: z.array(z.string().trim().min(1).max(120)).max(50).default([]),
+	mustPreserveRequirements: z.array(z.string().trim().min(1).max(1280)).min(1).max(200),
+	userRoles: z.array(z.string().trim().min(1).max(160)).max(35).default([]),
+	features: z.array(z.string().trim().min(1).max(1200)).max(120).default([]),
+	dataEntities: z.array(z.string().trim().min(1).max(160)).max(50).default([]),
 	authRequired: z.boolean().default(false),
 	storageRequired: z.boolean().default(false),
-	visualRequirements: z.array(z.string().trim().min(1).max(300)).max(40).default([]),
-	constraints: z.array(z.string().trim().min(1).max(300)).max(80).default([]),
-	requirementItems: z.array(requirementItemSchema).max(200).optional(),
-	crossGroupDependencies: z.array(z.string().trim().min(1).max(300)).max(60).optional(),
-	globalConstraints: z.array(z.string().trim().min(1).max(300)).max(80).optional(),
+	visualRequirements: z.array(z.string().trim().min(1).max(800)).max(40).default([]),
+	constraints: z.array(z.string().trim().min(1).max(1200)).max(120).default([]),
+	requirementItems: z.array(requirementItemSchema).max(240).optional(),
+	crossGroupDependencies: z.array(z.string().trim().min(1).max(800)).max(80).optional(),
+	globalConstraints: z.array(z.string().trim().min(1).max(1200)).max(120).optional(),
 	coverage: z
 		.object({
 			groupCount: z.number().int().positive(),
@@ -83,26 +84,139 @@ export const requirementsRecordSchema = z.object({
 
 export type RequirementsRecord = z.infer<typeof requirementsRecordSchema>;
 
+const CATEGORY_ALIASES: Record<string, { category: RequirementCategory; preserveSubcategory?: boolean }> = {
+	functional: { category: "functional" },
+	feature: { category: "functional" },
+	features: { category: "functional" },
+	core: { category: "functional" },
+	workflow: { category: "functional", preserveSubcategory: true },
+	workflows: { category: "functional", preserveSubcategory: true },
+	security: { category: "security" },
+	auth: { category: "security", preserveSubcategory: true },
+	authentication: { category: "security", preserveSubcategory: true },
+	authorization: { category: "security", preserveSubcategory: true },
+	rbac: { category: "security", preserveSubcategory: true },
+	privacy: { category: "security", preserveSubcategory: true },
+	access_control: { category: "security", preserveSubcategory: true },
+	business: { category: "business" },
+	compliance: { category: "business", preserveSubcategory: true },
+	audit: { category: "security", preserveSubcategory: true },
+	financial: { category: "business", preserveSubcategory: true },
+	finance: { category: "business", preserveSubcategory: true },
+	ledger: { category: "business", preserveSubcategory: true },
+	billing: { category: "business", preserveSubcategory: true },
+	accounting: { category: "business", preserveSubcategory: true },
+	legal: { category: "business", preserveSubcategory: true },
+	kyc: { category: "business", preserveSubcategory: true },
+	risk: { category: "business", preserveSubcategory: true },
+	reporting: { category: "business", preserveSubcategory: true },
+	analytics: { category: "business", preserveSubcategory: true },
+	backend: { category: "backend" },
+	api: { category: "backend" },
+	database: { category: "backend", preserveSubcategory: true },
+	db: { category: "backend", preserveSubcategory: true },
+	data: { category: "backend", preserveSubcategory: true },
+	storage: { category: "backend", preserveSubcategory: true },
+	server: { category: "backend" },
+	integration: { category: "backend", preserveSubcategory: true },
+	migration: { category: "backend", preserveSubcategory: true },
+	infrastructure: { category: "backend", preserveSubcategory: true },
+	ui: { category: "ui" },
+	ux: { category: "ui" },
+	frontend: { category: "ui" },
+	design: { category: "ui" },
+	visual: { category: "ui" },
+	layout: { category: "ui" },
+	accessibility: { category: "ui", preserveSubcategory: true },
+	constraint: { category: "constraint" },
+	constraints: { category: "constraint" },
+	rule: { category: "constraint" },
+	rules: { category: "constraint" },
+	policy: { category: "constraint", preserveSubcategory: true },
+	limitation: { category: "constraint", preserveSubcategory: true },
+	restriction: { category: "constraint", preserveSubcategory: true },
+	negative: { category: "constraint", preserveSubcategory: true },
+	non_functional: { category: "constraint", preserveSubcategory: true },
+	reliability: { category: "constraint", preserveSubcategory: true },
+	performance: { category: "constraint", preserveSubcategory: true },
+	operations: { category: "constraint", preserveSubcategory: true },
+	testing: { category: "constraint", preserveSubcategory: true },
+};
+
+const normalizedRequirementCategoryInputSchema = z
+	.union([z.string(), z.undefined()])
+	.transform((val, ctx): { category: RequirementCategory; subcategory?: string } => {
+		if (val === undefined) return { category: "functional" };
+		const trimmed = val.trim();
+		if (!trimmed) {
+			ctx.addIssue({
+				code: "custom",
+				message: "Requirement category must be non-empty.",
+			});
+			return z.NEVER;
+		}
+		const key = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+		const mapped = CATEGORY_ALIASES[key];
+		if (mapped) {
+			return mapped.preserveSubcategory
+				? { category: mapped.category, subcategory: key }
+				: { category: mapped.category };
+		}
+		ctx.addIssue({
+			code: "custom",
+			message: "Unsupported requirement category value.",
+		});
+		return z.NEVER;
+	});
+
+const requirementsGroupItemSchema = z
+	.object({
+		category: normalizedRequirementCategoryInputSchema,
+		text: z.string().trim().min(1).max(1200),
+		dependsOn: z
+			.array(z.string().trim().min(1).max(200))
+			.max(20)
+			.nullish()
+			.transform((arr) => arr ?? undefined),
+	})
+	.transform((item) => ({
+		category: item.category.category,
+		...(item.category.subcategory ? { subcategory: item.category.subcategory } : {}),
+		text: item.text,
+		...(item.dependsOn ? { dependsOn: item.dependsOn } : {}),
+	}));
+
+// Strict array-type validator: omitted fields default to [], while explicit null or non-array rejects to prevent silent omission.
+const strictStringListSchema = (itemMax: number, arrayMax: number) =>
+	z.array(z.string().trim().min(1).max(itemMax)).max(arrayMax).optional().default([]);
+
 const requirementsGroupResponseSchema = z.object({
-	appTitle: z.string().trim().max(120).optional(),
-	groupSummary: z.string().trim().max(800).default(""),
-	requirements: z
-		.array(
-			z.object({
-				category: requirementCategorySchema.default("functional"),
-				text: z.string().trim().min(1).max(400),
-				dependsOn: z.array(z.string().trim().max(120)).max(10).optional(),
-			}),
-		)
-		.max(80)
-		.default([]),
-	userRoles: z.array(z.string().trim().min(1).max(120)).max(25).default([]),
-	dataEntities: z.array(z.string().trim().min(1).max(120)).max(35).default([]),
-	authRequired: z.boolean().default(false),
-	storageRequired: z.boolean().default(false),
-	visualRequirements: z.array(z.string().trim().min(1).max(300)).max(25).default([]),
-	crossGroupDependencies: z.array(z.string().trim().min(1).max(300)).max(30).default([]),
-	globalConstraints: z.array(z.string().trim().min(1).max(300)).max(40).default([]),
+	appTitle: z
+		.string()
+		.trim()
+		.min(1)
+		.max(160)
+		.nullish()
+		.transform((t) => t ?? undefined),
+	groupSummary: z
+		.string()
+		.trim()
+		.nullish()
+		.transform((t) => (t ? t.slice(0, 1500) : "")),
+	requirements: z.array(requirementsGroupItemSchema).max(150).optional().default([]),
+	userRoles: strictStringListSchema(160, 35),
+	dataEntities: strictStringListSchema(160, 50),
+	authRequired: z
+		.boolean()
+		.nullish()
+		.transform((b) => b ?? false),
+	storageRequired: z
+		.boolean()
+		.nullish()
+		.transform((b) => b ?? false),
+	visualRequirements: strictStringListSchema(800, 35),
+	crossGroupDependencies: strictStringListSchema(800, 60),
+	globalConstraints: strictStringListSchema(1200, 80),
 });
 
 export type RequirementsGroupArtifact = {
@@ -110,7 +224,7 @@ export type RequirementsGroupArtifact = {
 	title: string;
 	appTitle?: string;
 	groupSummary: string;
-	requirements: Array<{ category: RequirementCategory; text: string; dependsOn?: string[] }>;
+	requirements: Array<{ category: RequirementCategory; subcategory?: string; text: string; dependsOn?: string[] }>;
 	userRoles: string[];
 	dataEntities: string[];
 	authRequired: boolean;
@@ -130,6 +244,8 @@ export type RequirementChunkSpec = {
 
 export type RequirementsManifest = {
 	groups: RequirementChunkSpec[];
+	invalidRecoveriesUsed?: number;
+	retriedGroupKeys?: string[];
 };
 
 export type PhasedStageOptions = {
@@ -505,7 +621,7 @@ function normalizeTextKey(text: string): string {
 	return text
 		.toLowerCase()
 		.replace(/^\[?req-\d+\]?\s*/i, "")
-		.replace(/[^a-z0-9\s]/g, " ")
+		.replace(/[^\p{L}\p{N}\s]/gu, " ")
 		.replace(/\s+/g, " ")
 		.trim();
 }
@@ -595,17 +711,45 @@ function inferRequirementCategory(line: string): RequirementCategory {
 	return "functional";
 }
 
+function splitLosslessClauses(text: string, maxLen = 480): string[] {
+	const cleaned = text.replace(/\s+/g, " ").trim();
+	if (!cleaned) return [];
+	if (cleaned.length <= maxLen) return [cleaned];
+	const parts: string[] = [];
+	const segments = cleaned.split(/(?<=[.;])\s+/);
+	let current = "";
+	for (const seg of segments) {
+		if (!seg) continue;
+		if (!current) {
+			current = seg;
+		} else if (current.length + 1 + seg.length <= maxLen) {
+			current = `${current} ${seg}`;
+		} else {
+			parts.push(current);
+			current = seg;
+		}
+	}
+	if (current) parts.push(current);
+	return parts;
+}
+
 function extractPromptClauses(prompt: string): string[] {
 	const clauses: string[] = [];
 	for (const rawLine of prompt.split(/\r?\n/)) {
-		const cleaned = rawLine.replace(/^\s*(?:[-*+]|\d+[.)]|#{1,6})\s*/, "").trim();
+		const cleaned = rawLine
+			.replace(/^\s*(?:[-*+]|\d+[.)]|#{1,6})\s*/, "")
+			.replace(/[`*_~]/g, "")
+			.trim();
 		if (cleaned.length < 14) continue;
 		const isStructured = /^\s*(?:[-*+]|\d+[.)]|#{1,6})\s*/.test(rawLine);
 		const hasDirective = /\b(must|never|do not|required?|should|support|enforce|prevent|preserve|verify|reject|limit)\b/i.test(
 			cleaned,
 		);
 		if (!isStructured && !hasDirective) continue;
-		clauses.push(cleaned.slice(0, 300));
+		// Split oversized multi-sentence lines losslessly so exceptions/numbers at line ends are never clipped.
+		for (const piece of splitLosslessClauses(cleaned, 480)) {
+			clauses.push(piece);
+		}
 	}
 	return clauses;
 }
@@ -658,20 +802,20 @@ export function ensurePromptCoverage(prompt: string, record: RequirementsRecord)
 		const key = normalizeTextKey(clause);
 		corpus.push({ key, tokens: tokenFingerprint(key) });
 		extras.push(`[${id}] ${clause}`);
-		if (items.length < 200) {
+		if (items.length < 240) {
 			items.push({
 				id,
 				category: inferRequirementCategory(clause),
-				text: clause,
+				text: clause.length <= 1200 ? clause : clause.slice(0, 1200),
 			});
 		}
-		if (record.mustPreserveRequirements.length + extras.length >= 155) break;
+		if (record.mustPreserveRequirements.length + extras.length >= 195) break;
 	}
 
 	return {
 		...record,
-		mustPreserveRequirements: [...record.mustPreserveRequirements, ...extras].slice(0, 160),
-		...(items.length > 0 ? { requirementItems: items.slice(0, 200) } : {}),
+		mustPreserveRequirements: [...record.mustPreserveRequirements, ...extras].slice(0, 200),
+		...(items.length > 0 ? { requirementItems: items.slice(0, 240) } : {}),
 		coverage: {
 			groupCount: record.coverage?.groupCount ?? 1,
 			totalPromptClauses: clauses.length,
@@ -737,22 +881,26 @@ export function mergeAndVerifyRequirements(
 			const dupIdx = isNearDuplicateRequirement(key, itemCorpus);
 			if (dupIdx !== -1) {
 				if (cleaned.length > mergedItems[dupIdx].text.length) {
-					mergedItems[dupIdx].text = cleaned.slice(0, 400);
+					mergedItems[dupIdx].text = cleaned;
 					itemCorpus[dupIdx] = { key, tokens: tokenFingerprint(key) };
 				}
+				if (item.subcategory && !mergedItems[dupIdx].subcategory) {
+					mergedItems[dupIdx].subcategory = item.subcategory;
+				}
 				if (item.dependsOn?.length) {
-					mergedItems[dupIdx].dependsOn = [...new Set([...(mergedItems[dupIdx].dependsOn ?? []), ...item.dependsOn])].slice(0, 15);
+					mergedItems[dupIdx].dependsOn = [...new Set([...(mergedItems[dupIdx].dependsOn ?? []), ...item.dependsOn])].slice(0, 20);
 				}
 				continue;
 			}
-			if (mergedItems.length >= 160) continue;
+			if (mergedItems.length >= 200) continue;
 			const id = `REQ-${String(mergedItems.length + 1).padStart(3, "0")}`;
 			const normalizedItem: RequirementItem = {
 				id,
 				category: item.category,
-				text: cleaned.slice(0, 400),
+				...(item.subcategory ? { subcategory: item.subcategory } : {}),
+				text: cleaned,
 				groupKey: spec.groupKey,
-				...(item.dependsOn?.length ? { dependsOn: item.dependsOn.slice(0, 15) } : {}),
+				...(item.dependsOn?.length ? { dependsOn: item.dependsOn.slice(0, 20) } : {}),
 			};
 			mergedItems.push(normalizedItem);
 			itemCorpus.push({ key, tokens: tokenFingerprint(key) });
@@ -765,32 +913,35 @@ export function mergeAndVerifyRequirements(
 		}
 	}
 
-	const globalConstraints = dedupeStrings([...globalConstraintsRaw, ...constraintsRaw], 80);
-	const crossGroupDependencies = dedupeStrings(crossDepsRaw, 60);
+	const globalConstraints = dedupeStrings([...globalConstraintsRaw, ...constraintsRaw], 120);
+	const crossGroupDependencies = dedupeStrings(crossDepsRaw, 80);
 
 	// Ensure constraints & cross-group dependencies are represented even if extracted separately from requirements list.
 	for (const gc of [...globalConstraintsRaw, ...crossGroupDependencies]) {
 		const key = normalizeTextKey(gc);
-		if (isNearDuplicateRequirement(key, itemCorpus) !== -1 || mergedItems.length >= 160) continue;
+		if (isNearDuplicateRequirement(key, itemCorpus) !== -1 || mergedItems.length >= 200) continue;
 		const id = `REQ-${String(mergedItems.length + 1).padStart(3, "0")}`;
-		mergedItems.push({ id, category: "constraint", text: gc.slice(0, 400) });
+		mergedItems.push({ id, category: "constraint", text: gc });
 		itemCorpus.push({ key, tokens: tokenFingerprint(key) });
 	}
 
-	const mustPreserveRequirements = mergedItems.map((item) => `[${item.id}] (${item.category}) ${item.text}`);
+	const mustPreserveRequirements = mergedItems.map((item) => {
+		const tag = item.subcategory ? `${item.category}:${item.subcategory}` : item.category;
+		return `[${item.id}] (${tag}) ${item.text}`;
+	});
 	const baseRecord: RequirementsRecord = {
-		appTitle: appTitle.slice(0, 120),
+		appTitle: appTitle.slice(0, 160),
 		summary,
 		mustPreserveRequirements: mustPreserveRequirements.length
-			? mustPreserveRequirements.slice(0, 160)
+			? mustPreserveRequirements.slice(0, 200)
 			: [`[REQ-001] (functional) ${summary.slice(0, 400)}`],
-		userRoles: dedupeStrings(rolesRaw, 30),
-		features: dedupeStrings(featuresRaw, 80),
+		userRoles: dedupeStrings(rolesRaw, 35),
+		features: dedupeStrings(featuresRaw, 120),
 		dataEntities: dedupeStrings(entitiesRaw, 50),
 		authRequired,
 		storageRequired,
 		visualRequirements: dedupeStrings(visualRaw, 40),
-		constraints: dedupeStrings(constraintsRaw, 80),
+		constraints: dedupeStrings(constraintsRaw, 120),
 		requirementItems: mergedItems.length ? mergedItems : undefined,
 		...(crossGroupDependencies.length ? { crossGroupDependencies } : {}),
 		...(globalConstraints.length ? { globalConstraints } : {}),
@@ -806,33 +957,116 @@ export function mergeAndVerifyRequirements(
 	return ensurePromptCoverage(prompt, baseRecord);
 }
 
-function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec): RequirementsGroupArtifact {
+class InvalidRequirementsOutputError extends AiGenerationError {
+	constructor(
+		message: string,
+		readonly category: "no_json" | "malformed_json" | "unexpected_shape" | "schema_mismatch",
+		readonly issues: Array<{ path: string; code: string; message: string }>,
+		readonly oversized = false,
+	) {
+		super(message, "invalid_output");
+		this.name = "InvalidRequirementsOutputError";
+	}
+}
+
+function extractJsonObjectCandidate(text: string): string | null {
+	const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text);
+	if (fenced?.[1]) {
+		const s = fenced[1].indexOf("{");
+		const e = fenced[1].lastIndexOf("}");
+		if (s !== -1 && e > s) return fenced[1].slice(s, e + 1);
+	}
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
-	if (start === -1 || end <= start) {
-		throw new AiGenerationError("AI returned no requirements record. Try again.", "invalid_output");
+	if (start === -1 || end <= start) return null;
+	return text.slice(start, end + 1);
+}
+
+function logInvalidRequirementsDiagnostic(
+	groupKey: string,
+	category: InvalidRequirementsOutputError["category"],
+	issues: Array<{ path: string; code: string; message: string }>,
+	extra?: { responseChars?: number; oversized?: boolean },
+) {
+	console.error(
+		JSON.stringify({
+			event: "ai_phase_invalid_output",
+			label: `analyze_requirements:${groupKey}`,
+			groupKey,
+			category,
+			issueCount: issues.length,
+			issues: issues.slice(0, 6),
+			...(extra ?? {}),
+		}),
+	);
+}
+
+function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, chunkText = ""): RequirementsGroupArtifact {
+	const candidate = extractJsonObjectCandidate(text);
+	if (!candidate) {
+		logInvalidRequirementsDiagnostic(group.groupKey, "no_json", [], { responseChars: text.length });
+		throw new InvalidRequirementsOutputError(
+			`AI did not return a JSON object for requirements group ${group.groupKey}.`,
+			"no_json",
+			[],
+		);
 	}
 	let raw: unknown;
 	try {
-		raw = JSON.parse(text.slice(start, end + 1));
+		raw = JSON.parse(candidate);
 	} catch {
-		throw new AiGenerationError("AI returned invalid requirements record JSON. Try again.", "invalid_output");
+		logInvalidRequirementsDiagnostic(group.groupKey, "malformed_json", [], { responseChars: candidate.length });
+		throw new InvalidRequirementsOutputError(
+			`AI returned malformed JSON for requirements group ${group.groupKey}.`,
+			"malformed_json",
+			[],
+		);
 	}
 
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		throw new AiGenerationError("AI returned an unexpected requirements record. Try again.", "invalid_output");
+		logInvalidRequirementsDiagnostic(group.groupKey, "unexpected_shape", [
+			{ path: "(root)", code: "invalid_type", message: Array.isArray(raw) ? "Received array instead of object" : "Received non-object" },
+		]);
+		throw new InvalidRequirementsOutputError(
+			`AI returned an unexpected structure for requirements group ${group.groupKey}.`,
+			"unexpected_shape",
+			[{ path: "(root)", code: "invalid_type", message: "Expected JSON object" }],
+		);
 	}
 	const rawRecord = raw as Record<string, unknown>;
+	const oversized =
+		(Array.isArray(rawRecord.requirements) && rawRecord.requirements.length > 150) || candidate.length > 18_000;
 
 	// Accept compact group JSON primarily; fall back cleanly to legacy requirementsRecordSchema for simple-prompt mocks.
 	const compact = requirementsGroupResponseSchema.safeParse(raw);
+	const hasCompactKey = "requirements" in rawRecord || "groupSummary" in rawRecord;
 	if (
 		compact.success &&
-		("requirements" in rawRecord || "groupSummary" in rawRecord) &&
+		hasCompactKey &&
 		(compact.data.requirements.length > 0 ||
 			compact.data.globalConstraints.length > 0 ||
 			!("mustPreserveRequirements" in rawRecord))
 	) {
+		// Prevent silent omission when a substantive prompt group returns zero requirements and zero global constraints.
+		if (
+			compact.data.requirements.length === 0 &&
+			compact.data.globalConstraints.length === 0 &&
+			extractPromptClauses(chunkText).length >= 2
+		) {
+			const issues = [
+				{
+					path: "requirements",
+					code: "too_small",
+					message: "Substantive requirements section returned zero extracted items",
+				},
+			];
+			logInvalidRequirementsDiagnostic(group.groupKey, "unexpected_shape", issues, { responseChars: candidate.length });
+			throw new InvalidRequirementsOutputError(
+				`Requirements group ${group.groupKey} omitted requirements for a substantive prompt section.`,
+				"unexpected_shape",
+				issues,
+			);
+		}
 		return {
 			groupKey: group.groupKey,
 			title: group.title,
@@ -871,7 +1105,38 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec): 
 		};
 	}
 
-	throw new AiGenerationError("AI returned an unexpected requirements record. Try again.", "invalid_output");
+	const issues: Array<{ path: string; code: string; message: string }> = (
+		compact.success ? (legacy.error?.issues ?? []) : compact.error.issues
+	)
+		.slice(0, 6)
+		.map((issue) => ({
+			path: issue.path.join(".") || "(root)",
+			code: issue.code,
+			message: issue.message.slice(0, 140),
+		}));
+	if (!hasCompactKey && !("mustPreserveRequirements" in rawRecord)) {
+		issues.unshift({
+			path: "requirements",
+			code: "missing_required_key",
+			message: 'Missing "requirements" array or legacy "mustPreserveRequirements" array',
+		});
+	}
+	const itemLengthOverflow = issues.some((i) => i.code === "too_big");
+	const category = hasCompactKey || "mustPreserveRequirements" in rawRecord ? "schema_mismatch" : "unexpected_shape";
+	logInvalidRequirementsDiagnostic(group.groupKey, category, issues, {
+		responseChars: candidate.length,
+		oversized: oversized || itemLengthOverflow,
+	});
+	const issueSummary = issues
+		.slice(0, 3)
+		.map((i) => `${i.path} (${i.code})`)
+		.join(", ");
+	throw new InvalidRequirementsOutputError(
+		`Requirements group ${group.groupKey} failed schema validation${issueSummary ? `: ${issueSummary}` : "."}`,
+		category,
+		issues,
+		oversized || itemLengthOverflow,
+	);
 }
 
 async function extractRequirementsGroupOnce(
@@ -882,6 +1147,7 @@ async function extractRequirementsGroupOnce(
 	totalGroups: number,
 	outline: string,
 	globalHint: string,
+	correctionNote?: string,
 ): Promise<RequirementsGroupArtifact> {
 	const chunkText = ctx.prompt.slice(group.startOffset, group.endOffset);
 	const singleChunk = totalGroups === 1;
@@ -892,25 +1158,25 @@ async function extractRequirementsGroupOnce(
 			? "Analyze the full prompt concisely. Keep each requirement to one clear sentence (<= 220 chars)."
 			: `Analyze ONLY group ${index + 1} of ${totalGroups} (${group.title}). Do NOT duplicate other groups unless explicitly referenced as a cross-group dependency.`,
 		"Capture every functional rule, security control, business rule, backend/data rule, and negative constraint ('never'/'do not').",
+		"Allowed category values ONLY: functional, security, business, backend, ui, constraint.",
 		"If screenshots or mockups are attached, capture their layout, color palette, navigation, and components in visualRequirements.",
-		'Respond ONLY with compact valid JSON: {"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.',
+		'Respond ONLY with valid JSON: {"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.',
 	].join("\n");
 
-	const userText = singleChunk
-		? chunkText
-		: [
-				outline ? `Application section outline (context only): ${outline}` : "",
-				globalHint ? `Previously identified constraints/entities (context only): ${globalHint}` : "",
-				`Target section (${group.title}, group ${index + 1}/${totalGroups}):\n${chunkText}`,
-			]
-				.filter(Boolean)
-				.join("\n\n");
+	const userText = [
+		singleChunk ? "" : outline ? `Application section outline (context only): ${outline}` : "",
+		singleChunk ? "" : globalHint ? `Previously identified constraints/entities (context only): ${globalHint}` : "",
+		singleChunk ? chunkText : `Target section (${group.title}, group ${index + 1}/${totalGroups}):\n${chunkText}`,
+		correctionNote ?? "",
+	]
+		.filter(Boolean)
+		.join("\n\n");
 
 	const { text, truncated } = await callModel(apiKey, {
 		model: PLANNER_MODEL,
 		label: singleChunk ? "analyze_requirements" : `analyze_requirements:${group.groupKey}`,
 		system,
-		user: userContent(userText, index === 0 ? ctx.images : undefined),
+		user: userContent(userText, index === 0 && !correctionNote ? ctx.images : undefined),
 		maxTokens: REQUIREMENTS_GROUP_MAX_TOKENS,
 		timeoutMs: PLAN_TIMEOUT_MS,
 		signal: ctx.signal,
@@ -918,6 +1184,7 @@ async function extractRequirementsGroupOnce(
 		onUsage: ctx.onUsage,
 		onRetryAttempt: ctx.onRetryAttempt,
 		reserveCall: ctx.reserveCall,
+		initialIsRetry: Boolean(correctionNote),
 		onRetry: (info) =>
 			ctx.onActivity?.({
 				kind: "retry",
@@ -929,8 +1196,10 @@ async function extractRequirementsGroupOnce(
 	if (truncated) {
 		throw new AiGenerationError("Requirements analysis ran out of output space.", "truncated");
 	}
-	return parseGroupOrLegacyResponse(text, group);
+	return parseGroupOrLegacyResponse(text, group, chunkText);
 }
+
+const MAX_INVALID_OUTPUT_RECOVERIES_PER_RUN = 4;
 
 export async function extractRequirementsRecord(
 	apiKey: string,
@@ -938,9 +1207,17 @@ export async function extractRequirementsRecord(
 	options: RequirementsExtractionOptions = {},
 ): Promise<RequirementsRecord> {
 	const existingManifest = await options.loadPhase?.<RequirementsManifest>("req_manifest");
-	const manifest: RequirementsManifest = existingManifest ?? {
-		groups: buildInitialRequirementsGroups(ctx.prompt, options.complexity ?? "complex"),
-	};
+	const manifest: RequirementsManifest = existingManifest
+		? {
+				groups: existingManifest.groups,
+				invalidRecoveriesUsed: existingManifest.invalidRecoveriesUsed ?? 0,
+				retriedGroupKeys: existingManifest.retriedGroupKeys ?? [],
+			}
+		: {
+				groups: buildInitialRequirementsGroups(ctx.prompt, options.complexity ?? "complex"),
+				invalidRecoveriesUsed: 0,
+				retriedGroupKeys: [],
+			};
 	if (!existingManifest) {
 		await options.savePhase?.({
 			phaseKey: "req_manifest",
@@ -953,6 +1230,7 @@ export async function extractRequirementsRecord(
 	const outline = extractPromptOutline(ctx.prompt);
 	const completed: Array<{ spec: RequirementChunkSpec; data: RequirementsGroupArtifact }> = [];
 	const priorHints: string[] = [];
+	const retriedInvalidGroups = new Set<string>(manifest.retriedGroupKeys ?? []);
 
 	let idx = 0;
 	while (idx < manifest.groups.length) {
@@ -1050,6 +1328,109 @@ export async function extractRequirementsRecord(
 						message: `Requirements group "${group.title}" exceeded output budget; split into 2 smaller groups (${pair[0].title}, ${pair[1].title}).`,
 					});
 					continue;
+				}
+			}
+
+			if (error instanceof InvalidRequirementsOutputError && !ctx.signal?.aborted) {
+				if (error.oversized) {
+					const pair = splitRequirementChunk(ctx.prompt, group);
+					if (pair) {
+						await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
+						manifest.groups.splice(idx, 1, pair[0], pair[1]);
+						await options.savePhase?.({ phaseKey, phaseOrder: 1, status: "split" });
+						await options.savePhase?.({ phaseKey: "req_manifest", phaseOrder: 0, status: "completed", artifact: manifest });
+						ctx.onActivity?.({
+							kind: "plan",
+							message: `Requirements group "${group.title}" produced an oversized response; split into ${pair[0].title} and ${pair[1].title}.`,
+						});
+						continue;
+					}
+				}
+
+				const usedRecoveries = manifest.invalidRecoveriesUsed ?? 0;
+				if (!retriedInvalidGroups.has(group.groupKey) && usedRecoveries < MAX_INVALID_OUTPUT_RECOVERIES_PER_RUN) {
+					retriedInvalidGroups.add(group.groupKey);
+					manifest.invalidRecoveriesUsed = usedRecoveries + 1;
+					manifest.retriedGroupKeys = [...retriedInvalidGroups];
+					// Persist recovery attempt counter BEFORE dispatching retry so disconnects/resumes enforce the cap of 4.
+					await options.savePhase?.({
+						phaseKey: "req_manifest",
+						phaseOrder: 0,
+						status: "completed",
+						artifact: manifest,
+					});
+					const fieldDetail = error.issues.length
+						? error.issues.map((i) => `${i.path}: ${i.message}`).join("; ")
+						: error.category;
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: 1,
+						maxAttempts: 2,
+						message: `Requirements group ${group.groupKey} returned ${error.category}; requesting structured correction.`,
+					});
+					const correctionNote = [
+						`CORRECTION REQUIRED: Your previous output failed (${error.category}: ${fieldDetail}).`,
+						'Return ONLY one valid JSON object matching the exact schema: {"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.',
+						"Use string arrays only (no nulls/objects inside string arrays) and keep requirements focused on this group.",
+					].join("\n");
+					try {
+						const corrected = await extractRequirementsGroupOnce(
+							apiKey,
+							ctx,
+							group,
+							idx,
+							manifest.groups.length,
+							outline,
+							globalHint,
+							correctionNote,
+						);
+						await options.savePhase?.({
+							phaseKey,
+							phaseOrder: 1,
+							status: "completed",
+							artifact: corrected,
+						});
+						completed.push({ spec: group, data: corrected });
+						if (corrected.globalConstraints.length || corrected.dataEntities.length) {
+							priorHints.push(...corrected.globalConstraints.slice(0, 3), ...corrected.dataEntities.slice(0, 3));
+						}
+						await options.onProgress?.({
+							currentItem: group.title,
+							requestLabel:
+								manifest.groups.length > 1
+									? `Recovered requirements group ${idx + 1}/${manifest.groups.length}: ${group.title}`
+									: "Recovered structured requirements",
+							completedSteps: idx + 1,
+							totalSteps: manifest.groups.length,
+						});
+						idx++;
+						continue;
+					} catch (retryErr) {
+						if (
+							retryErr instanceof AiGenerationError &&
+							(retryErr.reason === "truncated" ||
+								(retryErr instanceof InvalidRequirementsOutputError && retryErr.oversized))
+						) {
+							const pair = splitRequirementChunk(ctx.prompt, group);
+							if (pair) {
+								await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
+								manifest.groups.splice(idx, 1, pair[0], pair[1]);
+								await options.savePhase?.({ phaseKey, phaseOrder: 1, status: "split" });
+								await options.savePhase?.({
+									phaseKey: "req_manifest",
+									phaseOrder: 0,
+									status: "completed",
+									artifact: manifest,
+								});
+								ctx.onActivity?.({
+									kind: "plan",
+									message: `Splitting requirements group "${group.title}" after oversized correction attempt.`,
+								});
+								continue;
+							}
+						}
+						throw retryErr;
+					}
 				}
 			}
 			throw error;
