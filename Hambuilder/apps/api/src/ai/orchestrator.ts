@@ -81,8 +81,10 @@ import {
 	type ArchitecturePlan,
 	type DetailedPlannedFile,
 	type PlannerCallContext,
+	type RequirementsManifest,
 	type RequirementsRecord,
 } from "./planner";
+import { createRecoveryCoordinator, type PersistentRecoveryState } from "./structured-output";
 import type { MetadataLookup } from "../build/dependency-sync";
 import { recordAuditLog, recordUsage } from "../security/audit";
 import {
@@ -709,11 +711,36 @@ async function executeGenerationRun(
 			});
 		};
 
+		const savedRecoveryState = await loadPhaseArtifact<PersistentRecoveryState>("recovery_state");
+		const legacyReqManifest = savedRecoveryState
+			? null
+			: await loadPhaseArtifact<RequirementsManifest>("req_manifest");
+		const recoveryCoordinator = createRecoveryCoordinator(
+			savedRecoveryState ??
+				(legacyReqManifest
+					? {
+							invalidRecoveriesUsed: legacyReqManifest.invalidRecoveriesUsed ?? 0,
+							retriedPhaseKeys: (legacyReqManifest.retriedGroupKeys ?? []).map((k) =>
+								k.includes(":") ? k : `req:${k}`,
+							),
+						}
+					: undefined),
+			async (state) => {
+				await savePhaseArtifact({
+					phaseKey: "recovery_state",
+					phaseOrder: 0,
+					status: "completed",
+					artifact: state,
+				});
+			},
+		);
+
 		let requirements = await loadCompletedPhaseArtifact<RequirementsRecord>(db, bucket, run.id, "requirements");
 		if (!requirements) {
 			emitActivity({ kind: "plan", message: "Analyzing user requirements and preserving constraints." });
 			requirements = await extractRequirementsRecord(input.apiKey, initialCtx, {
 				complexity: run.complexity,
+				recoveryCoordinator,
 				loadPhase: loadPhaseArtifact,
 				savePhase: savePhaseArtifact,
 				onSplit: consumeStageSplitBudget(MAX_REQ_CUMULATIVE_SPLITS),
@@ -768,6 +795,7 @@ async function executeGenerationRun(
 			emitActivity({ kind: "plan", message: "Planning application architecture, shared types, and API contracts." });
 			architecture = await planArchitecture(input.apiKey, plannerCtx, requirements, {
 				complexity: run.complexity,
+				recoveryCoordinator,
 				loadPhase: loadPhaseArtifact,
 				savePhase: savePhaseArtifact,
 				onSplit: consumeStageSplitBudget(MAX_ARCH_CUMULATIVE_SPLITS),
@@ -814,6 +842,7 @@ async function executeGenerationRun(
 					emitActivity({ kind: "plan", message: "Designing backend routes and database migrations." });
 					backendFiles = await planBackendFiles(input.apiKey, plannerCtx, requirements, architecture, {
 						complexity: run.complexity,
+						recoveryCoordinator,
 						loadPhase: loadPhaseArtifact,
 						savePhase: savePhaseArtifact,
 						onSplit: consumeStageSplitBudget(MAX_BACKEND_CUMULATIVE_SPLITS),
@@ -886,6 +915,8 @@ async function executeGenerationRun(
 					backendFiles,
 					group,
 					consumeStageSplitBudget(MAX_PHASE_SPLITS),
+					0,
+					recoveryCoordinator,
 				);
 				await savePhaseCheckpoint(db, bucket, {
 					orgId: run.organizationId,
@@ -1236,7 +1267,10 @@ async function finalizeAndCommit(
 	},
 ): Promise<OrchestratedBuildResult> {
 	const { run, fencingToken, emitStage, emitActivity } = input;
-	const safeDeletePaths = input.deletePaths.filter((p) => !input.protectedPaths.includes(p));
+	const existingSet = new Set(input.existingPaths);
+	const safeDeletePaths = input.deletePaths.filter(
+		(p) => !input.protectedPaths.includes(p) && !(p.startsWith("migrations/") && existingSet.has(p)),
+	);
 	let workingFiles = input.generatedFiles.filter((f) => !input.protectedPaths.includes(f.path));
 
 	await emitStage("validating_dependencies", {

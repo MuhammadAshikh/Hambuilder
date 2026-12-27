@@ -24,6 +24,7 @@ export const MAX_BUILD_WALL_MS = 15 * 60 * 1000;
 
 export const MAX_ATTEMPTS_PER_CALL = 4;
 export const MAX_RETRIES_PER_BUILD = 20;
+export const MAX_INVALID_OUTPUT_RECOVERIES_PER_BUILD = 5;
 export const MAX_PHASE_SPLITS = 6;
 // Reserve split headroom within MAX_PHASE_SPLITS so early stages cannot exhaust downstream recovery.
 export const MAX_REQ_CUMULATIVE_SPLITS = MAX_PHASE_SPLITS - 4;

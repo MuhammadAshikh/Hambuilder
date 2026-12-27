@@ -1616,4 +1616,290 @@ describe("orchestrated phased generation routes", () => {
 		expect(cappedResumeRes.status).toBe(502);
 		expect(postResumeCorrections).toBe(0);
 	});
+
+	it("resumes failed platform-foundation checkpoint without repeating requirements or blueprint, enforces build-wide recovery cap across stages, and keeps logs redacted", async () => {
+		const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("BB287C03 Resume Compatibility");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const aedPrompt = [
+			"# AED Multi-Currency Digital Wallet Platform",
+			...Array.from(
+				{ length: 8 },
+				(_, i) => `## ${i + 1}. Module ${i + 1}\n- Must track AED integer fils cleanly in module ${i + 1}.`,
+			),
+		].join("\n\n");
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const {
+			savePhaseCheckpoint,
+			acquireGenerationLock,
+			releaseGenerationLock,
+			updateGenerationRunState,
+			loadCompletedPhaseArtifact,
+		} = await import("../src/ai/checkpoint-store");
+
+		// 1. Seed a failed run matching production run bb287c03: requirements + arch_blueprint (6 domains) + arch_manifest already completed.
+		const resumeRunId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId: resumeRunId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: aedPrompt, requestedTemplate: "auto" },
+		});
+		const { fencingToken } = await acquireGenerationLock(db, {
+			projectId,
+			runId: resumeRunId,
+			userId: projRow.createdBy,
+		});
+		const aedRequirements = {
+			...sampleRequirements(true),
+			appTitle: "AED Wallet",
+			requirementItems: [
+				{ id: "REQ-001", category: "backend", text: "Enforce AED integer fils ledger." },
+				{ id: "REQ-002", category: "security", text: "Require authenticated user sessions." },
+			],
+		};
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId: resumeRunId,
+			fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: aedRequirements,
+		});
+		const blueprintDomains = [
+			{ domainKey: "platform-foundation", title: "Platform Foundation", layer: "shared", description: "Core auth and ledger", requirementIds: ["REQ-001", "REQ-002"], dependsOn: [], targetPaths: ["src/lib/types.ts"], depth: 0 },
+			{ domainKey: "wallets-core", title: "Wallets Core", layer: "pages", description: "Wallet screens", requirementIds: ["REQ-002"], dependsOn: ["platform-foundation"], targetPaths: ["src/Home.tsx"], depth: 0 },
+		];
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId: resumeRunId,
+			fencingToken,
+			phaseKey: "arch_blueprint",
+			phaseOrder: 2,
+			status: "completed",
+			artifact: {
+				summary: "AED Wallet Platform",
+				designTokens: "Slate dark and emerald",
+				authAndSecurity: { authRequired: true, rules: ["Require session"], secretNames: [] },
+				sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet"], description: "Wallet contract" }],
+				integrationRules: ["Bind D1 params"],
+				unsupportedCapabilities: [],
+				domains: blueprintDomains,
+			},
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId: resumeRunId,
+			fencingToken,
+			phaseKey: "arch_manifest",
+			phaseOrder: 2,
+			status: "completed",
+			artifact: { domains: blueprintDomains },
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: resumeRunId,
+			fencingToken,
+			status: "failed",
+			currentStage: "failed",
+			failureReason: "invalid_output",
+			failedPhase: "architecture",
+			errorMessage: "AI returned an unexpected architecture domain (platform-foundation). Try again.",
+		});
+		await releaseGenerationLock(db, { projectId, runId: resumeRunId, fencingToken });
+
+		const labelsCalled: string[] = [];
+		let walletsCoreInvalidOnce = true;
+		let backendInvalidOnce = true;
+		let filePlanInvalidOnce = true;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: unknown }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = String(body.messages[0]?.content ?? "");
+				if (sys.includes("requirements analyst")) labelsCalled.push("requirements");
+				if (sys.includes("partition the app")) labelsCalled.push("arch_blueprint");
+
+				if (user.includes('"domainKey":"platform-foundation"')) {
+					labelsCalled.push("platform-foundation");
+					// Returns valid JSON with structured request/response shapes, lowercase method, column object, and "foundation" layer -> zero retries needed!
+					return aiJsonResponse({
+						dataModel: [
+							{
+								table: "wallets",
+								columns: [{ name: "id", type: "TEXT", constraints: "PRIMARY KEY" }, "balance_fils INTEGER"],
+								relations: [],
+							},
+						],
+						apiContracts: [
+							{
+								method: "post",
+								path: "/api/wallets",
+								authRequired: null,
+								summary: "Create wallet",
+								requestShape: { currency: "AED" },
+								responseShape: { id: "string", balanceFils: "number" },
+							},
+						],
+						moduleGroups: [
+							{ groupKey: "shared-core", layer: "foundation", description: null, targetPaths: ["src/lib/types.ts"], requirementIds: ["REQ-001"] },
+						],
+					});
+				}
+				if (user.includes('"domainKey":"wallets-core"')) {
+					labelsCalled.push("wallets-core");
+					if (walletsCoreInvalidOnce && !user.includes("CORRECTION REQUIRED")) {
+						walletsCoreInvalidOnce = false;
+						return aiJsonResponse('{"dataModel":[],"apiContracts":[{broken');
+					}
+					return aiJsonResponse({
+						dataModel: [],
+						apiContracts: [],
+						moduleGroups: [{ groupKey: "ui", layer: "pages", description: "UI", targetPaths: ["src/Home.tsx"], requirementIds: ["REQ-002"] }],
+					});
+				}
+				if (sys.includes("backend architect")) {
+					labelsCalled.push("backend");
+					if (backendInvalidOnce && !user.includes("CORRECTION REQUIRED")) {
+						backendInvalidOnce = false;
+						return Response.json({
+							content: [{ type: "thinking", text: undefined }],
+							stop_reason: "end_turn",
+							usage: { input_tokens: 200, output_tokens: 40 },
+						});
+					}
+					return aiJsonResponse({ files: [] });
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					labelsCalled.push("files");
+					if (filePlanInvalidOnce && !user.includes("CORRECTION REQUIRED")) {
+						filePlanInvalidOnce = false;
+						return aiJsonResponse({ missingFilesKey: [] });
+					}
+					if (user.includes("Module group: shared-core")) {
+						return aiJsonResponse({
+							files: [{ path: "src/lib/types.ts", action: "create", purpose: "Types", interface: "export interface Wallet { id: string; }", imports: [] }],
+						});
+					}
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home", imports: ["./lib/types"] }],
+					});
+				}
+				if (user.includes("src/lib/types.ts")) {
+					return aiJsonResponse("export interface Wallet { id: string; balanceFils: number; }\n");
+				}
+				return aiJsonResponse('import type { Wallet } from "./lib/types";\nexport function Home({ onSignOut }: { onSignOut: () => void }) { const w: Wallet | null = null; return <main>{w?.id ?? "AED"}<button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${resumeRunId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(sseText).toContain('"revisionNumber":1');
+
+		// Completed 8 req groups + arch_blueprint must NOT be repeated!
+		expect(labelsCalled).not.toContain("requirements");
+		expect(labelsCalled).not.toContain("arch_blueprint");
+		expect(labelsCalled.filter((l) => l === "platform-foundation")).toHaveLength(1);
+		expect(labelsCalled.filter((l) => l === "wallets-core")).toHaveLength(2);
+
+		// Shared recovery_state persisted across architecture, backend, and file stages.
+		const savedRecovery = await loadCompletedPhaseArtifact<{ invalidRecoveriesUsed: number; retriedPhaseKeys: string[] }>(
+			db,
+			env.STORAGE,
+			resumeRunId,
+			"recovery_state",
+		);
+		expect(savedRecovery).toEqual({
+			invalidRecoveriesUsed: 3,
+			retriedPhaseKeys: ["arch:wallets-core", "backend:core", "files:shared-core"],
+		});
+
+		// 2. Enforce global build recovery cap (MAX_INVALID_OUTPUT_RECOVERIES_PER_BUILD = 5) across stages & resume + redact sensitive prompt strings in logs.
+		errorSpy.mockClear();
+		infoSpy.mockClear();
+		const capProj = await createUserProject("Global Recovery Cap 5");
+		const [capProjRow] = await db.select().from(project).where(eq(project.id, capProj.projectId));
+		const secretPrompt = "Build AED escrow vault with SENSITIVE_AED_MARKER_DO_NOT_LOG policy.";
+		const exhaustedRunId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId: exhaustedRunId,
+			orgId: capProjRow.organizationId,
+			projectId: capProj.projectId,
+			userId: capProjRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: secretPrompt, requestedTemplate: "auto" },
+		});
+		const lock2 = await acquireGenerationLock(db, { projectId: capProj.projectId, runId: exhaustedRunId, userId: capProjRow.createdBy });
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: capProjRow.organizationId,
+			projectId: capProj.projectId,
+			runId: exhaustedRunId,
+			fencingToken: lock2.fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: aedRequirements,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: capProjRow.organizationId,
+			projectId: capProj.projectId,
+			runId: exhaustedRunId,
+			fencingToken: lock2.fencingToken,
+			phaseKey: "recovery_state",
+			phaseOrder: 0,
+			status: "completed",
+			artifact: { invalidRecoveriesUsed: 5, retriedPhaseKeys: ["req:g0", "arch:d1", "arch:d2", "backend:core", "files:ui"] },
+		});
+		await releaseGenerationLock(db, { projectId: capProj.projectId, runId: exhaustedRunId, fencingToken: lock2.fencingToken });
+
+		let correctionDispatches = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: unknown }> };
+				if (String(body.messages[0]?.content ?? "").includes("CORRECTION REQUIRED")) {
+					correctionDispatches++;
+				}
+				return aiJsonResponse({ unexpectedPayload: "RAW_SECRET_RESPONSE_NEVER_LOGGED" });
+			}),
+		);
+
+		const exhaustedRes = await app.request(
+			`${API_ORIGIN}/api/projects/${capProj.projectId}/generations/${exhaustedRunId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: capProj.cookie } },
+			aiEnv,
+		);
+		expect(exhaustedRes.status).toBe(502);
+		expect(correctionDispatches).toBe(0);
+
+		const allErrorLogs = errorSpy.mock.calls.flat().join("\n");
+		expect(allErrorLogs).toContain("ai_phase_invalid_output");
+		expect(allErrorLogs).not.toContain("SENSITIVE_AED_MARKER_DO_NOT_LOG");
+		expect(allErrorLogs).not.toContain("RAW_SECRET_RESPONSE_NEVER_LOGGED");
+	});
 });

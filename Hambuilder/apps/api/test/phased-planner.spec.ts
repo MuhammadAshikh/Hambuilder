@@ -1014,4 +1014,441 @@ describe("phased planner", () => {
 			message: expect.stringContaining("requirements"),
 		});
 	});
+
+	it("normalizes valid platform-foundation architecture shapes losslessly with zero retries, and rejects explicit null arrays", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "AED wallet with platform foundation",
+			mustPreserveRequirements: [
+				"[REQ-001] (backend) Enforce integer fils wallet ledger.",
+				"[REQ-002] (security) Protect API routes with requireUser.",
+			],
+			requirementItems: [
+				{ id: "REQ-001", category: "backend", text: "Enforce integer fils wallet ledger." },
+				{ id: "REQ-002", category: "security", text: "Protect API routes with requireUser." },
+			],
+			userRoles: ["user", "admin"],
+			dataEntities: ["wallets"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: ["Never bypass auth"],
+			globalConstraints: ["Never bypass auth"],
+		};
+
+		let callCount = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				callCount++;
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+				expect(user).not.toContain("CORRECTION REQUIRED");
+				if (body.system[0]?.text.includes("partition the app")) {
+					return modelJson({
+						summary: "AED Wallet Foundation",
+						designTokens: { primary: "#03022E", accent: "#04CBE0" },
+						authAndSecurity: { authRequired: true, rules: ["Enforce requireUser"], secretNames: [] },
+						sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet"], description: null }],
+						integrationRules: ["Bind all SQL params"],
+						domains: [
+							{
+								domainKey: "platform-foundation",
+								title: "Platform Foundation",
+								layer: "foundation",
+								description: null,
+								requirementIds: ["REQ-001", "REQ-002"],
+								dependsOn: [],
+								targetPaths: ["src/lib/types.ts", "src/Home.tsx"],
+							},
+						],
+					});
+				}
+				return modelJson({
+					dataModel: [
+						{
+							table: "wallets",
+							columns: [
+								{ name: "id", type: "TEXT", constraints: "PRIMARY KEY" },
+								"balance_fils INTEGER NOT NULL DEFAULT 0",
+							],
+							relations: [],
+						},
+					],
+					apiContracts: [
+						{
+							method: "get",
+							path: "/api/wallets",
+							authRequired: null,
+							summary: "List wallets",
+							requestShape: null,
+							responseShape: { wallets: "Wallet[]" },
+						},
+						{
+							method: "post",
+							path: "/api/wallets/transfer",
+							authRequired: true,
+							summary: "Create transfer",
+							requestShape: { toId: "string", amountFils: "number" },
+							responseShape: { txId: "string" },
+						},
+					],
+					moduleGroups: [
+						{
+							groupKey: "foundation-core",
+							layer: "backend",
+							description: null,
+							targetPaths: ["src/lib/types.ts", "src/Home.tsx"],
+							requirementIds: ["REQ-001", "REQ-002"],
+						},
+					],
+				});
+			}),
+		);
+
+		const plan = await planArchitecture(API_KEY, makeCtx(), reqs, { complexity: "complex" });
+		// Lossless normalization must pass with zero extra correction calls.
+		expect(callCount).toBe(2);
+		expect(plan.dataModel[0].columns[0]).toBe("id TEXT PRIMARY KEY");
+		expect(plan.apiContracts[0].method).toBe("GET");
+		expect(plan.apiContracts[0].authRequired).toBe(true);
+		expect(plan.apiContracts[0].requestShape).toBeUndefined();
+		expect(plan.apiContracts[0].responseShape).toContain("Wallet[]");
+		expect(plan.apiContracts[1].method).toBe("POST");
+		expect(plan.apiContracts[1].requestShape).toContain("amountFils");
+		expect(plan.moduleGroups[0].layer).toBe("shared");
+
+		// Strict schema validation remains intact: explicit null arrays are rejected instead of silently omitted.
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				if (body.system[0]?.text.includes("partition the app")) {
+					return modelJson({
+						summary: "Strict check",
+						domains: [
+							{
+								domainKey: "platform-foundation",
+								title: "Platform Foundation",
+								layer: "shared",
+								requirementIds: ["REQ-001"],
+								targetPaths: ["src/lib/types.ts"],
+							},
+						],
+					});
+				}
+				return modelJson({
+					dataModel: [],
+					apiContracts: null,
+					moduleGroups: [{ groupKey: "g", layer: "ui", targetPaths: ["src/Home.tsx"] }],
+				});
+			}),
+		);
+
+		await expect(planArchitecture(API_KEY, makeCtx(), reqs, { complexity: "complex" })).rejects.toMatchObject({
+			reason: "invalid_output",
+			message: expect.stringContaining("apiContracts"),
+		});
+	});
+
+	it("recovers architecture, backend, and file groups from malformed outputs within shared budgets, splits oversized domains, and scopes file-group context", async () => {
+		const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Treasury",
+			summary: "Treasury ledger and approvals",
+			mustPreserveRequirements: [
+				"[REQ-001] (backend) Store immutable ledger entries in fils.",
+				"[REQ-002] (ui) Render maker-checker approval queue screen.",
+			],
+			requirementItems: [
+				{ id: "REQ-001", category: "backend", text: "Store immutable ledger entries in fils." },
+				{ id: "REQ-002", category: "ui", text: "Render maker-checker approval queue screen." },
+			],
+			userRoles: ["maker", "checker"],
+			dataEntities: ["ledger_entries"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: ["REQ-CONSTRAINT: Never skip dual approval."],
+			globalConstraints: ["REQ-CONSTRAINT: Never skip dual approval."],
+		};
+
+		let blueprintCalls = 0;
+		const splits: string[] = [];
+		const { createRecoveryCoordinator } = await import("../src/ai/structured-output");
+		const coordinator = createRecoveryCoordinator();
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+
+				if (sys.includes("partition the app")) {
+					blueprintCalls++;
+					if (blueprintCalls === 1) {
+						return Response.json({
+							content: [{ type: "text", text: '{"summary":"AED","domains":[{' }],
+							stop_reason: "end_turn",
+							usage: { input_tokens: 200, output_tokens: 50 },
+						});
+					}
+					return modelJson({
+						summary: "AED Treasury",
+						authAndSecurity: { authRequired: true, rules: ["Maker-checker required"], secretNames: [] },
+						domains: [
+							{
+								domainKey: "ledger-ops",
+								title: "Ledger Operations",
+								layer: "shared",
+								requirementIds: ["REQ-001", "REQ-002"],
+								targetPaths: ["src/lib/types.ts", "src/pages/Approvals.tsx"],
+							},
+						],
+					});
+				}
+				if (user.includes('"domainKey":"ledger-ops"')) {
+					// Return an oversized (>16 moduleGroups) response so schema `too_big` marks it oversized, skips retry, and splits domain adaptively.
+					return modelJson({
+						dataModel: [],
+						apiContracts: [],
+						moduleGroups: Array.from({ length: 18 }, (_, i) => ({
+							groupKey: `m_${i}`,
+							layer: "ui",
+							targetPaths: [`src/components/M${i}.tsx`],
+						})),
+					});
+				}
+				if (user.includes('"domainKey":"ledger-ops_a"')) {
+					if (!user.includes("CORRECTION REQUIRED")) {
+						return Response.json({
+							content: [{ type: "thinking", text: undefined }],
+							stop_reason: "end_turn",
+							usage: { input_tokens: 120, output_tokens: 40 },
+						});
+					}
+					return modelJson({
+						dataModel: [{ table: "ledger_entries", columns: ["id TEXT PRIMARY KEY", "amount_fils INTEGER"], relations: [] }],
+						apiContracts: [{ method: "POST", path: "/api/ledger", authRequired: true, summary: "Post entry" }],
+						moduleGroups: [
+							{
+								groupKey: "shared-types",
+								layer: "shared",
+								description: "Shared types",
+								targetPaths: ["src/lib/types.ts"],
+								requirementIds: ["REQ-001"],
+							},
+						],
+					});
+				}
+				return modelJson({
+					dataModel: [],
+					apiContracts: [],
+					moduleGroups: [
+						{
+							groupKey: "approvals-ui",
+							layer: "pages",
+							description: "Approval queue",
+							targetPaths: ["src/pages/Approvals.tsx"],
+							requirementIds: ["REQ-002"],
+						},
+					],
+				});
+			}),
+		);
+
+		const arch = await planArchitecture(API_KEY, makeCtx(), reqs, {
+			complexity: "complex",
+			recoveryCoordinator: coordinator,
+			onSplit: async (fromKey) => {
+				splits.push(fromKey);
+			},
+		});
+		expect(blueprintCalls).toBe(2);
+		expect(splits).toContain("ledger-ops");
+		expect(arch.moduleGroups.some((g) => g.groupKey === "approvals-ui")).toBe(true);
+		// Shared coordinator recorded arch_blueprint + arch:ledger-ops_a = 2 recoveries.
+		expect(coordinator.getState().invalidRecoveriesUsed).toBe(2);
+
+		// Backend recovery + action normalization ("update" -> "edit")
+		let backendAttempt = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				backendAttempt++;
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+				if (backendAttempt === 1 && !user.includes("CORRECTION REQUIRED")) {
+					return modelJson({ files: "unexpected-string" });
+				}
+				return modelJson({
+					files: [
+						{ path: "migrations/0003_ledger.sql", action: "add", purpose: "Ledger table", interface: "ledger_entries", imports: [] },
+						{ path: "src/server/routes.ts", action: "update", purpose: "Routes", interface: "app", imports: [] },
+					],
+				});
+			}),
+		);
+		const backendFiles = await planBackendFiles(API_KEY, makeCtx(), reqs, arch, {
+			complexity: "simple",
+			recoveryCoordinator: coordinator,
+		});
+		expect(backendFiles.find((f) => f.path === "migrations/0003_ledger.sql")?.action).toBe("create");
+		expect(backendFiles.find((f) => f.path === "src/server/routes.ts")?.action).toBe("edit");
+		expect(coordinator.getState().invalidRecoveriesUsed).toBe(3);
+
+		// File group recovery + scoped requirementIds verification (REQ-001 omitted when group targets only REQ-002).
+		let filePromptCaptured = "";
+		let fileAttempt = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				fileAttempt++;
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+				if (fileAttempt === 1) {
+					filePromptCaptured = user;
+					return modelJson({ wrongKey: [] });
+				}
+				return modelJson({
+					files: [{ path: "src/pages/Approvals.tsx", action: "create", purpose: "Queue page", interface: "Approvals", imports: [] }],
+				});
+			}),
+		);
+		const uiFiles = await planFileGroupAdaptive(
+			API_KEY,
+			makeCtx(),
+			reqs,
+			arch,
+			backendFiles,
+			arch.moduleGroups.find((g) => g.groupKey === "approvals-ui")!,
+			undefined,
+			0,
+			coordinator,
+		);
+		expect(uiFiles).toHaveLength(1);
+		expect(filePromptCaptured).toContain("REQ-002");
+		expect(filePromptCaptured).toContain("Maker-checker required");
+		expect(filePromptCaptured).toContain("REQ-CONSTRAINT: Never skip dual approval.");
+		expect(filePromptCaptured).not.toContain("REQ-001");
+		expect(coordinator.getState().invalidRecoveriesUsed).toBe(4);
+		expect(errSpy).toHaveBeenCalled();
+	});
+
+	it("blocks remove/delete aliases on protected files and existing migrations, preserves authRequired and global constraints beyond 20", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const existingPaths = ["migrations/0001_init.sql", "src/worker.ts", "src/server/auth.ts", "src/server/routes.ts", "src/Home.tsx"];
+		const protectedPaths = ["src/worker.ts", "src/server/auth.ts"];
+		const ctx = makeCtx({ existingPaths, protectedPaths });
+
+		// 1. validateArchitecturePlanConsistency preserves requirements.authRequired even if blueprint omitted/nullified it,
+		// and allows intentional explicit public routes (e.g. GET /api/health with authRequired: false).
+		const reqs: RequirementsRecord = {
+			appTitle: "Secured Wallet",
+			summary: "Authenticated wallet with 25 global constraints",
+			mustPreserveRequirements: [
+				"[REQ-001] (backend) Ledger storage",
+				"[REQ-002] (security) Enforce MFA on admin payouts",
+				"[REQ-003] (ui) Dashboard screen",
+			],
+			requirementItems: [
+				{ id: "REQ-001", category: "backend", text: "Ledger storage" },
+				{ id: "REQ-002", category: "security", text: "Enforce MFA on admin payouts" },
+				{ id: "REQ-003", category: "ui", text: "Dashboard screen" },
+			],
+			userRoles: ["user"],
+			dataEntities: ["wallets"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: Array.from({ length: 24 }, (_, i) => `Global constraint #${i + 1}: Never trust client amount`),
+			globalConstraints: Array.from({ length: 24 }, (_, i) => `Global constraint #${i + 1}: Never trust client amount`),
+		};
+
+		const consistentArch = validateArchitecturePlanConsistency(
+			{
+				summary: "Secured Wallet",
+				designTokens: "",
+				dataModel: [],
+				apiContracts: [
+					{ method: "GET", path: "/api/health", authRequired: false, summary: "Public health check" },
+					{ method: "GET", path: "/api/wallets", authRequired: true, summary: "Private wallets" },
+				],
+				authAndSecurity: { authRequired: false, rules: ["Require user on protected routes"], secretNames: [] },
+				sharedTypes: [],
+				integrationRules: ["Bind all SQL parameters"],
+				unsupportedCapabilities: [
+					{ capability: "Live bank settlement", reason: "No clearing rail", workaround: "Use internal ledger" },
+				],
+				moduleGroups: [
+					{ groupKey: "backend-core", layer: "shared", description: "Backend", targetPaths: ["src/lib/types.ts"], requirementIds: ["REQ-001"] },
+					{ groupKey: "ui", layer: "pages", description: "UI", targetPaths: ["src/Home.tsx"], requirementIds: ["REQ-003"] },
+				],
+			},
+			reqs,
+		);
+		expect(consistentArch.authAndSecurity.authRequired).toBe(true);
+		expect(consistentArch.apiContracts.find((r) => r.path === "/api/health")?.authRequired).toBe(false);
+
+		// 2. Backend planning with "remove" and "delete" actions targeting existing migrations or protected files must filter them safely.
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				modelJson({
+					files: [
+						{ path: "migrations/0001_init.sql", action: "remove", purpose: "Attempt delete migration", interface: "", imports: [] },
+						{ path: "src/server/auth.ts", action: "delete", purpose: "Attempt delete protected auth", interface: "", imports: [] },
+						{ path: "src/server/routes.ts", action: "edit", purpose: "Safe routes edit", interface: "routes", imports: [] },
+					],
+				}),
+			),
+		);
+		const safeBackend = await planBackendFiles(API_KEY, ctx, reqs, consistentArch, { complexity: "simple" });
+		expect(safeBackend.some((f) => f.path === "migrations/0001_init.sql")).toBe(false);
+		expect(safeBackend.some((f) => f.path === "src/server/auth.ts")).toBe(false);
+		expect(safeBackend.some((f) => f.path === "src/server/routes.ts")).toBe(true);
+
+		// validateAndOrderPlan also strips delete attempts on existing migrations & protected paths.
+		const ordered = validateAndOrderPlan({
+			summary: consistentArch.summary,
+			files: [
+				{ path: "migrations/0001_init.sql", action: "delete", purpose: "bad", interface: "", imports: [] },
+				{ path: "src/worker.ts", action: "delete", purpose: "bad", interface: "", imports: [] },
+				{ path: "src/Home.tsx", action: "edit", purpose: "good", interface: "Home", imports: [] },
+			],
+			existingPaths,
+			protectedPaths,
+		});
+		expect(ordered.files.map((f) => f.path)).toEqual(["src/Home.tsx"]);
+
+		// 3. Scoped file planning keeps all 24 globalConstraints, authAndSecurity, integrationRules, unsupportedCapabilities, and cross-cutting security REQ-002.
+		let capturedUiPrompt = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				capturedUiPrompt = body.messages[0]?.content ?? "";
+				return modelJson({
+					files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+				});
+			}),
+		);
+		await planFileGroupAdaptive(
+			API_KEY,
+			ctx,
+			reqs,
+			consistentArch,
+			safeBackend,
+			consistentArch.moduleGroups.find((g) => g.groupKey === "ui")!,
+		);
+		expect(capturedUiPrompt).toContain("REQ-003");
+		expect(capturedUiPrompt).toContain("REQ-002");
+		expect(capturedUiPrompt).not.toContain("REQ-001");
+		expect(capturedUiPrompt).toContain("Global constraint #24");
+		expect(capturedUiPrompt).toContain("Bind all SQL parameters");
+		expect(capturedUiPrompt).toContain("Live bank settlement");
+		expect(capturedUiPrompt).toContain('"authRequired":true');
+	});
 });

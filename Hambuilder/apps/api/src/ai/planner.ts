@@ -18,6 +18,7 @@ import {
 	MAX_FILES_PER_BUILD,
 	MAX_FILES_PER_PLAN_PHASE,
 	MAX_FILES_PER_PROJECT,
+	MAX_INVALID_OUTPUT_RECOVERIES_PER_BUILD,
 	MAX_REQ_SPLIT_DEPTH,
 	MAX_REQUIREMENTS_GROUP_CHARS,
 	MAX_REQUIREMENTS_INITIAL_GROUPS,
@@ -30,6 +31,17 @@ import {
 	PLAN_TIMEOUT_MS,
 	REQUIREMENTS_GROUP_MAX_TOKENS,
 } from "./limits";
+import {
+	createRecoveryCoordinator,
+	executeWithStructuredRecovery,
+	extractJsonObjectCandidate,
+	formatZodIssues,
+	logStructuredInvalidOutput,
+	parseStructuredJsonObject,
+	StructuredOutputValidationError,
+	type PersistentRecoveryState,
+	type RecoveryBudgetCoordinator,
+} from "./structured-output";
 import type { GenerationComplexity } from "./checkpoint-store";
 import { RESERVED_TABLE_NAMES, type StarterTemplateId } from "../templates/registry";
 
@@ -144,7 +156,8 @@ const CATEGORY_ALIASES: Record<string, { category: RequirementCategory; preserve
 };
 
 const normalizedRequirementCategoryInputSchema = z
-	.union([z.string(), z.undefined()])
+	.string()
+	.optional()
 	.transform((val, ctx): { category: RequirementCategory; subcategory?: string } => {
 		if (val === undefined) return { category: "functional" };
 		const trimmed = val.trim();
@@ -250,6 +263,7 @@ export type RequirementsManifest = {
 
 export type PhasedStageOptions = {
 	complexity?: GenerationComplexity;
+	recoveryCoordinator?: RecoveryBudgetCoordinator;
 	loadPhase?: <T>(phaseKey: string) => Promise<T | null>;
 	savePhase?: (input: {
 		phaseKey: string;
@@ -269,70 +283,215 @@ export type PhasedStageOptions = {
 export type RequirementsExtractionOptions = PhasedStageOptions;
 
 export const unsupportedCapabilitySchema = z.object({
-	capability: z.string().trim().min(1).max(160),
-	reason: z.string().trim().min(1).max(400),
-	workaround: z.string().trim().max(300).optional(),
+	capability: z.string().trim().min(1).max(200),
+	reason: z.string().trim().min(1).max(500),
+	workaround: z
+		.string()
+		.trim()
+		.min(1)
+		.max(400)
+		.nullish()
+		.transform((v) => v ?? undefined),
 });
 
 export type UnsupportedCapability = z.infer<typeof unsupportedCapabilitySchema>;
 
+const LAYER_ALIASES: Record<string, "shared" | "ui" | "pages" | "entry"> = {
+	shared: "shared",
+	core: "shared",
+	backend: "shared",
+	server: "shared",
+	api: "shared",
+	database: "shared",
+	db: "shared",
+	data: "shared",
+	types: "shared",
+	lib: "shared",
+	hooks: "shared",
+	auth: "shared",
+	security: "shared",
+	foundation: "shared",
+	platform: "shared",
+	infra: "shared",
+	infrastructure: "shared",
+	migration: "shared",
+	migrations: "shared",
+	integration: "shared",
+	integrations: "shared",
+	ui: "ui",
+	component: "ui",
+	components: "ui",
+	frontend: "ui",
+	layout: "ui",
+	view: "ui",
+	views: "ui",
+	pages: "pages",
+	page: "pages",
+	screen: "pages",
+	screens: "pages",
+	route: "pages",
+	routes: "pages",
+	workflow: "pages",
+	workflows: "pages",
+	feature: "pages",
+	domain: "pages",
+	module: "pages",
+	dashboard: "pages",
+	admin: "pages",
+	reporting: "pages",
+	analytics: "pages",
+	entry: "entry",
+	app: "entry",
+	main: "entry",
+	root: "entry",
+};
+
+const normalizedLayerSchema = z
+	.string()
+	.nullish()
+	.transform((val, ctx): "shared" | "ui" | "pages" | "entry" => {
+		if (val === undefined || val === null) return "ui";
+		const key = val.trim().toLowerCase().replace(/[\s-]+/g, "_");
+		const mapped = LAYER_ALIASES[key];
+		if (mapped) return mapped;
+		ctx.addIssue({ code: "custom", message: "Unsupported layer value; use shared|ui|pages|entry." });
+		return z.NEVER;
+	});
+
+const normalizedHttpMethodSchema = z
+	.string()
+	.trim()
+	.transform((val, ctx): "GET" | "POST" | "PATCH" | "PUT" | "DELETE" => {
+		const upper = val.toUpperCase();
+		if (upper === "GET" || upper === "POST" || upper === "PATCH" || upper === "PUT" || upper === "DELETE") {
+			return upper;
+		}
+		ctx.addIssue({ code: "custom", message: "Unsupported HTTP method; use GET|POST|PATCH|PUT|DELETE." });
+		return z.NEVER;
+	});
+
+// Losslessly normalizes string, structured JSON object, array, or null into compact string or undefined.
+const normalizedShapeTextSchema = (maxLen: number) =>
+	z
+		.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
+		.nullish()
+		.transform((val, ctx): string | undefined => {
+			if (val === null || val === undefined) return undefined;
+			const str = typeof val === "string" ? val.trim() : JSON.stringify(val);
+			if (!str) return undefined;
+			if (str.length > maxLen) {
+				ctx.addIssue({ code: "too_big", maximum: maxLen, origin: "string", inclusive: true, message: `Shape exceeds ${maxLen} characters.` });
+				return z.NEVER;
+			}
+			return str;
+		});
+
+const normalizedColumnSpecSchema = z
+	.union([z.string(), z.record(z.string(), z.unknown())])
+	.transform((val, ctx): string => {
+		if (typeof val === "string") {
+			const trimmed = val.trim();
+			if (!trimmed || trimmed.length > 240) {
+				ctx.addIssue({ code: trimmed ? "too_big" : "too_small", maximum: 240, minimum: 1, origin: "string", inclusive: true, message: "Column spec invalid length." });
+				return z.NEVER;
+			}
+			return trimmed;
+		}
+		const name = typeof val.name === "string" ? val.name.trim() : "";
+		const type = typeof val.type === "string" ? val.type.trim() : "";
+		if (!name) {
+			ctx.addIssue({ code: "custom", message: "Column object missing name." });
+			return z.NEVER;
+		}
+		const rest = [type, typeof val.constraints === "string" ? val.constraints.trim() : ""].filter(Boolean).join(" ");
+		return (rest ? `${name} ${rest}` : name).slice(0, 240);
+	});
+
+const ACTION_ALIASES: Record<string, "create" | "edit" | "delete"> = {
+	create: "create",
+	add: "create",
+	new: "create",
+	edit: "edit",
+	update: "edit",
+	modify: "edit",
+	patch: "edit",
+	delete: "delete",
+	remove: "delete",
+};
+
+const normalizedFileActionSchema = z.string().trim().transform((val, ctx): "create" | "edit" | "delete" => {
+	const mapped = ACTION_ALIASES[val.toLowerCase()];
+	if (mapped) return mapped;
+	ctx.addIssue({ code: "custom", message: "Unsupported action; use create|edit|delete." });
+	return z.NEVER;
+});
+
 export const architecturePlanSchema = z.object({
 	summary: z.string().trim().min(1).max(MAX_SUMMARY_CHARS),
-	designTokens: z.string().trim().max(1500).default(""),
+	designTokens: z
+		.string()
+		.trim()
+		.max(2000)
+		.nullish()
+		.transform((v) => v ?? ""),
 	dataModel: z
 		.array(
 			z.object({
 				table: z.string().trim().min(1).max(120),
-				columns: z.array(z.string().trim().min(1).max(120)).max(40),
-				relations: z.array(z.string().trim().min(1).max(200)).max(20).default([]),
+				columns: z.array(normalizedColumnSpecSchema).min(1).max(60),
+				relations: z.array(z.union([z.string().trim().min(1).max(300), z.record(z.string(), z.unknown()).transform((r) => JSON.stringify(r))])).max(30).optional().default([]),
 			}),
 		)
 		.max(40)
+		.optional()
 		.default([]),
 	apiContracts: z
 		.array(
 			z.object({
-				method: z.enum(["GET", "POST", "PATCH", "PUT", "DELETE"]),
-				path: z.string().trim().min(1).max(200),
-				authRequired: z.boolean().default(true),
-				summary: z.string().trim().max(300).default(""),
-				requestShape: z.string().trim().max(500).optional(),
-				responseShape: z.string().trim().max(500).optional(),
+				method: normalizedHttpMethodSchema,
+				path: z.string().trim().min(1).max(240),
+				authRequired: z.boolean().nullish().transform((b) => b ?? true),
+				summary: z.string().trim().max(800).nullish().transform((v) => v ?? ""),
+				requestShape: normalizedShapeTextSchema(1600),
+				responseShape: normalizedShapeTextSchema(1600),
 			}),
 		)
 		.max(80)
+		.optional()
 		.default([]),
 	authAndSecurity: z
 		.object({
-			authRequired: z.boolean().default(false),
-			rules: z.array(z.string().trim().max(300)).max(30).default([]),
-			secretNames: z.array(z.string().trim().max(120)).max(25).default([]),
+			authRequired: z.boolean().nullish().transform((b) => b ?? false),
+			rules: strictStringListSchema(400, 35),
+			secretNames: strictStringListSchema(160, 25),
 		})
+		.optional()
 		.default({ authRequired: false, rules: [], secretNames: [] }),
 	sharedTypes: z
 		.array(
 			z.object({
 				path: z.string().trim().min(1).max(1024),
-				exports: z.array(z.string().trim().max(120)).max(30).default([]),
-				description: z.string().trim().max(400).default(""),
+				exports: strictStringListSchema(160, 40),
+				description: z.string().trim().max(600).nullish().transform((v) => v ?? ""),
 			}),
 		)
-		.max(20)
+		.max(25)
+		.optional()
 		.default([]),
 	moduleGroups: z
 		.array(
 			z.object({
 				groupKey: z.string().trim().min(1).max(80),
-				layer: z.enum(["shared", "ui", "pages", "entry"]).default("ui"),
-				description: z.string().trim().max(600).default(""),
-				targetPaths: z.array(z.string().trim().min(1).max(1024)).max(40).default([]),
-				dependsOn: z.array(z.string().trim().min(1).max(80)).max(12).optional(),
-				requirementIds: z.array(z.string().trim().min(1).max(24)).max(40).optional(),
+				layer: normalizedLayerSchema,
+				description: z.string().trim().max(1200).nullish().transform((v) => v ?? ""),
+				targetPaths: strictStringListSchema(1024, 40),
+				dependsOn: strictStringListSchema(80, 15).optional(),
+				requirementIds: strictStringListSchema(24, 60).optional(),
 			}),
 		)
 		.min(1)
 		.max(16),
-	integrationRules: z.array(z.string().trim().max(300)).max(30).optional(),
+	integrationRules: strictStringListSchema(400, 35).optional(),
 	unsupportedCapabilities: z.array(unsupportedCapabilitySchema).max(20).optional(),
 });
 
@@ -340,15 +499,15 @@ export type ArchitecturePlan = z.infer<typeof architecturePlanSchema>;
 export type ModuleGroup = ArchitecturePlan["moduleGroups"][number];
 
 const detailedPlannedFileSchema = z.object({
-	path: z.string().min(1).max(1024),
-	action: z.enum(["create", "edit", "delete"]),
-	purpose: z.string().default("").transform((t) => t.slice(0, 600)),
-	interface: z.string().default("").transform((t) => t.slice(0, 2000)),
-	imports: z.array(z.string().min(1).max(1024)).max(40).default([]),
+	path: z.string().trim().min(1).max(1024),
+	action: normalizedFileActionSchema,
+	purpose: z.string().trim().max(1200).nullish().transform((t) => t ?? ""),
+	interface: normalizedShapeTextSchema(4000).transform((t) => t ?? ""),
+	imports: strictStringListSchema(1024, 60),
 });
 
 const phaseFilePlanSchema = z.object({
-	summary: z.string().trim().max(MAX_SUMMARY_CHARS).optional(),
+	summary: z.string().trim().max(MAX_SUMMARY_CHARS).nullish().transform((v) => v ?? undefined),
 	files: z.array(detailedPlannedFileSchema).max(MAX_FILES_PER_BUILD),
 });
 
@@ -406,34 +565,6 @@ export function classifyPromptComplexity(input: {
 		return "standard";
 	}
 	return "simple";
-}
-
-function parseJsonObject<T>(text: string, schema: z.ZodType<T>, label: string): T {
-	const start = text.indexOf("{");
-	const end = text.lastIndexOf("}");
-	if (start === -1 || end <= start) {
-		throw new AiGenerationError(`AI returned no ${label}. Try again.`, "invalid_output");
-	}
-	let raw: unknown;
-	try {
-		raw = JSON.parse(text.slice(start, end + 1));
-	} catch {
-		throw new AiGenerationError(`AI returned invalid ${label} JSON. Try again.`, "invalid_output");
-	}
-	const parsed = schema.safeParse(raw);
-	if (!parsed.success) {
-		const issue = parsed.error.issues[0];
-		console.error(
-			JSON.stringify({
-				event: "ai_phase_invalid_output",
-				label,
-				field: issue?.path.join("."),
-				message: issue?.message?.slice(0, 200),
-			}),
-		);
-		throw new AiGenerationError(`AI returned an unexpected ${label}. Try again.`, "invalid_output");
-	}
-	return parsed.data;
 }
 
 function sanitizeChunkTitle(raw: string, fallback: string): string {
@@ -957,80 +1088,48 @@ export function mergeAndVerifyRequirements(
 	return ensurePromptCoverage(prompt, baseRecord);
 }
 
-class InvalidRequirementsOutputError extends AiGenerationError {
-	constructor(
-		message: string,
-		readonly category: "no_json" | "malformed_json" | "unexpected_shape" | "schema_mismatch",
-		readonly issues: Array<{ path: string; code: string; message: string }>,
-		readonly oversized = false,
-	) {
-		super(message, "invalid_output");
-		this.name = "InvalidRequirementsOutputError";
-	}
-}
-
-function extractJsonObjectCandidate(text: string): string | null {
-	const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(text);
-	if (fenced?.[1]) {
-		const s = fenced[1].indexOf("{");
-		const e = fenced[1].lastIndexOf("}");
-		if (s !== -1 && e > s) return fenced[1].slice(s, e + 1);
-	}
-	const start = text.indexOf("{");
-	const end = text.lastIndexOf("}");
-	if (start === -1 || end <= start) return null;
-	return text.slice(start, end + 1);
-}
-
-function logInvalidRequirementsDiagnostic(
-	groupKey: string,
-	category: InvalidRequirementsOutputError["category"],
-	issues: Array<{ path: string; code: string; message: string }>,
-	extra?: { responseChars?: number; oversized?: boolean },
-) {
-	console.error(
-		JSON.stringify({
-			event: "ai_phase_invalid_output",
-			label: `analyze_requirements:${groupKey}`,
-			groupKey,
-			category,
-			issueCount: issues.length,
-			issues: issues.slice(0, 6),
-			...(extra ?? {}),
-		}),
-	);
-}
-
 function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, chunkText = ""): RequirementsGroupArtifact {
+	const stageKey = `analyze_requirements:${group.groupKey}`;
 	const candidate = extractJsonObjectCandidate(text);
 	if (!candidate) {
-		logInvalidRequirementsDiagnostic(group.groupKey, "no_json", [], { responseChars: text.length });
-		throw new InvalidRequirementsOutputError(
+		logStructuredInvalidOutput(stageKey, "no_json", [], { responseChars: text.length });
+		throw new StructuredOutputValidationError(
 			`AI did not return a JSON object for requirements group ${group.groupKey}.`,
 			"no_json",
 			[],
+			false,
+			stageKey,
 		);
 	}
 	let raw: unknown;
 	try {
 		raw = JSON.parse(candidate);
 	} catch {
-		logInvalidRequirementsDiagnostic(group.groupKey, "malformed_json", [], { responseChars: candidate.length });
-		throw new InvalidRequirementsOutputError(
+		logStructuredInvalidOutput(stageKey, "malformed_json", [], { responseChars: candidate.length });
+		throw new StructuredOutputValidationError(
 			`AI returned malformed JSON for requirements group ${group.groupKey}.`,
 			"malformed_json",
 			[],
+			false,
+			stageKey,
 		);
 	}
 
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		logInvalidRequirementsDiagnostic(group.groupKey, "unexpected_shape", [
-			{ path: "(root)", code: "invalid_type", message: Array.isArray(raw) ? "Received array instead of object" : "Received non-object" },
-		]);
-		throw new InvalidRequirementsOutputError(
+		const issues = [
+			{
+				path: "(root)",
+				code: "invalid_type",
+				message: Array.isArray(raw) ? "Received array instead of object" : "Received non-object",
+			},
+		];
+		logStructuredInvalidOutput(stageKey, "unexpected_shape", issues, { responseChars: candidate.length });
+		throw new StructuredOutputValidationError(
 			`AI returned an unexpected structure for requirements group ${group.groupKey}.`,
 			"unexpected_shape",
-			[{ path: "(root)", code: "invalid_type", message: "Expected JSON object" }],
+			issues,
+			false,
+			stageKey,
 		);
 	}
 	const rawRecord = raw as Record<string, unknown>;
@@ -1060,11 +1159,13 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 					message: "Substantive requirements section returned zero extracted items",
 				},
 			];
-			logInvalidRequirementsDiagnostic(group.groupKey, "unexpected_shape", issues, { responseChars: candidate.length });
-			throw new InvalidRequirementsOutputError(
+			logStructuredInvalidOutput(stageKey, "unexpected_shape", issues, { responseChars: candidate.length });
+			throw new StructuredOutputValidationError(
 				`Requirements group ${group.groupKey} omitted requirements for a substantive prompt section.`,
 				"unexpected_shape",
 				issues,
+				false,
+				stageKey,
 			);
 		}
 		return {
@@ -1105,15 +1206,7 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 		};
 	}
 
-	const issues: Array<{ path: string; code: string; message: string }> = (
-		compact.success ? (legacy.error?.issues ?? []) : compact.error.issues
-	)
-		.slice(0, 6)
-		.map((issue) => ({
-			path: issue.path.join(".") || "(root)",
-			code: issue.code,
-			message: issue.message.slice(0, 140),
-		}));
+	const issues = formatZodIssues(compact.success ? (legacy.error?.issues ?? []) : compact.error.issues, 6);
 	if (!hasCompactKey && !("mustPreserveRequirements" in rawRecord)) {
 		issues.unshift({
 			path: "requirements",
@@ -1123,7 +1216,7 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 	}
 	const itemLengthOverflow = issues.some((i) => i.code === "too_big");
 	const category = hasCompactKey || "mustPreserveRequirements" in rawRecord ? "schema_mismatch" : "unexpected_shape";
-	logInvalidRequirementsDiagnostic(group.groupKey, category, issues, {
+	logStructuredInvalidOutput(stageKey, category, issues, {
 		responseChars: candidate.length,
 		oversized: oversized || itemLengthOverflow,
 	});
@@ -1131,13 +1224,17 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 		.slice(0, 3)
 		.map((i) => `${i.path} (${i.code})`)
 		.join(", ");
-	throw new InvalidRequirementsOutputError(
+	throw new StructuredOutputValidationError(
 		`Requirements group ${group.groupKey} failed schema validation${issueSummary ? `: ${issueSummary}` : "."}`,
 		category,
 		issues,
 		oversized || itemLengthOverflow,
+		stageKey,
 	);
 }
+
+const REQUIREMENTS_GROUP_SCHEMA_DESC =
+	'{"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.';
 
 async function extractRequirementsGroupOnce(
 	apiKey: string,
@@ -1147,7 +1244,7 @@ async function extractRequirementsGroupOnce(
 	totalGroups: number,
 	outline: string,
 	globalHint: string,
-	correctionNote?: string,
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<RequirementsGroupArtifact> {
 	const chunkText = ctx.prompt.slice(group.startOffset, group.endOffset);
 	const singleChunk = totalGroups === 1;
@@ -1160,46 +1257,56 @@ async function extractRequirementsGroupOnce(
 		"Capture every functional rule, security control, business rule, backend/data rule, and negative constraint ('never'/'do not').",
 		"Allowed category values ONLY: functional, security, business, backend, ui, constraint.",
 		"If screenshots or mockups are attached, capture their layout, color palette, navigation, and components in visualRequirements.",
-		'Respond ONLY with valid JSON: {"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.',
+		`Respond ONLY with valid JSON: ${REQUIREMENTS_GROUP_SCHEMA_DESC}`,
 	].join("\n");
 
-	const userText = [
+	const baseUserParts = [
 		singleChunk ? "" : outline ? `Application section outline (context only): ${outline}` : "",
 		singleChunk ? "" : globalHint ? `Previously identified constraints/entities (context only): ${globalHint}` : "",
 		singleChunk ? chunkText : `Target section (${group.title}, group ${index + 1}/${totalGroups}):\n${chunkText}`,
-		correctionNote ?? "",
-	]
-		.filter(Boolean)
-		.join("\n\n");
+	];
 
-	const { text, truncated } = await callModel(apiKey, {
-		model: PLANNER_MODEL,
-		label: singleChunk ? "analyze_requirements" : `analyze_requirements:${group.groupKey}`,
-		system,
-		user: userContent(userText, index === 0 && !correctionNote ? ctx.images : undefined),
-		maxTokens: REQUIREMENTS_GROUP_MAX_TOKENS,
-		timeoutMs: PLAN_TIMEOUT_MS,
+	return executeWithStructuredRecovery({
+		phaseKey: `req:${group.groupKey}`,
+		displayLabel: `requirements group ${group.groupKey}`,
+		schemaDescription: REQUIREMENTS_GROUP_SCHEMA_DESC,
 		signal: ctx.signal,
-		beforeCall: ctx.beforeCall,
-		onUsage: ctx.onUsage,
-		onRetryAttempt: ctx.onRetryAttempt,
-		reserveCall: ctx.reserveCall,
-		initialIsRetry: Boolean(correctionNote),
-		onRetry: (info) =>
+		recoveryCoordinator,
+		maxBuildRecoveries: 4,
+		dispatch: (correctionNote) => {
+			const userText = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
+			return callModel(apiKey, {
+				model: PLANNER_MODEL,
+				label: singleChunk ? "analyze_requirements" : `analyze_requirements:${group.groupKey}`,
+				system,
+				user: userContent(userText, index === 0 && !correctionNote ? ctx.images : undefined),
+				maxTokens: REQUIREMENTS_GROUP_MAX_TOKENS,
+				timeoutMs: PLAN_TIMEOUT_MS,
+				signal: ctx.signal,
+				beforeCall: ctx.beforeCall,
+				onUsage: ctx.onUsage,
+				onRetryAttempt: ctx.onRetryAttempt,
+				reserveCall: ctx.reserveCall,
+				initialIsRetry: Boolean(correctionNote),
+				onRetry: (info) =>
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: info.attempt,
+						maxAttempts: info.maxAttempts,
+						message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying requirements group "${group.title}" (${info.attempt}/${info.maxAttempts - 1}).`,
+					}),
+			});
+		},
+		parse: (text) => parseGroupOrLegacyResponse(text, group, chunkText),
+		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",
-				attempt: info.attempt,
-				maxAttempts: info.maxAttempts,
-				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying requirements group "${group.title}" (${info.attempt}/${info.maxAttempts - 1}).`,
+				attempt: 1,
+				maxAttempts: 2,
+				message: `Requirements group ${group.groupKey} returned ${category}; requesting structured correction.`,
 			}),
 	});
-	if (truncated) {
-		throw new AiGenerationError("Requirements analysis ran out of output space.", "truncated");
-	}
-	return parseGroupOrLegacyResponse(text, group, chunkText);
 }
-
-const MAX_INVALID_OUTPUT_RECOVERIES_PER_RUN = 4;
 
 export async function extractRequirementsRecord(
 	apiKey: string,
@@ -1227,10 +1334,41 @@ export async function extractRequirementsRecord(
 		});
 	}
 
+	const savedRecoveryState = await options.loadPhase?.<PersistentRecoveryState>("recovery_state");
+	const coordinator =
+		options.recoveryCoordinator ??
+		createRecoveryCoordinator(
+			{
+				invalidRecoveriesUsed: Math.max(
+					savedRecoveryState?.invalidRecoveriesUsed ?? 0,
+					manifest.invalidRecoveriesUsed ?? 0,
+				),
+				retriedPhaseKeys: [
+					...(savedRecoveryState?.retriedPhaseKeys ?? []),
+					...(manifest.retriedGroupKeys ?? []).map((k) => (k.includes(":") ? k : `req:${k}`)),
+				],
+			},
+			async (state) => {
+				manifest.invalidRecoveriesUsed = state.invalidRecoveriesUsed;
+				manifest.retriedGroupKeys = state.retriedPhaseKeys;
+				await options.savePhase?.({
+					phaseKey: "recovery_state",
+					phaseOrder: 0,
+					status: "completed",
+					artifact: state,
+				});
+				await options.savePhase?.({
+					phaseKey: "req_manifest",
+					phaseOrder: 0,
+					status: "completed",
+					artifact: manifest,
+				});
+			},
+		);
+
 	const outline = extractPromptOutline(ctx.prompt);
 	const completed: Array<{ spec: RequirementChunkSpec; data: RequirementsGroupArtifact }> = [];
 	const priorHints: string[] = [];
-	const retriedInvalidGroups = new Set<string>(manifest.retriedGroupKeys ?? []);
 
 	let idx = 0;
 	while (idx < manifest.groups.length) {
@@ -1279,6 +1417,7 @@ export async function extractRequirementsRecord(
 				manifest.groups.length,
 				outline,
 				globalHint,
+				coordinator,
 			);
 			await options.savePhase?.({
 				phaseKey,
@@ -1307,7 +1446,9 @@ export async function extractRequirementsRecord(
 			}
 			idx++;
 		} catch (error) {
-			if (error instanceof AiGenerationError && error.reason === "truncated") {
+			const splittableOversized =
+				error instanceof StructuredOutputValidationError && error.oversized && !ctx.signal?.aborted;
+			if ((error instanceof AiGenerationError && error.reason === "truncated") || splittableOversized) {
 				const pair = splitRequirementChunk(ctx.prompt, group);
 				if (pair) {
 					await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
@@ -1325,112 +1466,9 @@ export async function extractRequirementsRecord(
 					});
 					ctx.onActivity?.({
 						kind: "plan",
-						message: `Requirements group "${group.title}" exceeded output budget; split into 2 smaller groups (${pair[0].title}, ${pair[1].title}).`,
+						message: `Requirements group ${group.groupKey} exceeded structured budget; split into 2 smaller groups (${pair[0].groupKey}, ${pair[1].groupKey}).`,
 					});
 					continue;
-				}
-			}
-
-			if (error instanceof InvalidRequirementsOutputError && !ctx.signal?.aborted) {
-				if (error.oversized) {
-					const pair = splitRequirementChunk(ctx.prompt, group);
-					if (pair) {
-						await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
-						manifest.groups.splice(idx, 1, pair[0], pair[1]);
-						await options.savePhase?.({ phaseKey, phaseOrder: 1, status: "split" });
-						await options.savePhase?.({ phaseKey: "req_manifest", phaseOrder: 0, status: "completed", artifact: manifest });
-						ctx.onActivity?.({
-							kind: "plan",
-							message: `Requirements group "${group.title}" produced an oversized response; split into ${pair[0].title} and ${pair[1].title}.`,
-						});
-						continue;
-					}
-				}
-
-				const usedRecoveries = manifest.invalidRecoveriesUsed ?? 0;
-				if (!retriedInvalidGroups.has(group.groupKey) && usedRecoveries < MAX_INVALID_OUTPUT_RECOVERIES_PER_RUN) {
-					retriedInvalidGroups.add(group.groupKey);
-					manifest.invalidRecoveriesUsed = usedRecoveries + 1;
-					manifest.retriedGroupKeys = [...retriedInvalidGroups];
-					// Persist recovery attempt counter BEFORE dispatching retry so disconnects/resumes enforce the cap of 4.
-					await options.savePhase?.({
-						phaseKey: "req_manifest",
-						phaseOrder: 0,
-						status: "completed",
-						artifact: manifest,
-					});
-					const fieldDetail = error.issues.length
-						? error.issues.map((i) => `${i.path}: ${i.message}`).join("; ")
-						: error.category;
-					ctx.onActivity?.({
-						kind: "retry",
-						attempt: 1,
-						maxAttempts: 2,
-						message: `Requirements group ${group.groupKey} returned ${error.category}; requesting structured correction.`,
-					});
-					const correctionNote = [
-						`CORRECTION REQUIRED: Your previous output failed (${error.category}: ${fieldDetail}).`,
-						'Return ONLY one valid JSON object matching the exact schema: {"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.',
-						"Use string arrays only (no nulls/objects inside string arrays) and keep requirements focused on this group.",
-					].join("\n");
-					try {
-						const corrected = await extractRequirementsGroupOnce(
-							apiKey,
-							ctx,
-							group,
-							idx,
-							manifest.groups.length,
-							outline,
-							globalHint,
-							correctionNote,
-						);
-						await options.savePhase?.({
-							phaseKey,
-							phaseOrder: 1,
-							status: "completed",
-							artifact: corrected,
-						});
-						completed.push({ spec: group, data: corrected });
-						if (corrected.globalConstraints.length || corrected.dataEntities.length) {
-							priorHints.push(...corrected.globalConstraints.slice(0, 3), ...corrected.dataEntities.slice(0, 3));
-						}
-						await options.onProgress?.({
-							currentItem: group.title,
-							requestLabel:
-								manifest.groups.length > 1
-									? `Recovered requirements group ${idx + 1}/${manifest.groups.length}: ${group.title}`
-									: "Recovered structured requirements",
-							completedSteps: idx + 1,
-							totalSteps: manifest.groups.length,
-						});
-						idx++;
-						continue;
-					} catch (retryErr) {
-						if (
-							retryErr instanceof AiGenerationError &&
-							(retryErr.reason === "truncated" ||
-								(retryErr instanceof InvalidRequirementsOutputError && retryErr.oversized))
-						) {
-							const pair = splitRequirementChunk(ctx.prompt, group);
-							if (pair) {
-								await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
-								manifest.groups.splice(idx, 1, pair[0], pair[1]);
-								await options.savePhase?.({ phaseKey, phaseOrder: 1, status: "split" });
-								await options.savePhase?.({
-									phaseKey: "req_manifest",
-									phaseOrder: 0,
-									status: "completed",
-									artifact: manifest,
-								});
-								ctx.onActivity?.({
-									kind: "plan",
-									message: `Splitting requirements group "${group.title}" after oversized correction attempt.`,
-								});
-								continue;
-							}
-						}
-						throw retryErr;
-					}
 				}
 			}
 			throw error;
@@ -1506,40 +1544,60 @@ export function analyzeBackendCapabilities(
 
 const architectureDomainSpecSchema = z.object({
 	domainKey: z.string().trim().min(1).max(64),
-	title: z.string().trim().min(1).max(120),
-	layer: z.enum(["shared", "ui", "pages", "entry"]).default("pages"),
-	description: z.string().trim().max(400).default(""),
-	requirementIds: z.array(z.string().trim().min(1).max(24)).max(50).default([]),
-	dependsOn: z.array(z.string().trim().min(1).max(64)).max(12).default([]),
-	targetPaths: z.array(z.string().trim().min(1).max(1024)).max(30).default([]),
-	depth: z.number().int().nonnegative().default(0).optional(),
+	title: z.string().trim().min(1).max(160),
+	layer: normalizedLayerSchema,
+	description: z
+		.string()
+		.trim()
+		.max(800)
+		.nullish()
+		.transform((v) => v ?? ""),
+	requirementIds: strictStringListSchema(32, 80),
+	dependsOn: strictStringListSchema(64, 16),
+	targetPaths: strictStringListSchema(1024, 40),
+	depth: z
+		.number()
+		.int()
+		.nonnegative()
+		.nullish()
+		.transform((d) => d ?? 0),
 });
 
 export type ArchitectureDomainSpec = z.infer<typeof architectureDomainSpecSchema> & { depth: number };
 
 const architectureBlueprintSchema = z.object({
 	summary: z.string().trim().min(1).max(MAX_SUMMARY_CHARS),
-	designTokens: z.string().trim().max(1500).default(""),
+	designTokens: normalizedShapeTextSchema(2000).transform((v) => v ?? ""),
 	authAndSecurity: z
 		.object({
-			authRequired: z.boolean().default(false),
-			rules: z.array(z.string().trim().max(300)).max(30).default([]),
-			secretNames: z.array(z.string().trim().max(120)).max(25).default([]),
+			authRequired: z
+				.boolean()
+				.nullish()
+				.transform((b) => b ?? false),
+			rules: strictStringListSchema(400, 35),
+			secretNames: strictStringListSchema(160, 25),
 		})
+		.optional()
 		.default({ authRequired: false, rules: [], secretNames: [] }),
 	sharedTypes: z
 		.array(
 			z.object({
 				path: z.string().trim().min(1).max(1024),
-				exports: z.array(z.string().trim().max(120)).max(30).default([]),
-				description: z.string().trim().max(400).default(""),
+				exports: strictStringListSchema(160, 40),
+				description: z
+					.string()
+					.trim()
+					.max(600)
+					.nullish()
+					.transform((v) => v ?? ""),
 			}),
 		)
-		.max(20)
+		.max(25)
+		.optional()
 		.default([]),
-	integrationRules: z.array(z.string().trim().max(300)).max(30).default([]),
-	unsupportedCapabilities: z.array(unsupportedCapabilitySchema).max(20).default([]),
-	domains: z.array(architectureDomainSpecSchema).min(1).max(12),
+	integrationRules: strictStringListSchema(400, 35),
+	unsupportedCapabilities: z.array(unsupportedCapabilitySchema).max(20).optional().default([]),
+	domains: z.array(architectureDomainSpecSchema).min(1).max(14),
 });
 
 type ArchitectureBlueprint = z.infer<typeof architectureBlueprintSchema>;
@@ -1549,39 +1607,63 @@ const architectureDomainDetailSchema = z.object({
 		.array(
 			z.object({
 				table: z.string().trim().min(1).max(120),
-				columns: z.array(z.string().trim().min(1).max(120)).max(40),
-				relations: z.array(z.string().trim().min(1).max(200)).max(20).default([]),
+				columns: z.array(normalizedColumnSpecSchema).min(1).max(60),
+				relations: z
+					.array(
+						z.union([
+							z.string().trim().min(1).max(300),
+							z.record(z.string(), z.unknown()).transform((r) => JSON.stringify(r)),
+						]),
+					)
+					.max(30)
+					.optional()
+					.default([]),
 			}),
 		)
-		.max(25)
+		.max(35)
+		.optional()
 		.default([]),
 	apiContracts: z
 		.array(
 			z.object({
-				method: z.enum(["GET", "POST", "PATCH", "PUT", "DELETE"]),
-				path: z.string().trim().min(1).max(200),
-				authRequired: z.boolean().default(true),
-				summary: z.string().trim().max(300).default(""),
-				requestShape: z.string().trim().max(500).optional(),
-				responseShape: z.string().trim().max(500).optional(),
+				method: normalizedHttpMethodSchema,
+				path: z.string().trim().min(1).max(240),
+				authRequired: z
+					.boolean()
+					.nullish()
+					.transform((b) => b ?? true),
+				summary: z
+					.string()
+					.trim()
+					.max(800)
+					.nullish()
+					.transform((v) => v ?? ""),
+				requestShape: normalizedShapeTextSchema(1600),
+				responseShape: normalizedShapeTextSchema(1600),
 			}),
 		)
-		.max(40)
+		.max(60)
+		.optional()
 		.default([]),
 	moduleGroups: z
 		.array(
 			z.object({
 				groupKey: z.string().trim().min(1).max(80),
-				layer: z.enum(["shared", "ui", "pages", "entry"]).default("ui"),
-				description: z.string().trim().max(600).default(""),
-				targetPaths: z.array(z.string().trim().min(1).max(1024)).max(40).default([]),
-				dependsOn: z.array(z.string().trim().min(1).max(80)).max(12).optional(),
-				requirementIds: z.array(z.string().trim().min(1).max(24)).max(40).optional(),
+				layer: normalizedLayerSchema,
+				description: z
+					.string()
+					.trim()
+					.max(1200)
+					.nullish()
+					.transform((v) => v ?? ""),
+				targetPaths: strictStringListSchema(1024, 40),
+				dependsOn: strictStringListSchema(80, 15).optional(),
+				requirementIds: strictStringListSchema(32, 60).optional(),
 			}),
 		)
 		.min(1)
-		.max(8),
-	unsupportedCapabilities: z.array(unsupportedCapabilitySchema).max(10).optional(),
+		.max(16),
+	unsupportedCapabilities: z.array(unsupportedCapabilitySchema).max(15).optional(),
 });
 
 type ArchitectureDomainDetail = z.infer<typeof architectureDomainDetailSchema>;
@@ -1715,6 +1797,10 @@ export function validateArchitecturePlanConsistency(
 
 	return {
 		...plan,
+		authAndSecurity: {
+			...plan.authAndSecurity,
+			authRequired: plan.authAndSecurity.authRequired || requirements.authRequired,
+		},
 		dataModel: mergedTables.slice(0, 40),
 		apiContracts: [...routeMap.values()].slice(0, 80),
 		moduleGroups: moduleGroups.slice(0, 16),
@@ -1805,6 +1891,12 @@ function buildCompactRequirementsDigest(requirements: RequirementsRecord): strin
 	});
 }
 
+const ARCH_DOMAIN_SCHEMA_DESC =
+	'{"dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[], "dependsOn": string[], "requirementIds": string[]}], "unsupportedCapabilities": [{"capability": string, "reason": string, "workaround": string}]}';
+
+const ARCH_BLUEPRINT_SCHEMA_DESC =
+	'{"summary": string, "designTokens": string, "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "integrationRules": string[], "unsupportedCapabilities": [{"capability": string, "reason": string, "workaround": string}], "domains": [{"domainKey": string, "title": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "requirementIds": string[], "dependsOn": string[], "targetPaths": string[]}]}';
+
 async function planArchitectureDomainOnce(
 	apiKey: string,
 	ctx: PlannerCallContext,
@@ -1813,6 +1905,7 @@ async function planArchitectureDomainOnce(
 	domain: ArchitectureDomainSpec,
 	index: number,
 	total: number,
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<ArchitectureDomainDetail> {
 	const domainReqSet = new Set(domain.requirementIds);
 	const scopedItems = (requirements.requirementItems ?? []).filter((r) => domainReqSet.has(r.id));
@@ -1823,10 +1916,10 @@ async function planArchitectureDomainOnce(
 		`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so file planning never truncates.`,
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Flag unsupported runtime capabilities explicitly instead of inventing fake implementations.",
 		...generationRules(ctx.mode),
-		'Respond ONLY with compact valid JSON: {"dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[], "dependsOn": string[], "requirementIds": string[]}], "unsupportedCapabilities": [{"capability": string, "reason": string, "workaround": string}]}.',
+		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	].join("\n");
 
-	const user = [
+	const baseUserParts = [
 		`Global architecture blueprint:\n${JSON.stringify({
 			summary: blueprint.summary,
 			designTokens: blueprint.designTokens,
@@ -1839,32 +1932,120 @@ async function planArchitectureDomainOnce(
 			scopedItems.length > 0 ? scopedItems : requirements.mustPreserveRequirements.slice(0, 25),
 		)}`,
 		`Global constraints:\n${JSON.stringify(requirements.globalConstraints ?? requirements.constraints)}`,
-	].join("\n\n");
+	];
 
-	const { text, truncated } = await callModel(apiKey, {
-		model: PLANNER_MODEL,
-		label: `plan_architecture:${domain.domainKey}`,
-		system,
-		user: userContent(user, domain.layer === "ui" || domain.layer === "pages" ? ctx.images : undefined),
-		maxTokens: ARCH_DOMAIN_MAX_TOKENS,
-		timeoutMs: PLAN_TIMEOUT_MS,
+	const stageKey = `plan_architecture:${domain.domainKey}`;
+	return executeWithStructuredRecovery({
+		phaseKey: `arch:${domain.domainKey}`,
+		displayLabel: `architecture domain (${domain.domainKey})`,
+		schemaDescription: ARCH_DOMAIN_SCHEMA_DESC,
 		signal: ctx.signal,
-		beforeCall: ctx.beforeCall,
-		onUsage: ctx.onUsage,
-		onRetryAttempt: ctx.onRetryAttempt,
-		reserveCall: ctx.reserveCall,
-		onRetry: (info) =>
+		recoveryCoordinator,
+		dispatch: (correctionNote) => {
+			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
+			return callModel(apiKey, {
+				model: PLANNER_MODEL,
+				label: stageKey,
+				system,
+				user: userContent(user, (domain.layer === "ui" || domain.layer === "pages") && !correctionNote ? ctx.images : undefined),
+				maxTokens: ARCH_DOMAIN_MAX_TOKENS,
+				timeoutMs: PLAN_TIMEOUT_MS,
+				signal: ctx.signal,
+				beforeCall: ctx.beforeCall,
+				onUsage: ctx.onUsage,
+				onRetryAttempt: ctx.onRetryAttempt,
+				reserveCall: ctx.reserveCall,
+				initialIsRetry: Boolean(correctionNote),
+				onRetry: (info) =>
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: info.attempt,
+						maxAttempts: info.maxAttempts,
+						message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying architecture domain ${domain.domainKey} (${info.attempt}/${info.maxAttempts - 1}).`,
+					}),
+			});
+		},
+		parse: (text) =>
+			parseStructuredJsonObject({
+				text,
+				stageKey,
+				displayLabel: `architecture domain (${domain.domainKey})`,
+				schema: architectureDomainDetailSchema,
+				oversizedCheck: (raw) =>
+					(Array.isArray(raw.dataModel) && raw.dataModel.length > 25) ||
+					(Array.isArray(raw.apiContracts) && raw.apiContracts.length > 40) ||
+					(Array.isArray(raw.moduleGroups) && raw.moduleGroups.length > 10),
+			}),
+		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",
-				attempt: info.attempt,
-				maxAttempts: info.maxAttempts,
-				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying architecture domain "${domain.title}" (${info.attempt}/${info.maxAttempts - 1}).`,
+				attempt: 1,
+				maxAttempts: 2,
+				message: `Architecture domain ${domain.domainKey} returned ${category}; requesting structured correction.`,
 			}),
 	});
-	if (truncated) {
-		throw new AiGenerationError(`Architecture domain "${domain.title}" ran out of output space.`, "truncated");
+}
+
+function parseBlueprintOrDirectPlan(
+	text: string,
+	stageKey: string,
+	allowDirectFullPlan: boolean,
+): { fullPlan?: ArchitecturePlan; blueprint?: ArchitectureBlueprint } {
+	const candidate = extractJsonObjectCandidate(text);
+	if (!candidate) {
+		logStructuredInvalidOutput(stageKey, "no_json", [], { responseChars: text.length });
+		throw new StructuredOutputValidationError("AI returned no architecture plan. Try again.", "no_json", [], false, stageKey);
 	}
-	return parseJsonObject(text, architectureDomainDetailSchema, `architecture domain (${domain.domainKey})`);
+	let raw: unknown;
+	try {
+		raw = JSON.parse(candidate);
+	} catch {
+		logStructuredInvalidOutput(stageKey, "malformed_json", [], { responseChars: candidate.length });
+		throw new StructuredOutputValidationError("AI returned invalid architecture plan JSON. Try again.", "malformed_json", [], false, stageKey);
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		const issues = [{ path: "(root)", code: "invalid_type", message: Array.isArray(raw) ? "Received array instead of object" : "Received non-object" }];
+		logStructuredInvalidOutput(stageKey, "unexpected_shape", issues, { responseChars: candidate.length });
+		throw new StructuredOutputValidationError("AI returned an unexpected architecture plan. Try again.", "unexpected_shape", issues, false, stageKey);
+	}
+	const rawRecord = raw as Record<string, unknown>;
+	if ("domains" in rawRecord) {
+		const bp = architectureBlueprintSchema.safeParse(raw);
+		if (bp.success) {
+			return { blueprint: bp.data };
+		}
+		const issues = formatZodIssues(bp.error.issues, 6);
+		const oversized = candidate.length > 26_000 || issues.some((i) => i.code === "too_big") || (Array.isArray(rawRecord.domains) && rawRecord.domains.length > 14);
+		logStructuredInvalidOutput(stageKey, "schema_mismatch", issues, { responseChars: candidate.length, oversized });
+		const summary = issues.slice(0, 3).map((i) => `${i.path} (${i.code})`).join(", ");
+		throw new StructuredOutputValidationError(
+			`AI returned an unexpected architecture plan${summary ? ` (${summary})` : ""}. Try again.`,
+			"schema_mismatch",
+			issues,
+			oversized,
+			stageKey,
+		);
+	}
+	if (allowDirectFullPlan || "moduleGroups" in rawRecord) {
+		const full = architecturePlanSchema.safeParse(raw);
+		if (full.success) {
+			return { fullPlan: full.data };
+		}
+		const issues = formatZodIssues(full.error.issues, 6);
+		const oversized = candidate.length > 26_000 || issues.some((i) => i.code === "too_big");
+		logStructuredInvalidOutput(stageKey, "schema_mismatch", issues, { responseChars: candidate.length, oversized });
+		const summary = issues.slice(0, 3).map((i) => `${i.path} (${i.code})`).join(", ");
+		throw new StructuredOutputValidationError(
+			`AI returned an unexpected architecture plan${summary ? ` (${summary})` : ""}. Try again.`,
+			"schema_mismatch",
+			issues,
+			oversized,
+			stageKey,
+		);
+	}
+	const issues = [{ path: "domains", code: "missing_required_key", message: 'Missing "domains" blueprint array or "moduleGroups" array' }];
+	logStructuredInvalidOutput(stageKey, "unexpected_shape", issues, { responseChars: candidate.length });
+	throw new StructuredOutputValidationError("AI returned an unexpected architecture plan. Try again.", "unexpected_shape", issues, false, stageKey);
 }
 
 async function generateArchitectureBlueprint(
@@ -1872,12 +2053,17 @@ async function generateArchitectureBlueprint(
 	ctx: PlannerCallContext,
 	requirements: RequirementsRecord,
 	options: PhasedStageOptions,
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<{ fullPlan?: ArchitecturePlan; blueprint?: ArchitectureBlueprint }> {
 	const reqCount = requirements.requirementItems?.length ?? requirements.mustPreserveRequirements.length;
 	const preferDirect =
 		options.complexity !== "complex" && reqCount <= 15 && ctx.prompt.length <= 3000;
 
-	const callBlueprint = async (mode: "direct" | "skeleton" | "minimal", reqSubset?: string): Promise<{ text: string; truncated: boolean }> => {
+	const callBlueprint = async (
+		mode: "direct" | "skeleton" | "minimal",
+		reqSubset?: string,
+		correctionNote?: string,
+	): Promise<{ text: string; truncated: boolean }> => {
 		const system =
 			mode === "direct"
 				? [
@@ -1894,21 +2080,22 @@ async function generateArchitectureBlueprint(
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
-						'Respond ONLY with compact valid JSON: {"summary": string, "designTokens": string, "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "integrationRules": string[], "unsupportedCapabilities": [{"capability": string, "reason": string, "workaround": string}], "domains": [{"domainKey": string, "title": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "requirementIds": string[], "dependsOn": string[], "targetPaths": string[]}]}.',
+						`Respond ONLY with compact valid JSON: ${ARCH_BLUEPRINT_SCHEMA_DESC}.`,
 					].join("\n");
 
-		const user =
+		const baseUser =
 			mode === "minimal"
 				? `Compact requirements digest:\n${reqSubset ?? buildCompactRequirementsDigest(requirements)}`
 				: mode === "skeleton"
 					? `Structured requirements digest:\n${buildCompactRequirementsDigest(requirements)}`
 					: [`Full user prompt:\n${ctx.prompt}`, `Structured requirements record:\n${JSON.stringify(requirements)}`].join("\n\n");
+		const user = correctionNote ? `${baseUser}\n\n${correctionNote}` : baseUser;
 
 		return callModel(apiKey, {
 			model: PLANNER_MODEL,
 			label: mode === "direct" ? "plan_architecture" : "plan_architecture_blueprint",
 			system,
-			user: userContent(user, mode === "direct" ? ctx.images : undefined),
+			user: userContent(user, mode === "direct" && !correctionNote ? ctx.images : undefined),
 			maxTokens: ARCH_PLAN_MAX_TOKENS,
 			timeoutMs: PLAN_TIMEOUT_MS,
 			signal: ctx.signal,
@@ -1916,6 +2103,7 @@ async function generateArchitectureBlueprint(
 			onUsage: ctx.onUsage,
 			onRetryAttempt: ctx.onRetryAttempt,
 			reserveCall: ctx.reserveCall,
+			initialIsRetry: Boolean(correctionNote),
 			onRetry: (info) =>
 				ctx.onActivity?.({
 					kind: "retry",
@@ -1926,43 +2114,118 @@ async function generateArchitectureBlueprint(
 		});
 	};
 
-	let res: { text: string; truncated: boolean };
-	if (preferDirect) {
-		res = await callBlueprint("direct");
-		if (res.truncated) {
-			await options.onSplit?.("arch_direct", ["arch_blueprint", "arch_domains"]);
-			ctx.onActivity?.({
-				kind: "plan",
-				message: "Architecture response exceeded output space; switching to compact global blueprint and domain planning.",
-			});
-			res = await callBlueprint("skeleton");
-		}
-	} else {
-		res = await callBlueprint("skeleton");
-	}
+	const runSkeletonWithRecovery = () =>
+		executeWithStructuredRecovery({
+			phaseKey: "arch_blueprint",
+			displayLabel: "architecture blueprint",
+			schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
+			signal: ctx.signal,
+			recoveryCoordinator,
+			dispatch: (correctionNote) => callBlueprint("skeleton", undefined, correctionNote),
+			parse: (text) => parseBlueprintOrDirectPlan(text, "plan_architecture_blueprint", false),
+			onRetryActivity: ({ category }) =>
+				ctx.onActivity?.({
+					kind: "retry",
+					attempt: 1,
+					maxAttempts: 2,
+					message: `Architecture blueprint returned ${category}; requesting structured correction.`,
+				}),
+		});
 
-	if (res.truncated) {
+	try {
+		if (preferDirect) {
+			try {
+				return await executeWithStructuredRecovery({
+					phaseKey: "arch_direct",
+					displayLabel: "architecture plan",
+					schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
+					signal: ctx.signal,
+					recoveryCoordinator,
+					dispatch: (correctionNote) => callBlueprint("direct", undefined, correctionNote),
+					parse: (text) => parseBlueprintOrDirectPlan(text, "plan_architecture", true),
+					onRetryActivity: ({ category }) =>
+						ctx.onActivity?.({
+							kind: "retry",
+							attempt: 1,
+							maxAttempts: 2,
+							message: `Architecture plan returned ${category}; requesting structured correction.`,
+						}),
+				});
+			} catch (directErr) {
+				const shouldDowngradeToSkeleton =
+					(directErr instanceof AiGenerationError && directErr.reason === "truncated") ||
+					(directErr instanceof StructuredOutputValidationError && directErr.oversized);
+				if (!shouldDowngradeToSkeleton) throw directErr;
+				await options.onSplit?.("arch_direct", ["arch_blueprint", "arch_domains"]);
+				ctx.onActivity?.({
+					kind: "plan",
+					message: "Architecture response exceeded output space; switching to compact global blueprint and domain planning.",
+				});
+				return await runSkeletonWithRecovery();
+			}
+		}
+		return await runSkeletonWithRecovery();
+	} catch (error) {
+		const shouldSplitBlueprint =
+			(error instanceof AiGenerationError && error.reason === "truncated") ||
+			(error instanceof StructuredOutputValidationError && error.oversized);
+		if (!shouldSplitBlueprint || ctx.signal?.aborted) {
+			throw error;
+		}
 		// Split requirement digest into core & UI halves and recover blueprint safely within split budget.
 		await options.onSplit?.("arch_blueprint", ["arch_blueprint_a", "arch_blueprint_b"]);
 		ctx.onActivity?.({
 			kind: "plan",
-			message: "Global architecture blueprint truncated; splitting blueprint generation into two domain halves.",
+			message: "Global architecture blueprint exceeded output budget; splitting blueprint generation into two domain halves.",
 		});
 		const allIds = (requirements.requirementItems ?? []).map((r) => r.id);
 		const mid = Math.ceil(allIds.length / 2);
 		const leftItems = (requirements.requirementItems ?? []).slice(0, mid);
 		const rightItems = (requirements.requirementItems ?? []).slice(mid);
-		const [leftRes, rightRes] = await Promise.all([
-			callBlueprint("minimal", JSON.stringify({ appTitle: requirements.appTitle, scope: "core_backend_shared", items: leftItems })),
-			callBlueprint("minimal", JSON.stringify({ appTitle: requirements.appTitle, scope: "ui_pages_workflows", items: rightItems })),
+		const [leftBpRes, rightBpRes] = await Promise.all([
+			executeWithStructuredRecovery({
+				phaseKey: "arch_blueprint_a",
+				displayLabel: "architecture blueprint (part A)",
+				schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
+				signal: ctx.signal,
+				recoveryCoordinator,
+				dispatch: (correctionNote) =>
+					callBlueprint(
+						"minimal",
+						JSON.stringify({ appTitle: requirements.appTitle, scope: "core_backend_shared", items: leftItems }),
+						correctionNote,
+					),
+				parse: (text) =>
+					parseStructuredJsonObject({
+						text,
+						stageKey: "plan_architecture_blueprint:part_a",
+						displayLabel: "architecture blueprint (part A)",
+						schema: architectureBlueprintSchema,
+					}),
+			}),
+			executeWithStructuredRecovery({
+				phaseKey: "arch_blueprint_b",
+				displayLabel: "architecture blueprint (part B)",
+				schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
+				signal: ctx.signal,
+				recoveryCoordinator,
+				dispatch: (correctionNote) =>
+					callBlueprint(
+						"minimal",
+						JSON.stringify({ appTitle: requirements.appTitle, scope: "ui_pages_workflows", items: rightItems }),
+						correctionNote,
+					),
+				parse: (text) =>
+					parseStructuredJsonObject({
+						text,
+						stageKey: "plan_architecture_blueprint:part_b",
+						displayLabel: "architecture blueprint (part B)",
+						schema: architectureBlueprintSchema,
+					}),
+			}),
 		]);
-		if (leftRes.truncated || rightRes.truncated) {
-			throw new AiGenerationError("Architecture planning ran out of output space.", "truncated");
-		}
-		const leftBp = parseJsonObject(leftRes.text, architectureBlueprintSchema, "architecture blueprint (part A)");
-		const rightBp = parseJsonObject(rightRes.text, architectureBlueprintSchema, "architecture blueprint (part B)");
 		const seenDomains = new Set<string>();
-		const combinedDomains = [...leftBp.domains, ...rightBp.domains].map((d) => {
+		const combinedDomains = [...leftBpRes.domains, ...rightBpRes.domains].map((d) => {
 			let key = d.domainKey;
 			while (seenDomains.has(key)) key = `${key}_2`;
 			seenDomains.add(key);
@@ -1970,43 +2233,20 @@ async function generateArchitectureBlueprint(
 		});
 		return {
 			blueprint: {
-				summary: `${leftBp.summary} ${rightBp.summary}`.slice(0, MAX_SUMMARY_CHARS),
-				designTokens: leftBp.designTokens || rightBp.designTokens,
+				summary: `${leftBpRes.summary} ${rightBpRes.summary}`.slice(0, MAX_SUMMARY_CHARS),
+				designTokens: leftBpRes.designTokens || rightBpRes.designTokens,
 				authAndSecurity: {
-					authRequired: leftBp.authAndSecurity.authRequired || rightBp.authAndSecurity.authRequired,
-					rules: dedupeStrings([...leftBp.authAndSecurity.rules, ...rightBp.authAndSecurity.rules], 30),
-					secretNames: dedupeStrings([...leftBp.authAndSecurity.secretNames, ...rightBp.authAndSecurity.secretNames], 25),
+					authRequired: leftBpRes.authAndSecurity.authRequired || rightBpRes.authAndSecurity.authRequired,
+					rules: dedupeStrings([...leftBpRes.authAndSecurity.rules, ...rightBpRes.authAndSecurity.rules], 30),
+					secretNames: dedupeStrings([...leftBpRes.authAndSecurity.secretNames, ...rightBpRes.authAndSecurity.secretNames], 25),
 				},
-				sharedTypes: [...leftBp.sharedTypes, ...rightBp.sharedTypes].slice(0, 20),
-				integrationRules: dedupeStrings([...leftBp.integrationRules, ...rightBp.integrationRules], 30),
-				unsupportedCapabilities: [...leftBp.unsupportedCapabilities, ...rightBp.unsupportedCapabilities].slice(0, 20),
-				domains: combinedDomains.slice(0, 12),
+				sharedTypes: [...leftBpRes.sharedTypes, ...rightBpRes.sharedTypes].slice(0, 20),
+				integrationRules: dedupeStrings([...leftBpRes.integrationRules, ...rightBpRes.integrationRules], 30),
+				unsupportedCapabilities: [...leftBpRes.unsupportedCapabilities, ...rightBpRes.unsupportedCapabilities].slice(0, 20),
+				domains: combinedDomains.slice(0, 14),
 			},
 		};
 	}
-
-	const start = res.text.indexOf("{");
-	const end = res.text.lastIndexOf("}");
-	if (start === -1 || end <= start) {
-		throw new AiGenerationError("AI returned no architecture plan. Try again.", "invalid_output");
-	}
-	let raw: unknown;
-	try {
-		raw = JSON.parse(res.text.slice(start, end + 1));
-	} catch {
-		throw new AiGenerationError("AI returned invalid architecture plan JSON. Try again.", "invalid_output");
-	}
-	if (raw && typeof raw === "object" && "domains" in (raw as Record<string, unknown>)) {
-		const bp = architectureBlueprintSchema.safeParse(raw);
-		if (bp.success) {
-			return { blueprint: bp.data };
-		}
-	}
-	const full = architecturePlanSchema.safeParse(raw);
-	if (full.success) {
-		return { fullPlan: full.data };
-	}
-	throw new AiGenerationError("AI returned an unexpected architecture plan. Try again.", "invalid_output");
 }
 
 export async function planArchitecture(
@@ -2015,6 +2255,18 @@ export async function planArchitecture(
 	requirements: RequirementsRecord,
 	options: PhasedStageOptions = {},
 ): Promise<ArchitecturePlan> {
+	const savedRecoveryState = await options.loadPhase?.<PersistentRecoveryState>("recovery_state");
+	const coordinator =
+		options.recoveryCoordinator ??
+		createRecoveryCoordinator(savedRecoveryState, async (state) => {
+			await options.savePhase?.({
+				phaseKey: "recovery_state",
+				phaseOrder: 0,
+				status: "completed",
+				artifact: state,
+			});
+		});
+
 	let blueprint = await options.loadPhase?.<ArchitectureBlueprint>("arch_blueprint");
 	if (!blueprint) {
 		await options.onProgress?.({
@@ -2023,7 +2275,7 @@ export async function planArchitecture(
 			completedSteps: 0,
 			totalSteps: 1,
 		});
-		const initial = await generateArchitectureBlueprint(apiKey, ctx, requirements, options);
+		const initial = await generateArchitectureBlueprint(apiKey, ctx, requirements, options, coordinator);
 		if (initial.fullPlan) {
 			const validated = validateArchitecturePlanConsistency(initial.fullPlan, requirements);
 			const detected = analyzeBackendCapabilities(requirements, validated, ctx.prompt);
@@ -2097,6 +2349,7 @@ export async function planArchitecture(
 				domain,
 				idx,
 				manifest.domains.length,
+				coordinator,
 			);
 			await options.savePhase?.({
 				phaseKey,
@@ -2113,11 +2366,16 @@ export async function planArchitecture(
 			});
 			ctx.onActivity?.({
 				kind: "checkpoint",
-				message: `Checkpoint saved: architecture group ${domain.title} (${detail.moduleGroups.length} module group(s))`,
+				message: `Checkpoint saved: architecture group ${domain.domainKey} (${detail.moduleGroups.length} module group(s))`,
 			});
 			idx++;
 		} catch (error) {
-			if (error instanceof AiGenerationError && error.reason === "truncated") {
+			const canSplitDomain =
+				(error instanceof AiGenerationError && error.reason === "truncated") ||
+				(error instanceof StructuredOutputValidationError &&
+					!ctx.signal?.aborted &&
+					(error.oversized || domain.requirementIds.length >= 6 || domain.targetPaths.length >= 6));
+			if (canSplitDomain) {
 				const pair = splitArchitectureDomain(domain);
 				if (pair) {
 					await options.onSplit?.(domain.domainKey, [pair[0].domainKey, pair[1].domainKey]);
@@ -2131,7 +2389,7 @@ export async function planArchitecture(
 					});
 					ctx.onActivity?.({
 						kind: "plan",
-						message: `Architecture group "${domain.title}" exceeded output budget; split into ${pair[0].title} and ${pair[1].title}.`,
+						message: `Architecture group ${domain.domainKey} exceeded structured budget; split into ${pair[0].domainKey} and ${pair[1].domainKey}.`,
 					});
 					continue;
 				}
@@ -2313,6 +2571,9 @@ export function splitBackendGroup(group: BackendPlanGroupSpec): [BackendPlanGrou
 	return null;
 }
 
+const PHASE_FILES_SCHEMA_DESC =
+	'{"files": [{"path": string, "action": "create"|"edit"|"delete", "purpose": string, "interface": string, "imports": string[]}]}';
+
 async function planBackendGroupOnce(
 	apiKey: string,
 	ctx: PlannerCallContext,
@@ -2321,6 +2582,7 @@ async function planBackendGroupOnce(
 	group: BackendPlanGroupSpec,
 	manifest: BackendManifest,
 	priorBackendFiles: z.infer<typeof detailedPlannedFileSchema>[],
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	const existingBackend = ctx.existingPaths.filter(
 		(p) => p.startsWith("migrations/") || p.startsWith("src/server/") || p === "src/index.ts",
@@ -2350,12 +2612,12 @@ async function planBackendGroupOnce(
 			? `Unsupported capabilities (do NOT fake them): ${manifest.unsupportedCapabilities.map((c) => `${c.capability}: ${c.workaround ?? c.reason}`).join("; ")}`
 			: "",
 		`Return at most ${MAX_FILES_PER_PLAN_PHASE} backend files.`,
-		'Respond ONLY with valid JSON: {"files": [{"path": string, "action": "create"|"edit"|"delete", "purpose": string, "interface": string, "imports": string[]}]}.',
+		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
 		.join("\n");
 
-	const user = [
+	const baseUserParts = [
 		`Group: ${group.groupKey} (${group.kind})`,
 		`Shared types:\n${JSON.stringify(architecture.sharedTypes)}`,
 		`Auth & security:\n${JSON.stringify(architecture.authAndSecurity)}`,
@@ -2370,34 +2632,55 @@ async function planBackendGroupOnce(
 		`Requirements & security constraints:\n${JSON.stringify(
 			(requirements.globalConstraints ?? requirements.constraints).slice(0, 30),
 		)}`,
-	]
-		.filter(Boolean)
-		.join("\n\n");
+	].filter(Boolean);
 
-	const { text, truncated } = await callModel(apiKey, {
-		model: PLANNER_MODEL,
-		label: group.kind === "combined" ? "plan_backend" : `plan_backend:${group.groupKey}`,
-		system,
-		user,
-		maxTokens: PHASE_PLAN_MAX_TOKENS,
-		timeoutMs: PLAN_TIMEOUT_MS,
+	const stageKey = group.kind === "combined" ? "plan_backend" : `plan_backend:${group.groupKey}`;
+	return executeWithStructuredRecovery({
+		phaseKey: `backend:${group.groupKey}`,
+		displayLabel: `backend plan (${group.groupKey})`,
+		schemaDescription: PHASE_FILES_SCHEMA_DESC,
 		signal: ctx.signal,
-		beforeCall: ctx.beforeCall,
-		onUsage: ctx.onUsage,
-		onRetryAttempt: ctx.onRetryAttempt,
-		reserveCall: ctx.reserveCall,
-		onRetry: (info) =>
+		recoveryCoordinator,
+		dispatch: (correctionNote) => {
+			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
+			return callModel(apiKey, {
+				model: PLANNER_MODEL,
+				label: stageKey,
+				system,
+				user,
+				maxTokens: PHASE_PLAN_MAX_TOKENS,
+				timeoutMs: PLAN_TIMEOUT_MS,
+				signal: ctx.signal,
+				beforeCall: ctx.beforeCall,
+				onUsage: ctx.onUsage,
+				onRetryAttempt: ctx.onRetryAttempt,
+				reserveCall: ctx.reserveCall,
+				initialIsRetry: Boolean(correctionNote),
+				onRetry: (info) =>
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: info.attempt,
+						maxAttempts: info.maxAttempts,
+						message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying backend group ${group.groupKey} (${info.attempt}/${info.maxAttempts - 1}).`,
+					}),
+			});
+		},
+		parse: (text) =>
+			parseStructuredJsonObject({
+				text,
+				stageKey,
+				displayLabel: `backend plan (${group.groupKey})`,
+				schema: phaseFilePlanSchema,
+				oversizedCheck: (raw) => Array.isArray(raw.files) && raw.files.length > MAX_FILES_PER_PLAN_PHASE,
+			}).files,
+		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",
-				attempt: info.attempt,
-				maxAttempts: info.maxAttempts,
-				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying backend group "${group.title}" (${info.attempt}/${info.maxAttempts - 1}).`,
+				attempt: 1,
+				maxAttempts: 2,
+				message: `Backend plan ${group.groupKey} returned ${category}; requesting structured correction.`,
 			}),
 	});
-	if (truncated) {
-		throw new AiGenerationError(`Backend file planning for ${group.title} ran out of output space.`, "truncated");
-	}
-	return parseJsonObject(text, phaseFilePlanSchema, `backend plan (${group.groupKey})`).files;
 }
 
 function validateAndOrderBackendFiles(
@@ -2414,7 +2697,10 @@ function validateAndOrderBackendFiles(
 	for (const raw of planned) {
 		let safePath = assertSafeProjectFilePath(raw.path);
 		if (protectedSet.has(safePath)) continue;
-		if (safePath.startsWith("migrations/") && existingSet.has(safePath) && raw.action === "edit") continue;
+		// Existing migrations are immutable: never edit or delete/remove them.
+		if (safePath.startsWith("migrations/") && existingSet.has(safePath) && (raw.action === "edit" || raw.action === "delete")) {
+			continue;
+		}
 
 		if (safePath.startsWith("migrations/") && raw.action === "create") {
 			// Guarantee unique sequential migration numbering across split backend groups.
@@ -2452,6 +2738,18 @@ export async function planBackendFiles(
 	architecture: ArchitecturePlan,
 	options: PhasedStageOptions = {},
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
+	const savedRecoveryState = await options.loadPhase?.<PersistentRecoveryState>("recovery_state");
+	const coordinator =
+		options.recoveryCoordinator ??
+		createRecoveryCoordinator(savedRecoveryState, async (state) => {
+			await options.savePhase?.({
+				phaseKey: "recovery_state",
+				phaseOrder: 0,
+				status: "completed",
+				artifact: state,
+			});
+		});
+
 	let manifest = await options.loadPhase?.<BackendManifest>("backend_manifest");
 	if (!manifest) {
 		const unsupportedCapabilities = analyzeBackendCapabilities(requirements, architecture, ctx.prompt);
@@ -2518,6 +2816,7 @@ export async function planBackendFiles(
 				group,
 				manifest,
 				allFiles,
+				coordinator,
 			);
 			await options.savePhase?.({
 				phaseKey,
@@ -2538,12 +2837,17 @@ export async function planBackendFiles(
 			if (manifest.groups.length > 1) {
 				ctx.onActivity?.({
 					kind: "checkpoint",
-					message: `Checkpoint saved: backend group ${group.title} (${planned.length} file(s))`,
+					message: `Checkpoint saved: backend group ${group.groupKey} (${planned.length} file(s))`,
 				});
 			}
 			idx++;
 		} catch (error) {
-			if (error instanceof AiGenerationError && error.reason === "truncated") {
+			const canSplitGroup =
+				(error instanceof AiGenerationError && error.reason === "truncated") ||
+				(error instanceof StructuredOutputValidationError &&
+					!ctx.signal?.aborted &&
+					(error.oversized || group.routes.length >= 4 || group.tables.length >= 3 || group.kind === "combined"));
+			if (canSplitGroup) {
 				const pair = splitBackendGroup(group);
 				if (pair) {
 					await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
@@ -2557,7 +2861,7 @@ export async function planBackendFiles(
 					});
 					ctx.onActivity?.({
 						kind: "plan",
-						message: `Backend group "${group.title}" exceeded output budget; split into ${pair[0].title} and ${pair[1].title}.`,
+						message: `Backend group ${group.groupKey} exceeded structured budget; split into ${pair[0].groupKey} and ${pair[1].groupKey}.`,
 					});
 					continue;
 				}
@@ -2576,6 +2880,7 @@ async function planFileGroupOnce(
 	architecture: ArchitecturePlan,
 	backendFiles: z.infer<typeof detailedPlannedFileSchema>[],
 	group: ModuleGroup,
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	const system = [
 		"You are Hambuilder's frontend & shared-module planner. Plan detailed file specs ONLY for the requested module group.",
@@ -2584,47 +2889,90 @@ async function planFileGroupOnce(
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		`Plan at most ${MAX_FILES_PER_PLAN_PHASE} files in this response. For each file include exact exports/props in interface and project-relative imports in imports.`,
 		...generationRules(ctx.mode),
-		'Respond ONLY with valid JSON: {"files": [{"path": string, "action": "create"|"edit"|"delete", "purpose": string, "interface": string, "imports": string[]}]}.',
+		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	].join("\n");
 
+	const groupReqSet = new Set(group.requirementIds ?? []);
+	const scopedRequirements =
+		groupReqSet.size > 0 && requirements.requirementItems?.length
+			? requirements.requirementItems
+					.filter(
+						(r) =>
+							groupReqSet.has(r.id) ||
+							r.category === "security" ||
+							r.category === "business" ||
+							r.category === "constraint",
+					)
+					.map((r) => `- [${r.id}] (${r.category}) ${r.text}`)
+			: requirements.mustPreserveRequirements.map((r) => `- ${r}`);
+	const globalConstraintsList = (requirements.globalConstraints ?? requirements.constraints).map((c) => `- ${c}`);
 	const backendSummary = backendFiles.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n");
-	const user = [
+	const baseUserParts = [
 		`Module group: ${group.groupKey} (layer: ${group.layer})`,
 		`Group goal: ${group.description}`,
 		group.targetPaths.length ? `Target paths in this group: ${group.targetPaths.join(", ")}` : "",
 		`Design tokens: ${architecture.designTokens}`,
+		`Auth & security: ${JSON.stringify(architecture.authAndSecurity)}`,
 		`Shared types: ${JSON.stringify(architecture.sharedTypes)}`,
 		`API contracts: ${JSON.stringify(architecture.apiContracts)}`,
+		architecture.integrationRules?.length
+			? `Integration rules: ${JSON.stringify(architecture.integrationRules)}`
+			: "",
+		architecture.unsupportedCapabilities?.length
+			? `Unsupported capabilities (do NOT fake): ${JSON.stringify(architecture.unsupportedCapabilities)}`
+			: "",
 		backendSummary ? `Backend files:\n${backendSummary}` : "",
-		`Must-preserve requirements:\n${requirements.mustPreserveRequirements.map((r) => `- ${r}`).join("\n")}`,
-	]
-		.filter(Boolean)
-		.join("\n\n");
+		`Group & cross-cutting security/business requirements:\n${scopedRequirements.join("\n")}`,
+		globalConstraintsList.length ? `Global constraints:\n${globalConstraintsList.join("\n")}` : "",
+	].filter(Boolean);
 
-	const { text, truncated } = await callModel(apiKey, {
-		model: PLANNER_MODEL,
-		label: `plan_files:${group.groupKey}`,
-		system,
-		user: userContent(user, group.layer === "ui" || group.layer === "pages" ? ctx.images : undefined),
-		maxTokens: PHASE_PLAN_MAX_TOKENS,
-		timeoutMs: PLAN_TIMEOUT_MS,
+	const stageKey = `plan_files:${group.groupKey}`;
+	return executeWithStructuredRecovery({
+		phaseKey: `files:${group.groupKey}`,
+		displayLabel: `file plan (${group.groupKey})`,
+		schemaDescription: PHASE_FILES_SCHEMA_DESC,
 		signal: ctx.signal,
-		beforeCall: ctx.beforeCall,
-		onUsage: ctx.onUsage,
-		onRetryAttempt: ctx.onRetryAttempt,
-		reserveCall: ctx.reserveCall,
-		onRetry: (info) =>
+		recoveryCoordinator,
+		dispatch: (correctionNote) => {
+			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
+			return callModel(apiKey, {
+				model: PLANNER_MODEL,
+				label: stageKey,
+				system,
+				user: userContent(user, (group.layer === "ui" || group.layer === "pages") && !correctionNote ? ctx.images : undefined),
+				maxTokens: PHASE_PLAN_MAX_TOKENS,
+				timeoutMs: PLAN_TIMEOUT_MS,
+				signal: ctx.signal,
+				beforeCall: ctx.beforeCall,
+				onUsage: ctx.onUsage,
+				onRetryAttempt: ctx.onRetryAttempt,
+				reserveCall: ctx.reserveCall,
+				initialIsRetry: Boolean(correctionNote),
+				onRetry: (info) =>
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: info.attempt,
+						maxAttempts: info.maxAttempts,
+						message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying ${group.groupKey} file plan (${info.attempt}/${info.maxAttempts - 1}).`,
+					}),
+			});
+		},
+		parse: (text) =>
+			parseStructuredJsonObject({
+				text,
+				stageKey,
+				displayLabel: `file plan (${group.groupKey})`,
+				schema: phaseFilePlanSchema,
+				oversizedCheck: (raw) => Array.isArray(raw.files) && raw.files.length > MAX_FILES_PER_PLAN_PHASE,
+			}).files,
+		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",
-				attempt: info.attempt,
-				maxAttempts: info.maxAttempts,
-				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying ${group.groupKey} file plan (${info.attempt}/${info.maxAttempts - 1}).`,
+				attempt: 1,
+				maxAttempts: 2,
+				message: `File plan ${group.groupKey} returned ${category}; requesting structured correction.`,
 			}),
 	});
-	if (truncated) {
-		throw new AiGenerationError(`File planning for ${group.groupKey} ran out of output space.`, "truncated");
-	}
-	return parseJsonObject(text, phaseFilePlanSchema, `file plan (${group.groupKey})`).files;
 }
 
 export function splitModuleGroup(group: ModuleGroup): [ModuleGroup, ModuleGroup] | null {
@@ -2670,23 +3018,29 @@ export async function planFileGroupAdaptive(
 	group: ModuleGroup,
 	onSplit?: (fromKey: string, intoKeys: [string, string]) => Promise<void> | void,
 	depth = 0,
+	recoveryCoordinator?: RecoveryBudgetCoordinator,
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	if (group.targetPaths.length > MAX_FILES_PER_PLAN_PHASE && depth < 3) {
 		const pair = splitModuleGroup(group);
 		if (pair) {
 			await onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
 			const [left, right] = await Promise.all([
-				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1),
-				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1),
+				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator),
+				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator),
 			]);
 			return [...left, ...right];
 		}
 	}
 
 	try {
-		return await planFileGroupOnce(apiKey, ctx, requirements, architecture, backendFiles, group);
+		return await planFileGroupOnce(apiKey, ctx, requirements, architecture, backendFiles, group, recoveryCoordinator);
 	} catch (error) {
-		if (error instanceof AiGenerationError && error.reason === "truncated" && depth < 3) {
+		const splittable =
+			((error instanceof AiGenerationError && error.reason === "truncated") ||
+				(error instanceof StructuredOutputValidationError && error.oversized)) &&
+			depth < 3 &&
+			!ctx.signal?.aborted;
+		if (splittable) {
 			const pair = splitModuleGroup(group);
 			if (pair) {
 				await onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
@@ -2695,8 +3049,8 @@ export async function planFileGroupAdaptive(
 					message: `Splitting ${group.groupKey} into smaller planning batches (${pair[0].groupKey}, ${pair[1].groupKey}).`,
 				});
 				const [left, right] = await Promise.all([
-					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1),
-					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1),
+					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator),
+					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator),
 				]);
 				return [...left, ...right];
 			}
@@ -2781,8 +3135,8 @@ export function validateAndOrderPlan(input: {
 			throw new AiGenerationError(`The plan names an invalid file path: ${raw.path}`, "validation_failed");
 		}
 		if (protectedSet.has(safePath)) continue;
-		// Never allow editing an existing migration file.
-		if (safePath.startsWith("migrations/") && existingSet.has(safePath) && raw.action === "edit") {
+		// Never allow editing or deleting/removing an existing migration file.
+		if (safePath.startsWith("migrations/") && existingSet.has(safePath) && (raw.action === "edit" || raw.action === "delete")) {
 			continue;
 		}
 		if (!deduped.has(safePath)) {
