@@ -2454,4 +2454,128 @@ describe("orchestrated phased generation routes", () => {
 		expect(listed.runs[0].stageDurationsMs.planning_architecture).toBe(30_000);
 		expect(listed.runs[0].stageDurationsMs.planning_backend).toBeGreaterThanOrEqual(20_000);
 	});
+
+	it("resumes runs whose prior accumulated active time exceeded MAX_BUILD_WALL_MS and skips redundant backend moduleGroups in planning_files", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Execution Budget Resume");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const { savePhaseCheckpoint, acquireGenerationLock, updateGenerationRunState } = await import("../src/ai/checkpoint-store");
+
+		// Simulate 15m14s (914s > MAX_BUILD_WALL_MS=900s) spent across earlier phases before hitting execution budget.
+		const t0 = Date.now() - 1_000_000;
+		const runId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Build a multi-tenant ledger and checkout workspace", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+		const lock = await acquireGenerationLock(db, { projectId, runId, userId: projRow.createdBy, nowMs: t0, ttlMs: 1_200_000 });
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: sampleRequirements(true),
+			nowMs: t0 + 914_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			nowMs: t0 + 914_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "architecture",
+			phaseOrder: 2,
+			status: "completed",
+			artifact: {
+				...sampleArchitecture(true),
+				moduleGroups: [
+					{ groupKey: "server-route-registry", layer: "entry", description: "Routes registry", targetPaths: ["src/server/routes.ts"] },
+					{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] },
+				],
+			},
+			nowMs: t0 + 914_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "backend",
+			phaseOrder: 3,
+			status: "completed",
+			artifact: [
+				{ path: "src/server/routes.ts", action: "edit", purpose: "Mount routes", interface: "routes", imports: [] },
+			],
+			nowMs: t0 + 914_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			status: "failed",
+			currentStage: "failed",
+			lastCompletedStage: "planning_backend",
+			failureReason: "budget_exceeded",
+			failedPhase: "files_server-route-registry",
+			errorMessage: "Build execution budget exceeded.",
+			nowMs: t0 + 914_000,
+		});
+
+		const plannedGroupPrompts: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+				if (sys.includes("frontend & shared-module planner")) {
+					plannedGroupPrompts.push(user);
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+					});
+				}
+				if (user.includes("src/server/routes.ts")) {
+					return aiJsonResponse("export function registerRoutes() {}\n");
+				}
+				return aiJsonResponse('export function Home({ onSignOut }: { onSignOut: () => void }) { return <main><button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(plannedGroupPrompts).toHaveLength(1);
+		expect(plannedGroupPrompts[0]).toContain("Module group: ui");
+		expect(plannedGroupPrompts[0]).not.toContain("server-route-registry");
+		expect(sseText).toContain("Skipped backend-covered file group: server-route-registry");
+		expect(sseText).toContain('"revisionNumber":1');
+		expect(sseText).toContain('"phaseStatus":"completed"');
+	});
 });

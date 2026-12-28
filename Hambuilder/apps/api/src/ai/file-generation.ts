@@ -19,6 +19,7 @@ import {
 import { DependencyError, importSpecifiersOf } from "@hambuilder/shared-types";
 import { syncDependencies, type MetadataLookup } from "../build/dependency-sync";
 import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
+import { MAX_FILES_PER_GENERATION_WAVE } from "./limits";
 
 // Parallel generation: one planning call decides the file set, then every file is written by its own
 // small call. Each response stays short, so a complex app takes about as long as its largest file
@@ -547,23 +548,34 @@ export async function repairImportProblems(
 	}
 	if (problems.size === 0) return files;
 
-	const repairTargets = new Set([...problems.keys()].slice(0, 8));
-	const repaired = await Promise.all(
-		files.map(async (file) => {
-			if (!repairTargets.has(file.path)) return file;
-			const found = problems.get(file.path);
-			if (!found) return file;
-			input.onActivity?.({ kind: "repair", path: file.path });
-			const planned = plan.files.find((item) => item.path === file.path) ?? {
-				path: file.path,
-				action: "edit" as const,
-				purpose: "",
-				interface: "",
-			};
-			const content = await writeFile(apiKey, input, plan, planned, file.content, signal, found.join("\n"));
-			return { path: file.path, content };
-		}),
+	const repairTargets = [...problems.keys()].slice(0, 8);
+	const repairedContents = new Map<string, string>();
+	let nextIdx = 0;
+	const workers = Array.from(
+		{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, repairTargets.length) },
+		async () => {
+			while (nextIdx < repairTargets.length) {
+				const path = repairTargets[nextIdx++];
+				const file = files.find((item) => item.path === path);
+				const found = problems.get(path);
+				if (!file || !found) continue;
+				input.onActivity?.({ kind: "repair", path: file.path });
+				const planned = plan.files.find((item) => item.path === file.path) ?? {
+					path: file.path,
+					action: "edit" as const,
+					purpose: "",
+					interface: "",
+				};
+				const content = await writeFile(apiKey, input, plan, planned, file.content, signal, found.join("\n"));
+				repairedContents.set(file.path, content);
+			}
+		},
 	);
+	await Promise.all(workers);
+	const repaired = files.map((file) => {
+		const updated = repairedContents.get(file.path);
+		return updated !== undefined ? { path: file.path, content: updated } : file;
+	});
 	const remaining = repaired.flatMap((file) => findImportProblems(file, knownPaths, declared));
 	if (remaining.length > 0) {
 		console.warn(JSON.stringify({ event: "app_import_problems_remaining", count: remaining.length, first: remaining[0] }));

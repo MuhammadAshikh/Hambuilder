@@ -440,7 +440,7 @@ async function executeGenerationRun(
 
 	const beforeAiCall = async () => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (priorActiveMs + Math.max(0, Date.now() - runStartedAt) > MAX_BUILD_WALL_MS) {
+		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
 			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
@@ -454,7 +454,7 @@ async function executeGenerationRun(
 	// Atomic per-call reservation: serializes token & retry budgets across parallel workers in D1.
 	const reserveCall: AiCallReserveHook = async (info) => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (priorActiveMs + Math.max(0, Date.now() - runStartedAt) > MAX_BUILD_WALL_MS) {
+		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
 			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
@@ -912,6 +912,7 @@ async function executeGenerationRun(
 				totalSteps: architecture.moduleGroups.length,
 				stepUnit: "groups",
 			});
+			const backendCoveredPaths = new Set([...backendFiles.map((f) => f.path), ...protectedPaths]);
 			const allPlanned = [...backendFiles];
 			for (let idx = 0; idx < architecture.moduleGroups.length; idx++) {
 				const group = architecture.moduleGroups[idx];
@@ -929,6 +930,32 @@ async function executeGenerationRun(
 						stepUnit: "groups",
 					});
 					emitActivity({ kind: "checkpoint", message: `Reused file group checkpoint: ${group.groupKey}` });
+					continue;
+				}
+				const isBackendCoveredGroup =
+					(mode === "fullstack" || stack.templateId === "hono-api") &&
+					backendFiles.length > 0 &&
+					group.targetPaths.length > 0 &&
+					group.targetPaths.every(
+						(p) =>
+							backendCoveredPaths.has(p) ||
+							p.startsWith("migrations/") ||
+							p.startsWith("src/server/") ||
+							p === "src/index.ts",
+					);
+				if (isBackendCoveredGroup) {
+					await emitStage("planning_files", {
+						currentItem: group.groupKey,
+						waitingOnModel: false,
+						requestLabel: `Skipped redundant backend group (${idx + 1}/${architecture.moduleGroups.length}): ${group.groupKey}`,
+						completedSteps: idx + 1,
+						totalSteps: architecture.moduleGroups.length,
+						stepUnit: "groups",
+					});
+					emitActivity({
+						kind: "checkpoint",
+						message: `Skipped backend-covered file group: ${group.groupKey}`,
+					});
 					continue;
 				}
 				await emitStage("planning_files", {
