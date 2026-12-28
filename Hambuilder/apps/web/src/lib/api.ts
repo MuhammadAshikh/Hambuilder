@@ -174,6 +174,18 @@ export async function createProject(input: {
 	return projectResponseSchema.parse(body);
 }
 
+export async function updateProject(
+	projectId: string,
+	input: { name?: string; description?: string | null },
+): Promise<ProjectResponse> {
+	const body = await requestJson(
+		`/api/projects/${encodeURIComponent(projectId)}`,
+		{ method: "PATCH", body: JSON.stringify(input) },
+		"Could not update the project.",
+	);
+	return projectResponseSchema.parse(body);
+}
+
 export async function runAiBatch(projectId: string, prompts: string[]) {
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}/ai/batch`,

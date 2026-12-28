@@ -712,12 +712,44 @@ export async function updateGenerationRunState(
 ): Promise<void> {
 	const nowMs = input.nowMs ?? Date.now();
 	if (input.fencingToken !== undefined) {
-		await assertGenerationLockActive(db, {
-			projectId: input.projectId,
-			runId: input.runId,
-			fencingToken: input.fencingToken,
-			nowMs,
-		});
+		if (input.resumed && input.status === "running") {
+			// Resuming a paused, failed, or user-cancelled run must validate lock ownership without rejecting prior status='cancelled'.
+			const [existingRun] = await db
+				.select()
+				.from(generationRun)
+				.where(and(eq(generationRun.id, input.runId), eq(generationRun.projectId, input.projectId)))
+				.limit(1);
+			if (!existingRun) {
+				throw new StaleGenerationExecutionError("Generation run not found.");
+			}
+			if (existingRun.status === "completed") {
+				throw new StaleGenerationExecutionError("This build has already completed.");
+			}
+			if (existingRun.expiresAt.getTime() <= nowMs) {
+				throw new CheckpointIncompatibleError("This build checkpoint has expired. Start a new build.");
+			}
+			const [lock] = await db
+				.select()
+				.from(projectGenerationLock)
+				.where(
+					and(
+						eq(projectGenerationLock.projectId, input.projectId),
+						eq(projectGenerationLock.runId, input.runId),
+						eq(projectGenerationLock.fencingToken, input.fencingToken),
+					),
+				)
+				.limit(1);
+			if (!lock || lock.lockedUntil.getTime() <= nowMs) {
+				throw new StaleGenerationExecutionError();
+			}
+		} else {
+			await assertGenerationLockActive(db, {
+				projectId: input.projectId,
+				runId: input.runId,
+				fencingToken: input.fencingToken,
+				nowMs,
+			});
+		}
 	}
 
 	let nextConfigJson: string | undefined;

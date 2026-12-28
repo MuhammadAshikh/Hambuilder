@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Blocks, Code2, LogOut } from "lucide-react";
+import { ArrowRight, Blocks, Check, Code2, LogOut, Pencil, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
@@ -7,8 +7,8 @@ import { LandingHeader } from "./components/landing-hero";
 import { PromptLengthHint, promptLengthOver } from "./components/prompt-length-hint";
 import { Button } from "./components/ui/button";
 import { WorkspaceSetup } from "./components/workspace-setup";
-import { createProject, getSession, listOrganizations, listProjects, signOut } from "./lib/api";
-import { deriveProjectTitle, PROMPT_TOO_LONG_MESSAGE } from "@hambuilder/shared-types";
+import { createProject, getSession, listOrganizations, listProjects, signOut, updateProject } from "./lib/api";
+import { deriveProjectTitle, PROMPT_TOO_LONG_MESSAGE, type ProjectResponse } from "@hambuilder/shared-types";
 
 const QUICK_TEMPLATES = [
 	{
@@ -86,6 +86,8 @@ function App() {
 	const [studioProjectId, setStudioProjectId] = useState<string | null>(null);
 	const [studioInitialPrompt, setStudioInitialPrompt] = useState<string | undefined>(undefined);
 	const [studioAutoRun, setStudioAutoRun] = useState(false);
+	const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
+	const [renameDraft, setRenameDraft] = useState("");
 
 	const session = useQuery({ queryKey: ["session"], queryFn: getSession, retry: false });
 	const signedIn = Boolean(session.data);
@@ -121,6 +123,17 @@ function App() {
 			setStudioInitialPrompt(promptText);
 			setStudioAutoRun(true);
 			setStudioProjectId(projectId);
+		},
+	});
+
+	const renameProject = useMutation({
+		mutationFn: ({ id, name }: { id: string; name: string }) => updateProject(id, { name }),
+		onSuccess: async (updated) => {
+			queryClient.setQueryData<ProjectResponse[]>(["projects"], (current) =>
+				current ? current.map((item) => (item.id === updated.id ? updated : item)) : [updated],
+			);
+			await queryClient.invalidateQueries({ queryKey: ["projects"] });
+			setRenamingProjectId(null);
 		},
 	});
 
@@ -370,7 +383,82 @@ function App() {
 									className="flex flex-col justify-between rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 transition hover:border-zinc-700"
 								>
 									<div>
-										<div className="font-medium text-green-950">{project.name}</div>
+										{renamingProjectId === project.id ? (
+											<form
+												className="flex items-center gap-1.5"
+												onSubmit={(event) => {
+													event.preventDefault();
+													const trimmed = renameDraft.trim();
+													if (!trimmed || trimmed === project.name || renameProject.isPending) return;
+													renameProject.mutate({ id: project.id, name: trimmed });
+												}}
+											>
+												<input
+													type="text"
+													aria-label="Project name"
+													value={renameDraft}
+													maxLength={80}
+													autoFocus
+													disabled={renameProject.isPending}
+													onChange={(e) => setRenameDraft(e.target.value)}
+													onKeyDown={(e) => {
+														if (e.key === "Escape") {
+															renameProject.reset();
+															setRenamingProjectId(null);
+														}
+													}}
+													className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-sm font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+												/>
+												<button
+													type="submit"
+													aria-label="Save project name"
+													title="Save"
+													disabled={
+														renameProject.isPending ||
+														renameDraft.trim() === "" ||
+														renameDraft.trim() === project.name
+													}
+													className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40"
+												>
+													<Check size={13} aria-hidden="true" />
+												</button>
+												<button
+													type="button"
+													aria-label="Cancel rename"
+													title="Cancel"
+													disabled={renameProject.isPending}
+													onClick={() => {
+														renameProject.reset();
+														setRenamingProjectId(null);
+													}}
+													className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800 text-zinc-300 hover:text-white disabled:opacity-40"
+												>
+													<X size={13} aria-hidden="true" />
+												</button>
+											</form>
+										) : (
+											<div className="flex items-start justify-between gap-2">
+												<div className="font-medium text-green-950">{project.name}</div>
+												<button
+													type="button"
+													aria-label={`Rename ${project.name}`}
+													title="Rename project"
+													onClick={() => {
+														renameProject.reset();
+														setRenameDraft(project.name);
+														setRenamingProjectId(project.id);
+													}}
+													className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+												>
+													<Pencil size={12} aria-hidden="true" />
+												</button>
+											</div>
+										)}
+										{renamingProjectId === project.id && renameProject.isError && (
+											<p role="alert" className="mt-1 text-xs text-rose-400">
+												{renameProject.error.message}
+											</p>
+										)}
 										{project.description && (
 											<p className="mt-1.5 line-clamp-2 text-xs leading-5 text-zinc-400">
 												{project.description}

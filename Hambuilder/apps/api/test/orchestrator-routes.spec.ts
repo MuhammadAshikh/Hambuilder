@@ -1427,6 +1427,45 @@ describe("orchestrated phased generation routes", () => {
 		expect(sseText).toContain('"stage":"planning_architecture"');
 		expect(sseText).not.toContain('"stage":"cancelled"');
 		expect(sseText).toContain('"resumable":true');
+
+		// Resuming a user-cancelled build must transition cleanly to running without throwing GenerationCancelledError
+		// and reuse the completed requirements checkpoint.
+		let resumedReqCalls = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("requirements analyst")) {
+					resumedReqCalls++;
+					return aiJsonResponse(sampleRequirements(true));
+				}
+				if (sys.includes("partition the app") || sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(true),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("backend architect")) return aiJsonResponse({ files: [] });
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse(
+					'export function Home({ onSignOut }: { onSignOut: () => void }) { return <main><button onClick={onSignOut}>Out</button></main>; }\n',
+				);
+			}),
+		);
+		const resumeCancelledRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeCancelledRes.status).toBe(200);
+		const resumedJson = (await resumeCancelledRes.json()) as { version: { revisionNumber: number } };
+		expect(resumedJson.version.revisionNumber).toBe(1);
+		expect(resumedReqCalls).toBe(0);
 	});
 
 	it("recovers g0 invalid_output in AED wallet prompt via budgeted correction retry and supports cancellation before retry", async () => {

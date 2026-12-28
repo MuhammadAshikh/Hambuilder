@@ -2,6 +2,7 @@ import Editor from "@monaco-editor/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	ArrowLeft,
+	Check,
 	Cloud,
 	Code2,
 	Download,
@@ -9,6 +10,7 @@ import {
 	FileCode2,
 	Loader2,
 	Monitor,
+	Pencil,
 	RefreshCw,
 	Rocket,
 	Save,
@@ -63,6 +65,7 @@ import {
 	deleteProjectSecret,
 	runPreviewAuth,
 	runProjectSql,
+	updateProject,
 	saveProjectMigration,
 	saveProjectSecret,
 	updateProjectDatabaseRow,
@@ -521,30 +524,28 @@ export function BuilderStudio({
 							: "failed"
 				: null;
 
-	const restoredStageCandidate = restoredRun?.currentStage;
-	const inferredRecordedStage = (() => {
-		const recorded = restoredRun?.stageDurationsMs;
-		if (!recorded) return null;
-		let latest: GenerationStage | null = null;
-		for (const stage of LIVE_BUILD_STAGES) {
-			if (stage.id !== "completed" && Object.prototype.hasOwnProperty.call(recorded, stage.id)) {
-				latest = stage.id;
-			}
+	const inferRestoredStage = (run: (typeof restoredRun) | undefined): GenerationStage => {
+		if (!run) return "analyzing_requirements";
+		const candidate = run.currentStage;
+		if (candidate && LIVE_BUILD_STAGES.some((stage) => stage.id === candidate)) {
+			return candidate;
 		}
-		return latest;
-	})();
+		if (run.failedPhase && LIVE_BUILD_STAGES.some((stage) => stage.id === run.failedPhase)) {
+			return run.failedPhase as GenerationStage;
+		}
+		if (run.stageDurationsMs) {
+			let latest: GenerationStage | null = null;
+			for (const stage of LIVE_BUILD_STAGES) {
+				if (stage.id !== "completed" && Object.prototype.hasOwnProperty.call(run.stageDurationsMs, stage.id)) {
+					latest = stage.id;
+				}
+			}
+			if (latest) return latest;
+		}
+		return (run.completedFiles ?? 0) > 0 ? "generating_files" : "analyzing_requirements";
+	};
 	const panelStage: GenerationStage =
-		liveStatus !== "idle"
-			? generationStage
-			: restoredStageCandidate && LIVE_BUILD_STAGES.some((stage) => stage.id === restoredStageCandidate)
-				? restoredStageCandidate
-				: restoredRun?.failedPhase && LIVE_BUILD_STAGES.some((stage) => stage.id === restoredRun.failedPhase)
-					? (restoredRun.failedPhase as GenerationStage)
-					: inferredRecordedStage
-						? inferredRecordedStage
-						: (restoredRun?.completedFiles ?? 0) > 0
-							? "generating_files"
-							: "analyzing_requirements";
+		liveStatus !== "idle" ? generationStage : inferRestoredStage(restoredRun);
 
 	const panelLastCompletedStage =
 		liveStatus !== "idle" ? lastCompletedStage : (restoredRun?.lastCompletedStage ?? null);
@@ -944,12 +945,7 @@ export function BuilderStudio({
 			const seedRun = resumeRunId
 				? ((generationsQuery.data ?? []).find((run) => run.id === resumeRunId) ?? restoredRun ?? undefined)
 				: undefined;
-			const initialStage: GenerationStage =
-				seedRun && seedRun.currentStage !== "failed" && seedRun.currentStage !== "cancelled" && seedRun.currentStage !== "completed"
-					? seedRun.currentStage
-					: seedRun?.failedPhase && LIVE_BUILD_STAGES.some((s) => s.id === seedRun.failedPhase)
-						? (seedRun.failedPhase as GenerationStage)
-						: "analyzing_requirements";
+			const initialStage: GenerationStage = inferRestoredStage(seedRun ?? null);
 			const seedActiveMs = resumeRunId
 				? (seedRun?.activeElapsedMs ?? frozenActiveMs ?? activeBaseMsRef.current ?? 0)
 				: 0;
@@ -1463,6 +1459,20 @@ export function BuilderStudio({
 		}
 	}
 
+	const activeProjectName = projects.find((p) => p.id === projectId)?.name ?? "";
+	const [isRenamingProject, setIsRenamingProject] = useState(false);
+	const [projectNameDraft, setProjectNameDraft] = useState("");
+	const renameProject = useMutation({
+		mutationFn: (name: string) => updateProject(projectId, { name }),
+		onSuccess: async (updated) => {
+			queryClient.setQueryData<ProjectResponse[]>(["projects"], (current) =>
+				current ? current.map((item) => (item.id === updated.id ? updated : item)) : [updated],
+			);
+			await queryClient.invalidateQueries({ queryKey: ["projects"] });
+			setIsRenamingProject(false);
+		},
+	});
+
 	const filePaths = Object.keys(draftFiles).sort((a, b) => a.localeCompare(b));
 	const activeContent = selectedPath ? (draftFiles[selectedPath] ?? "") : "";
 	const currentLanguage = selectedPath ? languageForPath(selectedPath) : "typescript";
@@ -1483,18 +1493,97 @@ export function BuilderStudio({
 						<span className="hidden sm:inline">Projects</span>
 					</button>
 
-					<select
-						aria-label="Active project"
-						value={projectId}
-						onChange={(e) => onSelectProject(e.target.value)}
-						className="max-w-[160px] truncate rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:max-w-xs"
-					>
-						{projects.map((p) => (
-							<option key={p.id} value={p.id}>
-								{p.name}
-							</option>
-						))}
-					</select>
+					{isRenamingProject ? (
+						<form
+							className="flex min-w-0 items-center gap-1"
+							onSubmit={(event) => {
+								event.preventDefault();
+								const trimmed = projectNameDraft.trim();
+								if (!trimmed || trimmed === activeProjectName || renameProject.isPending) return;
+								renameProject.mutate(trimmed);
+							}}
+						>
+							<input
+								type="text"
+								aria-label="Project name"
+								value={projectNameDraft}
+								maxLength={80}
+								autoFocus
+								disabled={renameProject.isPending}
+								onChange={(e) => setProjectNameDraft(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key === "Escape") {
+										renameProject.reset();
+										setIsRenamingProject(false);
+									}
+								}}
+								className="w-40 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:w-56"
+							/>
+							<button
+								type="submit"
+								aria-label="Save project name"
+								title="Save project name"
+								disabled={
+									renameProject.isPending ||
+									projectNameDraft.trim() === "" ||
+									projectNameDraft.trim() === activeProjectName
+								}
+								className="inline-flex size-7 items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-40"
+							>
+								{renameProject.isPending ? (
+									<Loader2 size={13} className="animate-spin" aria-hidden="true" />
+								) : (
+									<Check size={13} aria-hidden="true" />
+								)}
+							</button>
+							<button
+								type="button"
+								aria-label="Cancel rename"
+								title="Cancel"
+								disabled={renameProject.isPending}
+								onClick={() => {
+									renameProject.reset();
+									setIsRenamingProject(false);
+								}}
+								className="inline-flex size-7 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-40"
+							>
+								<X size={13} aria-hidden="true" />
+							</button>
+							{renameProject.isError && (
+								<span role="alert" className="text-[11px] text-rose-400">
+									{renameProject.error.message}
+								</span>
+							)}
+						</form>
+					) : (
+						<div className="flex min-w-0 items-center gap-1">
+							<select
+								aria-label="Active project"
+								value={projectId}
+								onChange={(e) => onSelectProject(e.target.value)}
+								className="max-w-[160px] truncate rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:max-w-xs"
+							>
+								{projects.map((p) => (
+									<option key={p.id} value={p.id}>
+										{p.name}
+									</option>
+								))}
+							</select>
+							<button
+								type="button"
+								aria-label="Rename project"
+								title="Rename project"
+								onClick={() => {
+									renameProject.reset();
+									setProjectNameDraft(activeProjectName);
+									setIsRenamingProject(true);
+								}}
+								className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+							>
+								<Pencil size={13} aria-hidden="true" />
+							</button>
+						</div>
+					)}
 
 				</div>
 
