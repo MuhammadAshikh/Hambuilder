@@ -1771,4 +1771,81 @@ describe("phased planner", () => {
 			"src/server/shared-payment-types.ts",
 		]);
 	});
+
+	it("accepts verbose file purpose without false oversized splits and recovers non-splittable _part2 groups via correction retry", async () => {
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "Auth UI",
+			mustPreserveRequirements: ["Login validation"],
+			requirementItems: [{ id: "REQ-1", category: "ui", text: "Auth gate" }],
+			userRoles: ["user"],
+			dataEntities: ["users"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+			globalConstraints: [],
+		};
+		const arch: ArchitecturePlan = {
+			summary: "Auth UI",
+			designTokens: "x".repeat(2500),
+			dataModel: [],
+			apiContracts: [],
+			authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+			sharedTypes: [],
+			integrationRules: [],
+			unsupportedCapabilities: [],
+			moduleGroups: [{ groupKey: "auth-gate-ui_part2", layer: "ui", description: "Auth gate controls", targetPaths: ["src/components/AuthGate.tsx"] }],
+		};
+
+		let calls = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				calls++;
+				if (calls === 1) {
+					// Simulate array overflow (>MAX_FILES_PER_BUILD=80 -> origin:"array" too_big -> oversized:true) on a non-splittable _part2 group
+					// -> must trigger CORRECTION REQUIRED recovery (allowRetryOnOversized: true) instead of failing immediately
+					return modelJson({
+						files: Array.from({ length: MAX_FILES_PER_BUILD + 2 }, (_, i) => ({
+							path: `src/components/F${i}.tsx`,
+							action: "create",
+							purpose: `Helper ${i}`,
+							interface: `F${i}`,
+							imports: [],
+						})),
+					});
+				}
+				return modelJson({
+					files: [
+						{
+							path: "src/components/AuthGate.tsx",
+							action: "create",
+							purpose: "Detailed login, signup, session timeout, MFA fallback, and accessible error banner component. ".repeat(20),
+							interface: "AuthGate()",
+							imports: [],
+						},
+					],
+				});
+			}),
+		);
+
+		const splits: string[] = [];
+		const planned = await planFileGroupAdaptive(
+			API_KEY,
+			makeCtx(),
+			reqs,
+			arch,
+			[],
+			arch.moduleGroups[0],
+			(from) => {
+				splits.push(from);
+			},
+		);
+
+		expect(calls).toBe(2);
+		expect(splits).toHaveLength(0);
+		expect(planned).toHaveLength(1);
+		expect(planned[0].purpose.length).toBeGreaterThan(1500);
+	});
 });

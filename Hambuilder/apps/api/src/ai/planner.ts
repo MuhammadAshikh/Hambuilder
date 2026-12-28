@@ -431,7 +431,7 @@ export const architecturePlanSchema = z.object({
 	designTokens: z
 		.string()
 		.trim()
-		.max(2000)
+		.max(4000)
 		.nullish()
 		.transform((v) => v ?? ""),
 	dataModel: z
@@ -451,7 +451,7 @@ export const architecturePlanSchema = z.object({
 				method: normalizedHttpMethodSchema,
 				path: z.string().trim().min(1).max(240),
 				authRequired: z.boolean().nullish().transform((b) => b ?? true),
-				summary: z.string().trim().max(800).nullish().transform((v) => v ?? ""),
+				summary: z.string().trim().max(1600).nullish().transform((v) => v ?? ""),
 				requestShape: normalizedShapeTextSchema(1600),
 				responseShape: normalizedShapeTextSchema(1600),
 			}),
@@ -472,7 +472,7 @@ export const architecturePlanSchema = z.object({
 			z.object({
 				path: z.string().trim().min(1).max(1024),
 				exports: strictStringListSchema(160, 40),
-				description: z.string().trim().max(600).nullish().transform((v) => v ?? ""),
+				description: z.string().trim().max(1600).nullish().transform((v) => v ?? ""),
 			}),
 		)
 		.max(25)
@@ -483,7 +483,7 @@ export const architecturePlanSchema = z.object({
 			z.object({
 				groupKey: z.string().trim().min(1).max(80),
 				layer: normalizedLayerSchema,
-				description: z.string().trim().max(1200).nullish().transform((v) => v ?? ""),
+				description: z.string().trim().max(2400).nullish().transform((v) => v ?? ""),
 				targetPaths: strictStringListSchema(1024, 40),
 				dependsOn: strictStringListSchema(80, 15).optional(),
 				requirementIds: strictStringListSchema(24, 60).optional(),
@@ -501,7 +501,7 @@ export type ModuleGroup = ArchitecturePlan["moduleGroups"][number];
 const detailedPlannedFileSchema = z.object({
 	path: z.string().trim().min(1).max(1024),
 	action: normalizedFileActionSchema,
-	purpose: z.string().trim().max(1200).nullish().transform((t) => t ?? ""),
+	purpose: z.string().trim().max(4000).nullish().transform((t) => t ?? ""),
 	interface: normalizedShapeTextSchema(6000).transform((t) => t ?? ""),
 	imports: strictStringListSchema(1024, 60),
 });
@@ -1549,7 +1549,7 @@ const architectureDomainSpecSchema = z.object({
 	description: z
 		.string()
 		.trim()
-		.max(800)
+		.max(1600)
 		.nullish()
 		.transform((v) => v ?? ""),
 	requirementIds: strictStringListSchema(32, 80),
@@ -1567,7 +1567,7 @@ export type ArchitectureDomainSpec = z.infer<typeof architectureDomainSpecSchema
 
 const architectureBlueprintSchema = z.object({
 	summary: z.string().trim().min(1).max(MAX_SUMMARY_CHARS),
-	designTokens: normalizedShapeTextSchema(2000).transform((v) => v ?? ""),
+	designTokens: normalizedShapeTextSchema(4000).transform((v) => v ?? ""),
 	authAndSecurity: z
 		.object({
 			authRequired: z
@@ -1587,7 +1587,7 @@ const architectureBlueprintSchema = z.object({
 				description: z
 					.string()
 					.trim()
-					.max(600)
+					.max(1600)
 					.nullish()
 					.transform((v) => v ?? ""),
 			}),
@@ -1635,7 +1635,7 @@ const architectureDomainDetailSchema = z.object({
 				summary: z
 					.string()
 					.trim()
-					.max(800)
+					.max(1600)
 					.nullish()
 					.transform((v) => v ?? ""),
 				requestShape: normalizedShapeTextSchema(1600),
@@ -1653,7 +1653,7 @@ const architectureDomainDetailSchema = z.object({
 				description: z
 					.string()
 					.trim()
-					.max(1200)
+					.max(2400)
 					.nullish()
 					.transform((v) => v ?? ""),
 				targetPaths: strictStringListSchema(1024, 40),
@@ -3083,6 +3083,7 @@ async function planFileGroupOnce(
 		schemaDescription: PHASE_FILES_SCHEMA_DESC,
 		signal: ctx.signal,
 		recoveryCoordinator,
+		allowRetryOnOversized: splitModuleGroup(group) === null,
 		dispatch: (correctionNote) => {
 			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {

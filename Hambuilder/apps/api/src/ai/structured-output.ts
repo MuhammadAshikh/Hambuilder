@@ -172,8 +172,12 @@ export function parseStructuredJsonObject<T>(input: {
 	}
 
 	const issues = formatZodIssues(parsed.error.issues);
-	const hasOverflowIssue = issues.some((issue) => issue.code === "too_big");
-	const oversized = sizeExceeded || hasOverflowIssue;
+	// Treat only true array-level overflows or large raw payloads as splittable; a verbose string field
+	// (e.g., descriptive purpose/summary) should trigger correction recovery instead of splitting the phase.
+	const hasArrayOverflowIssue = parsed.error.issues.some(
+		(issue) => issue.code === "too_big" && (issue as { origin?: string }).origin === "array",
+	);
+	const oversized = sizeExceeded || hasArrayOverflowIssue;
 	logStructuredInvalidOutput(input.stageKey, "schema_mismatch", issues, {
 		responseChars: candidate.length,
 		oversized,
