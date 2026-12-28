@@ -68,6 +68,14 @@ describe("phased planner", () => {
 
 		expect(
 			classifyPromptComplexity({
+				prompt: "create a messaging app with green and black color theme. required realtime messaging capability",
+				mode: "fullstack",
+				existingPaths: ["src/App.tsx"],
+			}),
+		).toBe("standard");
+
+		expect(
+			classifyPromptComplexity({
 				prompt: "Build a multi-role expense approval workflow with invoices, audit log, and dashboard",
 				mode: "fullstack",
 				existingPaths: ["src/App.tsx"],
@@ -638,6 +646,41 @@ describe("phased planner", () => {
 				reqs,
 			),
 		).toThrow(/reserved table/i);
+
+		const mergedCompatiblePk = validateArchitecturePlanConsistency(
+			{
+				summary: "Compatible PK variants",
+				designTokens: "",
+				dataModel: [
+					{ table: "conversations", columns: ["id TEXT", "title TEXT"], relations: [] },
+					{ table: "conversations", columns: ["id TEXT PRIMARY KEY NOT NULL", "created_at TEXT"], relations: [] },
+				],
+				apiContracts: [],
+				authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+				sharedTypes: [],
+				moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+			},
+			reqs,
+		);
+		expect(mergedCompatiblePk.dataModel[0].columns).toContain("id TEXT PRIMARY KEY NOT NULL");
+
+		expect(() =>
+			validateArchitecturePlanConsistency(
+				{
+					summary: "True PK type conflict",
+					designTokens: "",
+					dataModel: [
+						{ table: "conversations", columns: ["id TEXT PRIMARY KEY"], relations: [] },
+						{ table: "conversations", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
+					],
+					apiContracts: [],
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+				},
+				reqs,
+			),
+		).toThrow(/conflicting primary key schemas/i);
 
 		expect(() =>
 			validateAndOrderPlan({
@@ -2088,10 +2131,16 @@ describe("phased planner", () => {
 		};
 		const largeSplits: string[] = [];
 		const largeScopes: string[] = [];
+		const observedEfforts: Array<string | undefined> = [];
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const body = JSON.parse(String(init?.body)) as {
+					output_config?: { effort?: string };
+					system: Array<{ text: string }>;
+					messages: Array<{ content: string }>;
+				};
+				observedEfforts.push(body.output_config?.effort);
 				const sys = body.system[0]?.text ?? "";
 				const user = body.messages[0]?.content ?? "";
 				if (sys.includes("partition the app into bounded domain groups")) {
@@ -2143,6 +2192,8 @@ describe("phased planner", () => {
 		});
 		expect(largeScopes).toEqual(["core_backend_shared_p1", "domain_slice_p2", "domain_slice_p3", "domain_slice_p4"]);
 		expect(largeSplits).toHaveLength(0);
-		expect(largeArch.moduleGroups.length).toBeLessThanOrEqual(14);
+		expect(largeArch.moduleGroups.length).toBeLessThanOrEqual(7);
+		expect(observedEfforts.length).toBeGreaterThan(0);
+		expect(observedEfforts.every((effort) => effort === "low")).toBe(true);
 	});
 });

@@ -469,7 +469,7 @@ async function executeGenerationRun(
 			projectId: run.projectId,
 			runId: run.id,
 			reserveInputTokens: info.estimatedInputTokens,
-			reserveOutputTokens: Math.min(info.maxOutputTokens, 6_000),
+			reserveOutputTokens: Math.min(info.maxOutputTokens, 3_500),
 			isRetry: info.isRetry,
 		});
 		return async (outcome) => {
@@ -930,19 +930,22 @@ async function executeGenerationRun(
 				stepUnit: "groups",
 			});
 			const backendCoveredPaths = new Set([...backendFiles.map((f) => f.path), ...protectedPaths]);
-			const allPlanned = [...backendFiles];
+			const groupFilesByIndex = new Map<number, typeof backendFiles>();
+			const pendingFileGroups: Array<{ idx: number; group: (typeof architecture.moduleGroups)[number] }> = [];
+			let completedFileGroups = 0;
+
 			for (let idx = 0; idx < architecture.moduleGroups.length; idx++) {
 				const group = architecture.moduleGroups[idx];
 				const phaseKey = `files_${group.groupKey}`;
-				activePhaseKey = phaseKey;
 				const savedGroup = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, phaseKey);
 				if (savedGroup) {
-					allPlanned.push(...savedGroup);
+					groupFilesByIndex.set(idx, savedGroup);
+					completedFileGroups++;
 					await emitStage("planning_files", {
 						currentItem: group.groupKey,
 						waitingOnModel: false,
-						requestLabel: `Reusing file group (${idx + 1}/${architecture.moduleGroups.length}): ${group.groupKey}`,
-						completedSteps: idx + 1,
+						requestLabel: `Reusing file group (${completedFileGroups}/${architecture.moduleGroups.length}): ${group.groupKey}`,
+						completedSteps: completedFileGroups,
 						totalSteps: architecture.moduleGroups.length,
 						stepUnit: "groups",
 					});
@@ -961,11 +964,13 @@ async function executeGenerationRun(
 							p === "src/index.ts",
 					);
 				if (isBackendCoveredGroup) {
+					groupFilesByIndex.set(idx, []);
+					completedFileGroups++;
 					await emitStage("planning_files", {
 						currentItem: group.groupKey,
 						waitingOnModel: false,
-						requestLabel: `Skipped redundant backend group (${idx + 1}/${architecture.moduleGroups.length}): ${group.groupKey}`,
-						completedSteps: idx + 1,
+						requestLabel: `Skipped redundant backend group (${completedFileGroups}/${architecture.moduleGroups.length}): ${group.groupKey}`,
+						completedSteps: completedFileGroups,
 						totalSteps: architecture.moduleGroups.length,
 						stepUnit: "groups",
 					});
@@ -975,44 +980,83 @@ async function executeGenerationRun(
 					});
 					continue;
 				}
+				pendingFileGroups.push({ idx, group });
+			}
+
+			const FILE_PLAN_WAVE_CONCURRENCY = 3;
+			for (let wStart = 0; wStart < pendingFileGroups.length; wStart += FILE_PLAN_WAVE_CONCURRENCY) {
+				const wave = pendingFileGroups.slice(wStart, wStart + FILE_PLAN_WAVE_CONCURRENCY);
+				const plannedCountSoFar =
+					backendFiles.length + Array.from(groupFilesByIndex.values()).reduce((sum, list) => sum + list.length, 0);
+				const remainingGroupsInStage = pendingFileGroups.length - wStart;
+				activePhaseKey = wave.length === 1 ? `files_${wave[0].group.groupKey}` : "files";
 				await emitStage("planning_files", {
-					currentItem: group.groupKey,
+					currentItem: wave.map((w) => w.group.groupKey).join(", "),
 					waitingOnModel: true,
-					requestLabel: `Planning file group ${idx + 1}/${architecture.moduleGroups.length}: ${group.groupKey}`,
-					completedSteps: idx,
+					requestLabel:
+						wave.length > 1
+							? `Planning ${wave.length} file groups in parallel (${completedFileGroups}/${architecture.moduleGroups.length})`
+							: `Planning file group ${completedFileGroups + 1}/${architecture.moduleGroups.length}: ${wave[0].group.groupKey}`,
+					completedSteps: completedFileGroups,
 					totalSteps: architecture.moduleGroups.length,
 					stepUnit: "groups",
 				});
-				emitActivity({ kind: "plan", message: `Planning file group: ${group.groupKey}` });
-				const remainingFrontendGroups = Math.max(1, architecture.moduleGroups.length - idx);
-				const groupFiles = await planFileGroupAdaptive(
-					input.apiKey,
-					plannerCtx,
-					requirements,
-					architecture,
-					backendFiles,
-					group,
-					consumeStageSplitBudget(MAX_PHASE_SPLITS),
-					0,
-					recoveryCoordinator,
-					{
-						remainingFiles: Math.max(1, MAX_FILES_PER_BUILD - allPlanned.length),
-						remainingGroups: remainingFrontendGroups,
-					},
+				for (const item of wave) {
+					emitActivity({ kind: "plan", message: `Planning file group: ${item.group.groupKey}` });
+				}
+
+				const waveResults = await Promise.all(
+					wave.map(async ({ idx, group }) => {
+						const phaseKey = `files_${group.groupKey}`;
+						const groupFiles = await planFileGroupAdaptive(
+							input.apiKey,
+							plannerCtx,
+							requirements,
+							architecture,
+							backendFiles,
+							group,
+							consumeStageSplitBudget(MAX_PHASE_SPLITS),
+							0,
+							recoveryCoordinator,
+							{
+								remainingFiles: Math.max(1, MAX_FILES_PER_BUILD - plannedCountSoFar),
+								remainingGroups: Math.max(1, remainingGroupsInStage),
+							},
+						);
+						await savePhaseCheckpoint(db, bucket, {
+							orgId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							phaseKey,
+							phaseOrder: 10 + idx,
+							status: "completed",
+							artifact: groupFiles,
+						});
+						groupFilesByIndex.set(idx, groupFiles);
+						completedFileGroups++;
+						emitActivity({
+							kind: "checkpoint",
+							message: `Checkpoint saved: ${group.groupKey} (${groupFiles.length} files)`,
+						});
+						await emitStage("planning_files", {
+							currentItem: group.groupKey,
+							waitingOnModel: completedFileGroups < architecture.moduleGroups.length,
+							requestLabel: `Completed file group ${completedFileGroups}/${architecture.moduleGroups.length}: ${group.groupKey}`,
+							completedSteps: completedFileGroups,
+							totalSteps: architecture.moduleGroups.length,
+							stepUnit: "groups",
+						});
+						return groupFiles;
+					}),
 				);
-				await savePhaseCheckpoint(db, bucket, {
-					orgId: run.organizationId,
-					projectId: run.projectId,
-					runId: run.id,
-					fencingToken,
-					phaseKey,
-					phaseOrder: 10 + idx,
-					status: "completed",
-					artifact: groupFiles,
-				});
-				emitActivity({ kind: "checkpoint", message: `Checkpoint saved: ${group.groupKey} (${groupFiles.length} files)` });
-				allPlanned.push(...groupFiles);
+				void waveResults;
 			}
+
+			const allPlanned = [
+				...backendFiles,
+				...architecture.moduleGroups.flatMap((_, idx) => groupFilesByIndex.get(idx) ?? []),
+			];
 
 			const resolvedAllPlanned = await resolvePlannedFileCycles({
 				apiKey: input.apiKey,
@@ -1499,7 +1543,8 @@ async function finalizeAndCommit(
 		const declared = declaredPackageNames(pkgContent);
 		const syntaxErrors = findSyntaxErrors(files);
 		const placeholderErrs = files.flatMap((f) => placeholderProblems(f.path, f.content));
-		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared));
+		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
+		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, filesByPath));
 		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
 		return { syntaxErrors, placeholderErrs, importErrs, unrendered };
 	};

@@ -542,16 +542,21 @@ export function classifyPromptComplexity(input: {
 }): GenerationComplexity {
 	const trimmed = input.prompt.trim();
 	const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-	const hasMultiFeatureSignals =
-		/\b(dashboard|admin|role|rbac|analytics|billing|invoice|workflow|multi[- ]?step|inventory|booking|calendar|wallet|transfer|ledger|audit|permission|notification|report|kanban|crm|marketplace|e-commerce|checkout|messaging|chat)\b/i.test(
-			trimmed,
-		);
+	const multiFeatureMatches = new Set(
+		Array.from(
+			trimmed.matchAll(
+				/\b(dashboard|admin|role|rbac|analytics|billing|invoice|workflow|multi[- ]?step|inventory|booking|calendar|wallet|transfer|ledger|audit|permission|notification|report|kanban|crm|marketplace|e-commerce|checkout|messaging|chat)\b/gi,
+			),
+			(m) => m[1].toLowerCase(),
+		),
+	);
+	const hasMultiFeatureSignals = multiFeatureMatches.size > 0;
 	const hasMultipleSections = lines.length >= 8 || (trimmed.match(/(?:^|\n)\s*(?:[-*]|\d+\.)\s+/g)?.length ?? 0) >= 4;
 
 	if (
 		trimmed.length > 1200 ||
 		hasMultipleSections ||
-		(input.mode === "fullstack" && hasMultiFeatureSignals) ||
+		(input.mode === "fullstack" && (multiFeatureMatches.size >= 2 || (hasMultiFeatureSignals && trimmed.length > 380))) ||
 		input.existingPaths.length >= 16 ||
 		Boolean(input.approvedPlan && input.approvedPlan.length > 1200)
 	) {
@@ -1286,6 +1291,7 @@ async function extractRequirementsGroupOnce(
 			const userText = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {
 				model: PLANNER_MODEL,
+				effort: "low",
 				label: singleChunk ? "analyze_requirements" : `analyze_requirements:${group.groupKey}`,
 				system,
 				user: userContent(userText, index === 0 && !correctionNote ? ctx.images : undefined),
@@ -1737,23 +1743,70 @@ export function validateArchitecturePlanConsistency(
 				relations: [...new Set(tableSpec.relations.map((r) => r.trim()))],
 			});
 		} else {
+			const parseColumn = (col: string) => {
+				const trimmed = col.trim();
+				const tokens = trimmed.replace(/[:,]/g, " ").trim().split(/\s+/).filter(Boolean);
+				const name = (tokens[0] ?? trimmed).toLowerCase();
+				const rawType = (tokens[1] ?? "").toLowerCase().replace(/\(.*\)$/, "");
+				const baseType = /^(text|varchar|char|uuid|string|clob)$/.test(rawType)
+					? "text"
+					: /^(integer|int|smallint|bigint|number)$/.test(rawType)
+						? "integer"
+						: /^(real|float|double|numeric|decimal)$/.test(rawType)
+							? "real"
+							: /^(boolean|bool)$/.test(rawType)
+								? "boolean"
+								: /^(blob)$/.test(rawType)
+									? "blob"
+									: "";
+				const isPk = /\bprimary\s+key\b|\(pk\)/i.test(trimmed);
+				return { trimmed, name, baseType, isPk };
+			};
 			const target = mergedTables.find((t) => t.table.toLowerCase() === normName)!;
 			for (const col of tableSpec.columns) {
-				const cTrim = col.trim();
-				const cName = cTrim.split(/\s+/)[0]?.toLowerCase() ?? cTrim.toLowerCase();
-				const conflict = [...existingCols].find((e) => {
-					const eName = e.split(/\s+/)[0]?.toLowerCase() ?? e.toLowerCase();
-					return eName === cName && e.toLowerCase() !== cTrim.toLowerCase() && /\bprimary\s+key\b/i.test(e + " " + cTrim);
-				});
-				if (conflict) {
-					throw new AiGenerationError(
-						`Architecture defines conflicting primary key schemas for table "${tableSpec.table}".`,
-						"validation_failed",
+				const incoming = parseColumn(col);
+				if (!incoming.trimmed) continue;
+				const parsedExisting = [...existingCols].map((e) => parseColumn(e));
+				if (incoming.isPk && incoming.name !== "primary") {
+					const differentPk = parsedExisting.find(
+						(e) => e.isPk && e.name !== "primary" && e.name !== incoming.name,
 					);
+					if (differentPk) {
+						throw new AiGenerationError(
+							`Architecture defines conflicting primary key schemas for table "${tableSpec.table}".`,
+							"validation_failed",
+						);
+					}
 				}
-				if (!existingCols.has(cTrim)) {
-					existingCols.add(cTrim);
-					target.columns.push(cTrim);
+				const sameName = parsedExisting.find((e) => e.name === incoming.name);
+				if (sameName) {
+					if (
+						(sameName.isPk || incoming.isPk) &&
+						sameName.baseType &&
+						incoming.baseType &&
+						sameName.baseType !== incoming.baseType
+					) {
+						throw new AiGenerationError(
+							`Architecture defines conflicting primary key schemas for table "${tableSpec.table}".`,
+							"validation_failed",
+						);
+					}
+					// Harmless formatting differences (e.g. "id TEXT PRIMARY KEY" vs "id TEXT PRIMARY KEY NOT NULL" or "id TEXT"):
+					// keep one canonical column definition, preferring PRIMARY KEY and fuller constraints.
+					const shouldReplace =
+						(incoming.isPk && !sameName.isPk) ||
+						(incoming.isPk === sameName.isPk && incoming.trimmed.length > sameName.trimmed.length);
+					if (shouldReplace && incoming.trimmed !== sameName.trimmed) {
+						existingCols.delete(sameName.trimmed);
+						existingCols.add(incoming.trimmed);
+						const tIdx = target.columns.indexOf(sameName.trimmed);
+						if (tIdx !== -1) target.columns[tIdx] = incoming.trimmed;
+					}
+					continue;
+				}
+				if (!existingCols.has(incoming.trimmed)) {
+					existingCols.add(incoming.trimmed);
+					target.columns.push(incoming.trimmed);
 				}
 			}
 			const relSet = tableRelations.get(normName)!;
@@ -1913,8 +1966,8 @@ function mergeArchitectureBlueprints(blueprints: ArchitectureBlueprint[]): Archi
 			return { ...d, domainKey: key };
 		});
 
-	// If recursive blueprint splits produced > 14 domains, coalesce smallest same-layer domains without dropping requirements.
-	while (combinedDomains.length > 14) {
+	// If recursive blueprint splits produced > 7 domains, coalesce smallest same-layer domains without dropping requirements.
+	while (combinedDomains.length > 7) {
 		let bestPair: [number, number] | null = null;
 		let bestScore = Number.POSITIVE_INFINITY;
 		for (let i = 0; i < combinedDomains.length; i++) {
@@ -2067,6 +2120,7 @@ async function planArchitectureDomainOnce(
 			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {
 				model: PLANNER_MODEL,
+				effort: "low",
 				label: stageKey,
 				system,
 				user: userContent(user, (domain.layer === "ui" || domain.layer === "pages") && !correctionNote ? ctx.images : undefined),
@@ -2198,7 +2252,7 @@ async function generateArchitectureBlueprint(
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
 					].join("\n")
 				: [
-						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (4-10 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
+						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (3-6 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
@@ -2223,6 +2277,7 @@ async function generateArchitectureBlueprint(
 
 		return callModel(apiKey, {
 			model: PLANNER_MODEL,
+			effort: "low",
 			label: mode === "direct" ? "plan_architecture" : "plan_architecture_blueprint",
 			system,
 			user: userContent(user, mode === "direct" && !correctionNote ? ctx.images : undefined),
@@ -2545,91 +2600,110 @@ export async function planArchitecture(
 		});
 	}
 
-	const collectedDetails: ArchitectureDomainDetail[] = [];
-	let idx = 0;
-	while (idx < manifest.domains.length) {
+	const ARCH_WAVE_CONCURRENCY = 3;
+	const detailByKey = new Map<string, ArchitectureDomainDetail>();
+	let guard = 0;
+	while (guard++ < 40) {
 		if (ctx.signal?.aborted) {
 			throw new AiGenerationError("Build cancelled.", "cancelled");
 		}
-		const domain = manifest.domains[idx];
-		const phaseKey = `arch_${domain.domainKey}`;
-		const saved = await options.loadPhase?.<ArchitectureDomainDetail>(phaseKey);
-		if (saved) {
-			collectedDetails.push(saved);
-			ctx.onActivity?.({
-				kind: "checkpoint",
-				message: `Reused architecture checkpoint (${idx + 1}/${manifest.domains.length}): ${domain.domainKey}`,
-			});
-			await options.onProgress?.({
-				currentItem: domain.title,
-				requestLabel: `Reusing architecture group (${idx + 1}/${manifest.domains.length}): ${domain.domainKey}`,
-				completedSteps: idx + 1,
-				totalSteps: manifest.domains.length,
-			});
-			idx++;
-			continue;
+		const pending: Array<{ domain: ArchitectureDomainSpec; index: number }> = [];
+		for (let i = 0; i < manifest.domains.length; i++) {
+			const domain = manifest.domains[i];
+			if (detailByKey.has(domain.domainKey)) continue;
+			const phaseKey = `arch_${domain.domainKey}`;
+			const saved = await options.loadPhase?.<ArchitectureDomainDetail>(phaseKey);
+			if (saved) {
+				detailByKey.set(domain.domainKey, saved);
+				ctx.onActivity?.({
+					kind: "checkpoint",
+					message: `Reused architecture checkpoint (${detailByKey.size}/${manifest.domains.length}): ${domain.domainKey}`,
+				});
+				await options.onProgress?.({
+					currentItem: domain.title,
+					requestLabel: `Reusing architecture group (${detailByKey.size}/${manifest.domains.length}): ${domain.domainKey}`,
+					completedSteps: detailByKey.size,
+					totalSteps: manifest.domains.length,
+				});
+				continue;
+			}
+			pending.push({ domain, index: i });
+			if (pending.length >= ARCH_WAVE_CONCURRENCY) break;
 		}
+		if (pending.length === 0) break;
+
+		const completedBeforeWave = Array.from(detailByKey.values());
+		const priorPlanned = {
+			tables: [...new Set(completedBeforeWave.flatMap((d) => d.dataModel.map((t) => t.table.trim())))],
+			routes: [...new Set(completedBeforeWave.flatMap((d) => d.apiContracts.map((r) => `${r.method} ${r.path}`)))],
+		};
 
 		await options.onProgress?.({
-			currentItem: domain.title,
-			requestLabel: `Designing architecture group ${idx + 1}/${manifest.domains.length}: ${domain.domainKey}`,
-			completedSteps: idx,
+			currentItem: pending.map((p) => p.domain.domainKey).join(", "),
+			requestLabel:
+				pending.length > 1
+					? `Designing ${pending.length} architecture groups in parallel (${detailByKey.size}/${manifest.domains.length})`
+					: `Designing architecture group ${pending[0].index + 1}/${manifest.domains.length}: ${pending[0].domain.domainKey}`,
+			completedSteps: detailByKey.size,
 			totalSteps: manifest.domains.length,
 		});
 
-		const priorPlanned = {
-			tables: [...new Set(collectedDetails.flatMap((d) => d.dataModel.map((t) => t.table.trim())))],
-			routes: [...new Set(collectedDetails.flatMap((d) => d.apiContracts.map((r) => `${r.method} ${r.path}`)))],
-		};
+		const results = await Promise.allSettled(
+			pending.map(async ({ domain, index }) => {
+				const phaseKey = `arch_${domain.domainKey}`;
+				const detail = await planArchitectureDomainOnce(
+					apiKey,
+					ctx,
+					requirements,
+					blueprint,
+					domain,
+					index,
+					manifest.domains.length,
+					coordinator,
+					priorPlanned,
+				);
+				await options.savePhase?.({
+					phaseKey,
+					phaseOrder: 2,
+					status: "completed",
+					artifact: detail,
+				});
+				detailByKey.set(domain.domainKey, detail);
+				await options.onProgress?.({
+					currentItem: domain.title,
+					requestLabel: `Completed architecture group ${detailByKey.size}/${manifest.domains.length}: ${domain.title}`,
+					completedSteps: detailByKey.size,
+					totalSteps: manifest.domains.length,
+				});
+				ctx.onActivity?.({
+					kind: "checkpoint",
+					message: `Checkpoint saved: architecture group ${domain.domainKey} (${detail.moduleGroups.length} module group(s))`,
+				});
+				return detail;
+			}),
+		);
 
-		try {
-			const detail = await planArchitectureDomainOnce(
-				apiKey,
-				ctx,
-				requirements,
-				blueprint,
-				domain,
-				idx,
-				manifest.domains.length,
-				coordinator,
-				priorPlanned,
-			);
-			await options.savePhase?.({
-				phaseKey,
-				phaseOrder: 2,
-				status: "completed",
-				artifact: detail,
-			});
-			collectedDetails.push(detail);
-			await options.onProgress?.({
-				currentItem: domain.title,
-				requestLabel: `Completed architecture group ${idx + 1}/${manifest.domains.length}: ${domain.title}`,
-				completedSteps: idx + 1,
-				totalSteps: manifest.domains.length,
-			});
-			ctx.onActivity?.({
-				kind: "checkpoint",
-				message: `Checkpoint saved: architecture group ${domain.domainKey} (${detail.moduleGroups.length} module group(s))`,
-			});
-			idx++;
-		} catch (error) {
+		let manifestUpdated = false;
+		let fatalError: unknown = null;
+		for (let r = 0; r < results.length; r++) {
+			const res = results[r];
+			if (res.status !== "rejected") continue;
+			const error = res.reason;
+			const domain = pending[r].domain;
+			const phaseKey = `arch_${domain.domainKey}`;
 			const canSplitDomain =
 				(error instanceof AiGenerationError && error.reason === "truncated") ||
 				(error instanceof StructuredOutputValidationError &&
 					!ctx.signal?.aborted &&
 					(error.oversized || domain.requirementIds.length >= 6 || domain.targetPaths.length >= 6));
-			if (canSplitDomain) {
+			if (canSplitDomain && !ctx.signal?.aborted) {
 				const pair = splitArchitectureDomain(domain);
-				if (pair) {
+				const targetIdx = manifest.domains.findIndex((d) => d.domainKey === domain.domainKey);
+				if (pair && targetIdx !== -1) {
 					await options.onSplit?.(domain.domainKey, [pair[0].domainKey, pair[1].domainKey]);
-					manifest.domains.splice(idx, 1, pair[0], pair[1]);
+					manifest.domains.splice(targetIdx, 1, pair[0], pair[1]);
+					manifestUpdated = true;
 					await options.savePhase?.({ phaseKey, phaseOrder: 2, status: "split" });
-					await options.savePhase?.({
-						phaseKey: "arch_manifest",
-						phaseOrder: 2,
-						status: "completed",
-						artifact: manifest,
-					});
 					ctx.onActivity?.({
 						kind: "plan",
 						message: `Architecture group ${domain.domainKey} exceeded structured budget; split into ${pair[0].domainKey} and ${pair[1].domainKey}.`,
@@ -2637,9 +2711,28 @@ export async function planArchitecture(
 					continue;
 				}
 			}
-			throw error;
+			if (!fatalError) fatalError = error;
+		}
+		if (manifestUpdated) {
+			await options.savePhase?.({
+				phaseKey: "arch_manifest",
+				phaseOrder: 2,
+				status: "completed",
+				artifact: manifest,
+			});
+		}
+		if (fatalError) {
+			throw fatalError;
 		}
 	}
+
+	const collectedDetails: ArchitectureDomainDetail[] = manifest.domains.map((d) => {
+		const detail = detailByKey.get(d.domainKey);
+		if (!detail) {
+			throw new AiGenerationError(`Missing planned architecture domain (${d.domainKey}). Try again.`, "invalid_output");
+		}
+		return detail;
+	});
 
 	const mergedPlan = validateArchitecturePlanConsistency(
 		{
@@ -2843,7 +2936,7 @@ async function planBackendGroupOnce(
 		group.kind === "migrations"
 			? `Plan 1-2 cohesive SQL migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Include indexes, foreign keys, and realistic seed rows.`
 			: group.kind === "routes"
-				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters.`
+				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters.`
 				: group.kind === "entry"
 					? `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
 					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only). Keep imports strictly acyclic.";
@@ -2913,6 +3006,7 @@ async function planBackendGroupOnce(
 			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {
 				model: PLANNER_MODEL,
+				effort: "low",
 				label: stageKey,
 				system,
 				user,
@@ -3055,6 +3149,7 @@ export async function resolvePlannedFileCycles(input: {
 			dispatch: (correctionNote) =>
 				callModel(input.apiKey, {
 					model: PLANNER_MODEL,
+					effort: "low",
 					label: stageKey,
 					system,
 					user: correctionNote ? `${baseUser}\n\n${correctionNote}` : baseUser,
@@ -3145,93 +3240,120 @@ export async function planBackendFiles(
 		});
 	}
 
-	const allFiles: z.infer<typeof detailedPlannedFileSchema>[] = [];
-	let idx = 0;
-	while (idx < manifest.groups.length) {
+	const BACKEND_WAVE_CONCURRENCY = 3;
+	const backendByKey = new Map<string, z.infer<typeof detailedPlannedFileSchema>[]>();
+	let guard = 0;
+	while (guard++ < 40) {
 		if (ctx.signal?.aborted) {
 			throw new AiGenerationError("Build cancelled.", "cancelled");
 		}
-		const group = manifest.groups[idx];
-		const phaseKey = `backend_${group.groupKey}`;
-		const saved = await options.loadPhase?.<z.infer<typeof detailedPlannedFileSchema>[]>(phaseKey);
-		if (saved) {
-			allFiles.push(...saved);
-			ctx.onActivity?.({
-				kind: "checkpoint",
-				message: `Reused backend checkpoint: ${group.title} (${idx + 1}/${manifest.groups.length})`,
-			});
-			await options.onProgress?.({
-				currentItem: group.title,
-				requestLabel: `Reusing backend group (${idx + 1}/${manifest.groups.length}): ${group.title}`,
-				completedSteps: idx + 1,
-				totalSteps: manifest.groups.length,
-			});
-			idx++;
-			continue;
+		for (const group of manifest.groups) {
+			if (backendByKey.has(group.groupKey)) continue;
+			const phaseKey = `backend_${group.groupKey}`;
+			const saved = await options.loadPhase?.<z.infer<typeof detailedPlannedFileSchema>[]>(phaseKey);
+			if (saved) {
+				backendByKey.set(group.groupKey, saved);
+				ctx.onActivity?.({
+					kind: "checkpoint",
+					message: `Reused backend checkpoint: ${group.title} (${backendByKey.size}/${manifest.groups.length})`,
+				});
+				await options.onProgress?.({
+					currentItem: group.title,
+					requestLabel: `Reusing backend group (${backendByKey.size}/${manifest.groups.length}): ${group.title}`,
+					completedSteps: backendByKey.size,
+					totalSteps: manifest.groups.length,
+				});
+			}
 		}
 
+		const uncached = manifest.groups
+			.map((group, index) => ({ group, index }))
+			.filter(({ group }) => !backendByKey.has(group.groupKey));
+		if (uncached.length === 0) break;
+
+		const hasPreRoute = uncached.some(({ group }) => group.kind === "migrations" || group.kind === "combined");
+		const wave = hasPreRoute
+			? uncached.filter(({ group }) => group.kind === "migrations" || group.kind === "combined").slice(0, 1)
+			: uncached.some(({ group }) => group.kind === "routes")
+				? uncached.filter(({ group }) => group.kind === "routes").slice(0, BACKEND_WAVE_CONCURRENCY)
+				: uncached.filter(({ group }) => group.kind === "entry").slice(0, 1);
+
+		const priorSnapshot = manifest.groups
+			.filter((g) => backendByKey.has(g.groupKey))
+			.flatMap((g) => backendByKey.get(g.groupKey)!);
+
 		await options.onProgress?.({
-			currentItem: group.title,
+			currentItem: wave.map((w) => w.group.title).join(", "),
 			requestLabel:
-				manifest.groups.length > 1
-					? `Planning backend group ${idx + 1}/${manifest.groups.length}: ${group.title}`
-					: "Designing backend and database structure",
-			completedSteps: idx,
+				wave.length > 1
+					? `Planning ${wave.length} backend route groups in parallel (${backendByKey.size}/${manifest.groups.length})`
+					: manifest.groups.length > 1
+						? `Planning backend group ${wave[0].index + 1}/${manifest.groups.length}: ${wave[0].group.title}`
+						: "Designing backend and database structure",
+			completedSteps: backendByKey.size,
 			totalSteps: manifest.groups.length,
 		});
 
-		try {
-			const planned = await planBackendGroupOnce(
-				apiKey,
-				ctx,
-				requirements,
-				architecture,
-				group,
-				manifest,
-				allFiles,
-				coordinator,
-			);
-			await options.savePhase?.({
-				phaseKey,
-				phaseOrder: 3,
-				status: "completed",
-				artifact: planned,
-			});
-			allFiles.push(...planned);
-			await options.onProgress?.({
-				currentItem: group.title,
-				requestLabel:
-					manifest.groups.length > 1
-						? `Completed backend group ${idx + 1}/${manifest.groups.length}: ${group.title}`
-						: "Planned backend routes and migrations",
-				completedSteps: idx + 1,
-				totalSteps: manifest.groups.length,
-			});
-			if (manifest.groups.length > 1) {
-				ctx.onActivity?.({
-					kind: "checkpoint",
-					message: `Checkpoint saved: backend group ${group.groupKey} (${planned.length} file(s))`,
+		const results = await Promise.allSettled(
+			wave.map(async ({ group }) => {
+				const phaseKey = `backend_${group.groupKey}`;
+				const planned = await planBackendGroupOnce(
+					apiKey,
+					ctx,
+					requirements,
+					architecture,
+					group,
+					manifest,
+					priorSnapshot,
+					coordinator,
+				);
+				await options.savePhase?.({
+					phaseKey,
+					phaseOrder: 3,
+					status: "completed",
+					artifact: planned,
 				});
-			}
-			idx++;
-		} catch (error) {
+				backendByKey.set(group.groupKey, planned);
+				await options.onProgress?.({
+					currentItem: group.title,
+					requestLabel:
+						manifest.groups.length > 1
+							? `Completed backend group ${backendByKey.size}/${manifest.groups.length}: ${group.title}`
+							: "Planned backend routes and migrations",
+					completedSteps: backendByKey.size,
+					totalSteps: manifest.groups.length,
+				});
+				if (manifest.groups.length > 1) {
+					ctx.onActivity?.({
+						kind: "checkpoint",
+						message: `Checkpoint saved: backend group ${group.groupKey} (${planned.length} file(s))`,
+					});
+				}
+				return planned;
+			}),
+		);
+
+		let manifestUpdated = false;
+		let fatalError: unknown = null;
+		for (let r = 0; r < results.length; r++) {
+			const res = results[r];
+			if (res.status !== "rejected") continue;
+			const error = res.reason;
+			const group = wave[r].group;
+			const phaseKey = `backend_${group.groupKey}`;
 			const canSplitGroup =
 				(error instanceof AiGenerationError && error.reason === "truncated") ||
 				(error instanceof StructuredOutputValidationError &&
 					!ctx.signal?.aborted &&
 					(error.oversized || group.routes.length >= 4 || group.tables.length >= 3 || group.kind === "combined"));
-			if (canSplitGroup) {
+			if (canSplitGroup && !ctx.signal?.aborted) {
 				const pair = splitBackendGroup(group);
-				if (pair) {
+				const targetIdx = manifest.groups.findIndex((g) => g.groupKey === group.groupKey);
+				if (pair && targetIdx !== -1) {
 					await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
-					manifest.groups.splice(idx, 1, pair[0], pair[1]);
+					manifest.groups.splice(targetIdx, 1, pair[0], pair[1]);
+					manifestUpdated = true;
 					await options.savePhase?.({ phaseKey, phaseOrder: 3, status: "split" });
-					await options.savePhase?.({
-						phaseKey: "backend_manifest",
-						phaseOrder: 3,
-						status: "completed",
-						artifact: manifest,
-					});
 					ctx.onActivity?.({
 						kind: "plan",
 						message: `Backend group ${group.groupKey} exceeded structured budget; split into ${pair[0].groupKey} and ${pair[1].groupKey}.`,
@@ -3239,9 +3361,24 @@ export async function planBackendFiles(
 					continue;
 				}
 			}
-			throw error;
+			if (!fatalError) fatalError = error;
+		}
+		if (manifestUpdated) {
+			await options.savePhase?.({
+				phaseKey: "backend_manifest",
+				phaseOrder: 3,
+				status: "completed",
+				artifact: manifest,
+			});
+		}
+		if (fatalError) {
+			throw fatalError;
 		}
 	}
+
+	const allFiles: z.infer<typeof detailedPlannedFileSchema>[] = manifest.groups.flatMap(
+		(g) => backendByKey.get(g.groupKey) ?? [],
+	);
 
 	const resolvedFiles = await resolvePlannedFileCycles({
 		apiKey,
@@ -3275,7 +3412,7 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). Keep module imports strictly acyclic and include exact exports/props in interface and project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
 		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	].join("\n");
@@ -3360,6 +3497,7 @@ async function planFileGroupOnce(
 			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {
 				model: PLANNER_MODEL,
+				effort: "low",
 				label: stageKey,
 				system,
 				user: userContent(user, (group.layer === "ui" || group.layer === "pages") && !correctionNote ? ctx.images : undefined),

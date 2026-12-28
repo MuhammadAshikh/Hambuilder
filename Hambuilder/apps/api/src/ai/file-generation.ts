@@ -467,7 +467,7 @@ export async function writeFile(
 		.join("\n\n");
 	const isLeafAsset =
 		/\.(css|json|sql|md|html)$/i.test(file.path) ||
-		/(?:^|\/)types?\.(?:ts|tsx)$/i.test(file.path);
+		/(?:^|\/)(?:types?|constants?|schema|validators?)\.(?:ts|tsx)$/i.test(file.path);
 	const effort: "low" | "medium" | "high" = repairErrors ? "high" : isLeafAsset ? "low" : "medium";
 	const maxTokens = isLeafAsset && !repairErrors ? 16_000 : FILE_MAX_TOKENS;
 
@@ -578,9 +578,10 @@ export async function repairImportProblems(
 	]);
 	const packageJson = files.find((file) => file.path === "package.json")?.content ?? (await input.readExisting("package.json"));
 	const declared = declaredPackageNames(packageJson);
+	const filesByPath = new Map(files.map((file) => [file.path, file.content]));
 	const problems = new Map<string, string[]>();
 	for (const file of files) {
-		const found = findImportProblems(file, knownPaths, declared);
+		const found = findImportProblems(file, knownPaths, declared, filesByPath);
 		if (found.length > 0) problems.set(file.path, found);
 	}
 	if (problems.size === 0) return files;
@@ -613,7 +614,8 @@ export async function repairImportProblems(
 		const updated = repairedContents.get(file.path);
 		return updated !== undefined ? { path: file.path, content: updated } : file;
 	});
-	const remaining = repaired.flatMap((file) => findImportProblems(file, knownPaths, declared));
+	const repairedByPath = new Map(repaired.map((file) => [file.path, file.content]));
+	const remaining = repaired.flatMap((file) => findImportProblems(file, knownPaths, declared, repairedByPath));
 	if (remaining.length > 0) {
 		console.warn(JSON.stringify({ event: "app_import_problems_remaining", count: remaining.length, first: remaining[0] }));
 	}

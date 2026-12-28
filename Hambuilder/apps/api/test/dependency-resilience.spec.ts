@@ -138,4 +138,29 @@ describe("one import parser", () => {
 		expect(reported).toEqual(["lazy-pkg", "left-pad", "right-pad"]);
 		expect([...names]).toEqual(expect.arrayContaining(reported as string[]));
 	});
+
+	it("flags missing default exports on local source imports while allowing type imports and valid default/re-exports", () => {
+		const filesByPath = new Map<string, string>([
+			["src/pages/NamedOnly.tsx", "export function NamedOnly() { return <div />; }"],
+			["src/pages/DefaultExport.tsx", "export default function DefaultExport() { return <div />; }"],
+			["src/pages/Barrel.ts", 'export * from "./DefaultExport";'],
+		]);
+		const known = new Set(["src/App.tsx", ...filesByPath.keys()]);
+		const problems = findImportProblems(
+			{
+				path: "src/App.tsx",
+				content: [
+					'import NamedOnly from "./pages/NamedOnly";',
+					'import type TypeOnly from "./pages/NamedOnly";',
+					'import DefaultExport from "./pages/DefaultExport";',
+					'import Barrel from "./pages/Barrel";',
+				].join("\n"),
+			},
+			known,
+			new Set(),
+			filesByPath,
+		);
+		expect(problems).toHaveLength(1);
+		expect(problems[0]).toContain('imports default export from "./pages/NamedOnly" (src/pages/NamedOnly.tsx)');
+	});
 });

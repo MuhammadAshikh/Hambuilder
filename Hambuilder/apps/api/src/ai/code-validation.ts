@@ -54,11 +54,69 @@ export function declaredPackageNames(packageJson: string | null | undefined): Se
 }
 
 // Finds imports in one source file that cannot be satisfied: relative or "@/" paths with no matching project file,
-// and packages that package.json does not declare. Generated apps must not ship broken imports.
+// missing default exports on local source modules, and packages that package.json does not declare.
+function resolveLocalModulePath(fromPath: string, specifier: string, knownPaths: ReadonlySet<string>): string | null {
+	if (!specifier.startsWith("./") && !specifier.startsWith("../") && !specifier.startsWith("@/")) return null;
+	const base = specifier.startsWith("@/")
+		? normalizePath(`src/${specifier.slice(2)}`)
+		: normalizePath(`${directoryOf(fromPath)}/${specifier}`);
+	const candidates = [
+		base,
+		...RESOLVE_EXTENSIONS.map((extension) => `${base}${extension}`),
+		...RESOLVE_INDEX_FILES.map((index) => `${base}/${index}`),
+	];
+	return candidates.find((candidate) => knownPaths.has(candidate)) ?? null;
+}
+
+function defaultImportedSpecifiers(file: { path: string; content: string }): string[] {
+	const plugins = syntaxPluginsFor(file.path);
+	if (!plugins) return [];
+	try {
+		const ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
+		const specs: string[] = [];
+		for (const node of ast.program.body) {
+			if (node.type !== "ImportDeclaration") continue;
+			if (node.importKind === "type") continue;
+			const hasDefault = node.specifiers.some(
+				(s) => s.type === "ImportDefaultSpecifier" && s.local.type === "Identifier",
+			);
+			if (hasDefault && typeof node.source.value === "string") {
+				specs.push(node.source.value);
+			}
+		}
+		return specs;
+	} catch {
+		return [];
+	}
+}
+
+function moduleHasDefaultExport(filePath: string, content: string): boolean | null {
+	const plugins = syntaxPluginsFor(filePath);
+	if (!plugins) return null;
+	try {
+		const ast = parse(content, { sourceType: "module", plugins, errorRecovery: true });
+		for (const node of ast.program.body) {
+			if (node.type === "ExportDefaultDeclaration" || node.type === "ExportAllDeclaration") {
+				return true;
+			}
+			if (node.type === "ExportNamedDeclaration") {
+				for (const spec of node.specifiers) {
+					if (spec.exported.type === "Identifier" && spec.exported.name === "default") return true;
+					if (spec.exported.type === "StringLiteral" && spec.exported.value === "default") return true;
+				}
+			}
+		}
+		return false;
+	} catch {
+		return null;
+	}
+}
+
 export function findImportProblems(
 	file: { path: string; content: string },
 	knownPaths: ReadonlySet<string>,
 	declaredPackages: ReadonlySet<string> | null,
+	filesByPath?: ReadonlyMap<string, string>,
 ): string[] {
 	if (!isSourceFilePath(file.path)) return [];
 	const problems: string[] = [];
@@ -69,15 +127,7 @@ export function findImportProblems(
 		if (seen.has(key)) continue;
 		seen.add(key);
 		if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("@/")) {
-			const base = specifier.startsWith("@/")
-				? normalizePath(`src/${specifier.slice(2)}`)
-				: normalizePath(`${directoryOf(file.path)}/${specifier}`);
-			const candidates = [
-				base,
-				...RESOLVE_EXTENSIONS.map((extension) => `${base}${extension}`),
-				...RESOLVE_INDEX_FILES.map((index) => `${base}/${index}`),
-			];
-			if (!candidates.some((candidate) => knownPaths.has(candidate))) {
+			if (!resolveLocalModulePath(file.path, specifier, knownPaths)) {
 				problems.push(`${file.path}: cannot find module "${specifier}". Create that file or fix the import path.`);
 			}
 			continue;
@@ -86,6 +136,19 @@ export function findImportProblems(
 		const name = typeOnly ? null : packageNameOfSpecifier(specifier);
 		if (name && declaredPackages && !declaredPackages.has(name)) {
 			problems.push(`${file.path}: "${name}" is imported but not listed in package.json dependencies.`);
+		}
+	}
+	if (filesByPath && filesByPath.size > 0) {
+		for (const specifier of defaultImportedSpecifiers(file)) {
+			const resolved = resolveLocalModulePath(file.path, specifier, knownPaths);
+			if (!resolved || !isSourceFilePath(resolved) || resolved.endsWith(".d.ts")) continue;
+			const targetContent = filesByPath.get(resolved);
+			if (targetContent === undefined) continue;
+			if (moduleHasDefaultExport(resolved, targetContent) === false) {
+				problems.push(
+					`${file.path}: imports default export from "${specifier}" (${resolved}), but ${resolved} has no default export. Switch to a named import or add export default in ${resolved}.`,
+				);
+			}
 		}
 	}
 	return problems;
