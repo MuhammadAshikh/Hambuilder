@@ -1906,18 +1906,26 @@ async function planArchitectureDomainOnce(
 	index: number,
 	total: number,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
+	priorPlanned?: { tables: string[]; routes: string[] },
 ): Promise<ArchitectureDomainDetail> {
 	const domainReqSet = new Set(domain.requirementIds);
 	const scopedItems = (requirements.requirementItems ?? []).filter((r) => domainReqSet.has(r.id));
+	const isSplitSubdomain = (domain.depth ?? 0) > 0 || domain.domainKey.endsWith("_a") || domain.domainKey.endsWith("_b");
 	const system = [
 		"You are Hambuilder's software architect. Produce detailed dataModel, apiContracts, and moduleGroups ONLY for the requested domain.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Protected files (never touch): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so file planning never truncates.`,
+		"Be strictly concise so the full JSON fits comfortably in one response: keep each requestShape/responseShape <= 120 chars using compact TypeScript shapes (no verbose sample payloads), summary <= 80 chars, and moduleGroup description <= 120 chars.",
+		isSplitSubdomain
+			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
+			: "",
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Flag unsupported runtime capabilities explicitly instead of inventing fake implementations.",
 		...generationRules(ctx.mode),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
-	].join("\n");
+	]
+		.filter(Boolean)
+		.join("\n");
 
 	const baseUserParts = [
 		`Global architecture blueprint:\n${JSON.stringify({
@@ -1927,12 +1935,18 @@ async function planArchitectureDomainOnce(
 			sharedTypes: blueprint.sharedTypes,
 			integrationRules: blueprint.integrationRules,
 		})}`,
+		priorPlanned && (priorPlanned.tables.length > 0 || priorPlanned.routes.length > 0)
+			? `Already planned in earlier domains (do NOT re-emit unless extending a route/table specifically required here): ${JSON.stringify({
+					tables: priorPlanned.tables.slice(0, 40),
+					routes: priorPlanned.routes.slice(0, 60),
+				})}`
+			: "",
 		`Target domain (${index + 1}/${total}): ${JSON.stringify(domain)}`,
 		`Domain requirements:\n${JSON.stringify(
 			scopedItems.length > 0 ? scopedItems : requirements.mustPreserveRequirements.slice(0, 25),
 		)}`,
 		`Global constraints:\n${JSON.stringify(requirements.globalConstraints ?? requirements.constraints)}`,
-	];
+	].filter(Boolean);
 
 	const stageKey = `plan_architecture:${domain.domainKey}`;
 	return executeWithStructuredRecovery({
@@ -2076,7 +2090,7 @@ async function generateArchitectureBlueprint(
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
 					].join("\n")
 				: [
-						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (2-6 domains). Do NOT emit tables or API contracts yet.",
+						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (4-10 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
@@ -2321,11 +2335,11 @@ export async function planArchitecture(
 			collectedDetails.push(saved);
 			ctx.onActivity?.({
 				kind: "checkpoint",
-				message: `Reused architecture domain checkpoint: ${domain.title} (${idx + 1}/${manifest.domains.length})`,
+				message: `Reused architecture checkpoint (${idx + 1}/${manifest.domains.length}): ${domain.domainKey}`,
 			});
 			await options.onProgress?.({
 				currentItem: domain.title,
-				requestLabel: `Reusing architecture group (${idx + 1}/${manifest.domains.length}): ${domain.title}`,
+				requestLabel: `Reusing architecture group (${idx + 1}/${manifest.domains.length}): ${domain.domainKey}`,
 				completedSteps: idx + 1,
 				totalSteps: manifest.domains.length,
 			});
@@ -2335,10 +2349,15 @@ export async function planArchitecture(
 
 		await options.onProgress?.({
 			currentItem: domain.title,
-			requestLabel: `Designing architecture group ${idx + 1}/${manifest.domains.length}: ${domain.title}`,
+			requestLabel: `Designing architecture group ${idx + 1}/${manifest.domains.length}: ${domain.domainKey}`,
 			completedSteps: idx,
 			totalSteps: manifest.domains.length,
 		});
+
+		const priorPlanned = {
+			tables: [...new Set(collectedDetails.flatMap((d) => d.dataModel.map((t) => t.table.trim())))],
+			routes: [...new Set(collectedDetails.flatMap((d) => d.apiContracts.map((r) => `${r.method} ${r.path}`)))],
+		};
 
 		try {
 			const detail = await planArchitectureDomainOnce(
@@ -2350,6 +2369,7 @@ export async function planArchitecture(
 				idx,
 				manifest.domains.length,
 				coordinator,
+				priorPlanned,
 			);
 			await options.savePhase?.({
 				phaseKey,

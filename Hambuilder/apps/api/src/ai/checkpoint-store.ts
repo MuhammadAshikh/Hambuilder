@@ -194,6 +194,13 @@ export function toGenerationRunSummary(
 			? Math.max(0, nowMs - timing.lastPausedAt)
 			: 0;
 
+	const globalBudgetExhausted =
+		row.failureReason === "budget_exceeded" &&
+		(row.inputTokens >= MAX_BUILD_INPUT_TOKENS ||
+			row.outputTokens >= MAX_BUILD_OUTPUT_TOKENS ||
+			row.retryCount >= MAX_RETRIES_PER_BUILD ||
+			row.splitCount >= MAX_PHASE_SPLITS);
+
 	return generationRunSummarySchema.parse({
 		id: row.id,
 		projectId: row.projectId,
@@ -214,7 +221,7 @@ export function toGenerationRunSummary(
 		splitCount: row.splitCount,
 		repairCount: row.repairCount,
 		resultVersionId: row.resultVersionId,
-		resumable: !checkpointExpired && baseVersionCompatible && isResumableStatus(row.status),
+		resumable: !checkpointExpired && baseVersionCompatible && !globalBudgetExhausted && isResumableStatus(row.status),
 		activeElapsedMs: timing.accumulatedActiveMs + currentSegmentMs,
 		pausedDurationMs: timing.pausedMs + ongoingPauseMs,
 		activeSegmentStartedAt: row.status === "running" ? timing.activeSegmentStartedAt : null,

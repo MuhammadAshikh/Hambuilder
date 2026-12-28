@@ -231,9 +231,13 @@ export function LiveBuildPanel(props: {
 						<span>{formatDuration(totalElapsedMs)}</span>
 					</span>
 					{pausedDurationMs >= 1000 && props.status !== "completed" && (
-						<span className="inline-flex items-center gap-1 opacity-80" title="Time spent paused or interrupted">
+						<span className="inline-flex items-center gap-1 opacity-80" title="Time spent paused or waiting between runs">
 							<Pause size={10} aria-hidden="true" />
-							<span>Paused {formatDuration(pausedDurationMs)}</span>
+							<span>
+								{props.status === "paused"
+									? `Paused ${formatDuration(pausedDurationMs)}`
+									: `Prior pause ${formatDuration(pausedDurationMs)}`}
+							</span>
 						</span>
 					)}
 					{isActive && (

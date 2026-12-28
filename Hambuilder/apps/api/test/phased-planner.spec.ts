@@ -1451,4 +1451,87 @@ describe("phased planner", () => {
 		expect(capturedUiPrompt).toContain("Live bank settlement");
 		expect(capturedUiPrompt).toContain('"authRequired":true');
 	});
+
+	it("passes 12288 domain token budget, deduplicates prior planned tables/routes across domains, and labels reused split checkpoints distinctly", async () => {
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "AED wallet with ledger transfers",
+			mustPreserveRequirements: [
+				"[REQ-001] (backend) Foundation wallets table",
+				"[REQ-002] (backend) Ledger transfers sub-domain",
+			],
+			requirementItems: [
+				{ id: "REQ-001", category: "backend", text: "Foundation wallets table" },
+				{ id: "REQ-002", category: "backend", text: "Ledger transfers sub-domain" },
+			],
+			userRoles: ["user"],
+			dataEntities: ["wallets", "ledger_entries"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+		};
+		const activities: string[] = [];
+		const savedPhases = new Map<string, unknown>([
+			[
+				"arch_blueprint",
+				{
+					summary: "AED Wallet",
+					designTokens: "",
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					integrationRules: [],
+					unsupportedCapabilities: [],
+					domains: [
+						{ domainKey: "platform-foundation", title: "Platform Foundation", layer: "shared", description: "", requirementIds: ["REQ-001"], dependsOn: [], targetPaths: [], depth: 0 },
+						{ domainKey: "wallet-ledger_a_a", title: "Wallet Ledger (Part A)", layer: "shared", description: "", requirementIds: ["REQ-002"], dependsOn: ["platform-foundation"], targetPaths: ["src/lib/ledger.ts"], depth: 2 },
+					],
+				},
+			],
+			[
+				"arch_platform-foundation",
+				{
+					dataModel: [{ table: "wallets", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+					apiContracts: [{ method: "GET", path: "/api/wallets", authRequired: true, summary: "List wallets" }],
+					moduleGroups: [{ groupKey: "foundation", layer: "shared", description: "", targetPaths: ["src/lib/types.ts"] }],
+				},
+			],
+		]);
+
+		let capturedMaxTokens = 0;
+		let capturedUser = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { max_tokens: number; messages: Array<{ content: string }> };
+				capturedMaxTokens = body.max_tokens;
+				capturedUser = body.messages[0]?.content ?? "";
+				return modelJson({
+					dataModel: [{ table: "ledger_entries", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+					apiContracts: [{ method: "POST", path: "/api/transfers", authRequired: true, summary: "Transfer" }],
+					moduleGroups: [{ groupKey: "transfers", layer: "shared", description: "", targetPaths: ["src/lib/ledger.ts"] }],
+				});
+			}),
+		);
+
+		const plan = await planArchitecture(
+			API_KEY,
+			makeCtx({ onActivity: (a) => activities.push(a.message ?? "") }),
+			reqs,
+			{
+				complexity: "complex",
+				loadPhase: async <T>(k: string) => (savedPhases.get(k) as T | undefined) ?? null,
+				savePhase: async (p) => {
+					savedPhases.set(p.phaseKey, p.artifact);
+				},
+			},
+		);
+
+		expect(capturedMaxTokens).toBe(12288);
+		expect(capturedUser).toContain("Already planned in earlier domains");
+		expect(capturedUser).toContain("wallets");
+		expect(capturedUser).toContain("GET /api/wallets");
+		expect(activities.some((m) => m.includes("(1/2): platform-foundation"))).toBe(true);
+		expect(plan.dataModel.map((t) => t.table)).toEqual(["wallets", "ledger_entries"]);
+	});
 });

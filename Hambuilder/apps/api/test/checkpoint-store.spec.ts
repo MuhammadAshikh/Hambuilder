@@ -766,5 +766,25 @@ describe("generation checkpoint store and locking", () => {
 				nowMs: tReconcile + 4_000,
 			}),
 		).toBe(3_064_000);
+
+		// Stage split limit failure (splitCount=4 < MAX_PHASE_SPLITS=6) remains resumable once domain budgets allow recovery,
+		// whereas true global exhaustion (splitCount=6 or outputTokens>=400k) is NOT resumable.
+		const stageSplitRun = {
+			...finished!,
+			status: "failed" as const,
+			failureReason: "budget_exceeded" as const,
+			splitCount: 4,
+			outputTokens: 87_299,
+		};
+		const globalExhaustedRun = {
+			...finished!,
+			status: "failed" as const,
+			failureReason: "budget_exceeded" as const,
+			splitCount: 6,
+			outputTokens: 87_299,
+		};
+		const { toGenerationRunSummary } = await import("../src/ai/checkpoint-store");
+		expect(toGenerationRunSummary(stageSplitRun, tResume).resumable).toBe(true);
+		expect(toGenerationRunSummary(globalExhaustedRun, tResume).resumable).toBe(false);
 	});
 });
