@@ -27,6 +27,7 @@ import {
 	GenerationConflictError,
 	getGenerationRun,
 	getGenerationRunTiming,
+	inferStageFromRun,
 	loadCompletedCheckpointFiles,
 	loadCompletedPhaseArtifact,
 	loadGenerationRequest,
@@ -1094,7 +1095,7 @@ async function executeGenerationRun(
 			const postRun = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
 			const postNow = Date.now();
 			const postTiming = postRun ? getGenerationRunTiming(postRun, postNow) : null;
-			const effectiveStage: GenerationStage = activeStage ?? "analyzing_requirements";
+			const effectiveStage: GenerationStage = activeStage ?? inferStageFromRun(run, timing);
 			callbacks?.onStage?.({
 				stage: effectiveStage,
 				phaseStatus: wasCancelled ? "cancelled" : "paused",
@@ -1134,7 +1135,7 @@ async function executeGenerationRun(
 			: reason !== "budget_exceeded";
 		const failTiming = updatedFailedRun ? getGenerationRunTiming(updatedFailedRun, failNow) : null;
 		await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
-		const failStage: GenerationStage = activeStage ?? "analyzing_requirements";
+		const failStage: GenerationStage = activeStage ?? inferStageFromRun(run, timing);
 		callbacks?.onStage?.({
 			stage: failStage,
 			phaseStatus: "failed",
@@ -1438,6 +1439,7 @@ async function finalizeAndCommit(
 						organizationId: run.organizationId,
 						projectId: run.projectId,
 						runId: run.id,
+						runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
 					});
 					await updateGenerationRunState(db, {
 						projectId: run.projectId,

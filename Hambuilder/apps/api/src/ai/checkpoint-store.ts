@@ -198,6 +198,50 @@ function freezeActiveTiming(
 	};
 }
 
+export function inferStageFromRun(
+	row: Pick<typeof generationRun.$inferSelect, "currentStage" | "failedPhase">,
+	timing?: Pick<GenerationRunTiming, "activeStageKey" | "stageDurationsMs"> | null,
+): GenerationStage {
+	const directStages: GenerationStage[] = [
+		"analyzing_requirements",
+		"planning_architecture",
+		"planning_backend",
+		"planning_files",
+		"generating_files",
+		"validating_dependencies",
+		"checking_integration",
+		"repairing_errors",
+		"saving_app",
+	];
+	if (directStages.includes(row.currentStage as GenerationStage)) {
+		return row.currentStage as GenerationStage;
+	}
+	if (row.failedPhase) {
+		if (directStages.includes(row.failedPhase as GenerationStage)) {
+			return row.failedPhase as GenerationStage;
+		}
+		const p = row.failedPhase.toLowerCase();
+		if (p.startsWith("req") || p === "requirements") return "analyzing_requirements";
+		if (p.startsWith("arch") || p === "architecture") return "planning_architecture";
+		if (p.startsWith("backend") || p.startsWith("routes") || p.startsWith("db_")) return "planning_backend";
+		if (p.startsWith("files") || p === "ordered_plan" || p === "legacy_plan") return "planning_files";
+		if (p.startsWith("repair")) return "repairing_errors";
+	}
+	if (timing?.activeStageKey && directStages.includes(timing.activeStageKey)) {
+		return timing.activeStageKey;
+	}
+	if (timing?.stageDurationsMs) {
+		let latest: GenerationStage | null = null;
+		for (const s of directStages) {
+			if (Object.prototype.hasOwnProperty.call(timing.stageDurationsMs, s)) {
+				latest = s;
+			}
+		}
+		if (latest) return latest;
+	}
+	return "analyzing_requirements";
+}
+
 export function snapshotStageDurations(
 	timing: GenerationRunTiming,
 	status: GenerationRunStatus,
@@ -1462,10 +1506,12 @@ export async function assertCumulativeAiBudgets(
 			if (run.retryCount + run.reservedRetries >= (input.runRetryLimit ?? MAX_RETRIES_PER_BUILD)) {
 				throw new AiGenerationError("Build reached its retry budget.", "budget_exceeded");
 			}
-			if (run.splitCount >= (input.runSplitLimit ?? MAX_PHASE_SPLITS)) {
+			// Split and repair counts cap *further splits* and *further AI repairs* when those paths run,
+			// rather than blocking resume or unrelated stages when prior splits already finished.
+			if (input.runSplitLimit !== undefined && run.splitCount >= input.runSplitLimit) {
 				throw new AiGenerationError("Build reached its adaptive phase-split budget.", "budget_exceeded");
 			}
-			if (run.repairCount >= (input.runRepairLimit ?? MAX_REPAIR_PASSES_PER_BUILD)) {
+			if (input.runRepairLimit !== undefined && run.repairCount >= input.runRepairLimit) {
 				throw new AiGenerationError("Build reached its repair budget.", "budget_exceeded");
 			}
 		}

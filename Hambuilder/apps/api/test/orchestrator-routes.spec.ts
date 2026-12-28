@@ -2578,4 +2578,125 @@ describe("orchestrated phased generation routes", () => {
 		expect(sseText).toContain('"revisionNumber":1');
 		expect(sseText).toContain('"phaseStatus":"completed"');
 	});
+
+	it("resumes non-splitting stages cleanly even when splitCount has already reached MAX_PHASE_SPLITS and reports inferred failed stage accurately", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Split Count At Cap Resume");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const { savePhaseCheckpoint, acquireGenerationLock, updateGenerationRunState } = await import("../src/ai/checkpoint-store");
+
+		const t0 = Date.now() - 120_000;
+		const runId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Build a secure AED wallet", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+		const lock = await acquireGenerationLock(db, { projectId, runId, userId: projRow.createdBy, nowMs: t0, ttlMs: 300_000 });
+		for (const [phaseKey, phaseOrder, artifact, stage, prevCompleted, elapsed] of [
+			["requirements", 1, sampleRequirements(true), "planning_architecture", "analyzing_requirements", 20_000],
+			[
+				"architecture",
+				2,
+				{
+					...sampleArchitecture(true),
+					moduleGroups: [{ groupKey: "auth-gate-ui", layer: "ui", description: "Auth gate UI", targetPaths: ["src/Home.tsx"] }],
+				},
+				"planning_backend",
+				"planning_architecture",
+				50_000,
+			],
+			[
+				"backend",
+				3,
+				[{ path: "src/server/routes.ts", action: "edit", purpose: "Mount routes", interface: "routes", imports: [] }],
+				"planning_files",
+				"planning_backend",
+				80_000,
+			],
+		] as const) {
+			await savePhaseCheckpoint(db, env.STORAGE, {
+				orgId: projRow.organizationId,
+				projectId,
+				runId,
+				fencingToken: lock.fencingToken,
+				phaseKey,
+				phaseOrder,
+				status: "completed",
+				artifact,
+				nowMs: t0 + elapsed,
+			});
+			await updateGenerationRunState(db, {
+				projectId,
+				runId,
+				fencingToken: lock.fencingToken,
+				currentStage: stage,
+				lastCompletedStage: prevCompleted,
+				nowMs: t0 + elapsed,
+			});
+		}
+
+		// Simulate prior splits reaching MAX_PHASE_SPLITS (6) on an invalid_output failure during files_auth-gate-ui
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			status: "failed",
+			currentStage: "failed",
+			lastCompletedStage: "planning_backend",
+			failureReason: "invalid_output",
+			failedPhase: "files_auth-gate-ui",
+			splitCountIncrement: 6,
+			errorMessage: "Previous invalid output failure.",
+			nowMs: t0 + 95_000,
+		});
+
+		const { inferStageFromRun } = await import("../src/ai/checkpoint-store");
+		expect(
+			inferStageFromRun(
+				{ currentStage: "failed", failedPhase: "files_auth-gate-ui" },
+				{ activeStageKey: null, stageDurationsMs: {} },
+			),
+		).toBe("planning_files");
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+					});
+				}
+				if (user.includes("src/server/routes.ts")) {
+					return aiJsonResponse("export function registerRoutes() {}\n");
+				}
+				return aiJsonResponse('export function Home({ onSignOut }: { onSignOut: () => void }) { return <main><button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(sseText).toContain('"revisionNumber":1');
+		expect(sseText).toContain('"phaseStatus":"completed"');
+	});
 });

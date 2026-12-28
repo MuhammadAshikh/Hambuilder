@@ -23,6 +23,7 @@ import {
 	getGenerationRun,
 	getGenerationRunTiming,
 	getReconciledGenerationSummary,
+	inferStageFromRun,
 	listReconciledGenerationSummaries,
 	recordAiUsageAndRetries,
 	StaleGenerationExecutionError,
@@ -365,15 +366,9 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				? await getGenerationRun(drizzle(context.env.DB), projectId, runId).catch(() => null)
 				: null;
 		const existingTiming = existingRun ? getGenerationRunTiming(existingRun) : null;
-		const initialStage =
-			existingRun &&
-			existingRun.currentStage !== "failed" &&
-			existingRun.currentStage !== "cancelled" &&
-			existingRun.currentStage !== "completed"
-				? existingRun.currentStage
-				: existingTiming?.activeStageKey ?? "analyzing_requirements";
+		const initialStage = existingRun ? inferStageFromRun(existingRun, existingTiming) : "analyzing_requirements";
 		return streamSseOperation(context, execute, {
-			stage: initialStage as GenerationProgressEvent["stage"],
+			stage: initialStage,
 			...(existingTiming
 				? {
 						priorActiveMs: existingTiming.accumulatedActiveMs,
