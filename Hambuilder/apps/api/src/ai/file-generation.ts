@@ -152,6 +152,7 @@ export async function callModel(
 		model?: string;
 		effort?: "high";
 		system: string;
+		cachedContext?: string;
 		user: string | unknown[];
 		maxTokens: number;
 		timeoutMs: number;
@@ -199,8 +200,13 @@ export async function callModel(
 						model: options.model ?? ANTHROPIC_MODEL,
 						max_tokens: options.maxTokens,
 						...(options.effort ? { output_config: { effort: options.effort } } : {}),
-						// Cache the shared rules so the parallel file requests reuse them.
-						system: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
+						// Cache the shared rules (and optional immutable build brief) across parallel file requests.
+						system: options.cachedContext
+							? [
+									{ type: "text", text: options.system },
+									{ type: "text", text: options.cachedContext, cache_control: { type: "ephemeral" } },
+								]
+							: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
 						messages: [{ role: "user", content: options.user }],
 					}),
 					signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
@@ -417,11 +423,19 @@ export async function writeFile(
 	].join("\n");
 	const planLines = contextPlan.files
 		.filter((item) => item.action !== "delete")
-		.map((item) => `- ${item.path}: ${item.purpose}${item.interface ? ` | interface: ${item.interface}` : ""}`)
+		.map((item) => {
+			const isTarget = item.path === file.path;
+			const iface = isTarget
+				? item.interface
+				: item.interface.length > 400
+					? `${item.interface.slice(0, 397)}...`
+					: item.interface;
+			const purpose = isTarget || !iface ? `: ${item.purpose}` : "";
+			return `- ${item.path}${purpose}${iface ? ` | interface: ${iface}` : ""}`;
+		})
 		.join("\n");
+	const cachedContext = [`User request:\n${input.prompt}`, `App summary: ${plan.summary}`].join("\n\n");
 	const user = [
-		`User request:\n${input.prompt}`,
-		`App summary: ${plan.summary}`,
 		planLines ? `Relevant file interfaces:\n${planLines}` : "",
 		options?.extraContext ?? "",
 		`Target file: ${file.path}\nTarget purpose: ${file.purpose}\nTarget interface: ${file.interface}`,
@@ -437,6 +451,7 @@ export async function writeFile(
 		.join("\n\n");
 	const { text, truncated } = await callModel(apiKey, {
 		system,
+		cachedContext,
 		user: userContent(user, includeImages ? input.images : undefined),
 		effort: "high",
 		maxTokens: FILE_MAX_TOKENS,

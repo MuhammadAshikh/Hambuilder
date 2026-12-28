@@ -2740,9 +2740,9 @@ function validateAndOrderBackendFiles(
 		}
 
 		if (safePath.startsWith("migrations/") && raw.action === "create") {
-			// Guarantee unique sequential migration numbering across split backend groups.
-			const suffixMatch = /^migrations\/\d+_(.*)$/.exec(safePath);
-			const suffix = suffixMatch ? suffixMatch[1] : safePath.slice("migrations/".length);
+			// Flatten nested migration subdirectories and guarantee unique sequential migration numbering across split groups.
+			const baseName = safePath.split("/").pop() || "migration.sql";
+			const suffix = baseName.replace(/^\d+_/, "") || "schema.sql";
 			safePath = `migrations/${String(migSeq++).padStart(4, "0")}_${suffix}`;
 		}
 
@@ -3056,7 +3056,41 @@ async function planFileGroupOnce(
 					.map((r) => `- [${r.id}] (${r.category}) ${r.text}`)
 			: requirements.mustPreserveRequirements.map((r) => `- ${r}`);
 	const globalConstraintsList = (requirements.globalConstraints ?? requirements.constraints).map((c) => `- ${c}`);
-	const backendSummary = backendFiles.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n");
+	const isContractHeavy = architecture.apiContracts.length > 10;
+	const groupKeywords = `${group.groupKey} ${group.description} ${group.targetPaths.join(" ")}`
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((w) => w.length >= 3);
+	const formattedContracts = (() => {
+		if (!isContractHeavy || group.layer === "entry") {
+			return `API contracts: ${JSON.stringify(architecture.apiContracts)}`;
+		}
+		const matching: ArchitecturePlan["apiContracts"] = [];
+		const compactIndex: string[] = [];
+		for (const c of architecture.apiContracts) {
+			const hay = `${c.path} ${c.summary}`.toLowerCase();
+			if (matching.length < 16 && groupKeywords.some((kw) => hay.includes(kw))) {
+				matching.push(c);
+			} else {
+				compactIndex.push(`${c.method} ${c.path} (auth:${c.authRequired})`);
+			}
+		}
+		return [
+			matching.length ? `Relevant API contracts:\n${JSON.stringify(matching)}` : "",
+			compactIndex.length ? `Other API endpoints:\n${compactIndex.join("\n")}` : "",
+		]
+			.filter(Boolean)
+			.join("\n");
+	})();
+	const backendSummary = backendFiles
+		.map((f) => {
+			if (backendFiles.length <= 10 || f.path === "src/server/routes.ts" || f.path.startsWith("src/types/")) {
+				return `- ${f.path}: ${f.interface || f.purpose}`;
+			}
+			const sig = f.interface || f.purpose;
+			return `- ${f.path}: ${sig.length > 220 ? `${sig.slice(0, 217)}...` : sig}`;
+		})
+		.join("\n");
 	const baseUserParts = [
 		`Module group: ${group.groupKey} (layer: ${group.layer})`,
 		`Group goal: ${group.description}`,
@@ -3064,7 +3098,7 @@ async function planFileGroupOnce(
 		`Design tokens: ${architecture.designTokens}`,
 		`Auth & security: ${JSON.stringify(architecture.authAndSecurity)}`,
 		`Shared types: ${JSON.stringify(architecture.sharedTypes)}`,
-		`API contracts: ${JSON.stringify(architecture.apiContracts)}`,
+		formattedContracts,
 		architecture.integrationRules?.length
 			? `Integration rules: ${JSON.stringify(architecture.integrationRules)}`
 			: "",
@@ -3278,6 +3312,13 @@ export function validateAndOrderPlan(input: {
 	const existingSet = new Set(input.existingPaths);
 	const deduped = new Map<string, z.infer<typeof detailedPlannedFileSchema>>();
 
+	const usedMigrationNumbers = new Set<number>();
+	let nextSeq = nextMigrationNumberFromPaths(input.existingPaths);
+	for (const p of input.existingPaths) {
+		const m = /^migrations\/(\d+)_/.exec(p);
+		if (m) usedMigrationNumbers.add(Number.parseInt(m[1], 10));
+	}
+
 	for (const raw of input.files) {
 		let safePath: string;
 		try {
@@ -3289,6 +3330,18 @@ export function validateAndOrderPlan(input: {
 		// Never allow editing or deleting/removing an existing migration file.
 		if (safePath.startsWith("migrations/") && existingSet.has(safePath) && (raw.action === "edit" || raw.action === "delete")) {
 			continue;
+		}
+		if (safePath.startsWith("migrations/") && raw.action === "create") {
+			const baseName = safePath.split("/").pop() || "migration.sql";
+			const parsedNumMatch = /^(\d+)_(.*)$/.exec(baseName);
+			let num = parsedNumMatch ? Number.parseInt(parsedNumMatch[1], 10) : nextSeq;
+			const suffix = (parsedNumMatch ? parsedNumMatch[2] : baseName) || "schema.sql";
+			if (!Number.isFinite(num) || usedMigrationNumbers.has(num) || num < nextSeq) {
+				while (usedMigrationNumbers.has(nextSeq)) nextSeq++;
+				num = nextSeq++;
+			}
+			usedMigrationNumbers.add(num);
+			safePath = `migrations/${String(num).padStart(4, "0")}_${suffix}`;
 		}
 		if (!deduped.has(safePath)) {
 			deduped.set(safePath, { ...raw, path: safePath });
@@ -3380,18 +3433,28 @@ export function scopedPlanForFile(
 		const resolved = resolvePlannedImport(target.path, spec, known);
 		if (resolved) directDeps.add(resolved);
 	}
-	const relevant = allFiles.filter(
-		(file) =>
-			file.action !== "delete" &&
-			(file.path === target.path ||
-				directDeps.has(file.path) ||
-				file.wave === 0 ||
-				file.path.startsWith("src/server/") ||
-				file.path === "src/lib/api.ts"),
-	);
+	const isMigrationTarget = target.path.startsWith("migrations/");
+	const isServerTarget = target.path.startsWith("src/server/") || target.path === "src/index.ts";
+	const isApiClientTarget = target.path === "src/lib/api.ts";
+
+	const relevant = allFiles.filter((file) => {
+		if (file.action === "delete") return false;
+		if (file.path === target.path || directDeps.has(file.path)) return true;
+		if (isMigrationTarget) {
+			return file.path.startsWith("migrations/");
+		}
+		if (file.wave === 0 && !file.path.startsWith("migrations/")) return true;
+		if (isServerTarget) {
+			return file.path === "src/server/routes.ts";
+		}
+		if (isApiClientTarget) {
+			return file.path === "src/server/routes.ts" || file.path.startsWith("src/types/");
+		}
+		return file.path === "src/lib/api.ts";
+	});
 	return {
 		summary,
-		files: (relevant.length > 0 ? relevant : allFiles.slice(0, 15)).map((f) => ({
+		files: (relevant.length > 0 ? relevant : allFiles.slice(0, 12)).map((f) => ({
 			path: f.path,
 			action: f.action,
 			purpose: f.purpose,

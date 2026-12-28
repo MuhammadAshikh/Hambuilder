@@ -1848,4 +1848,119 @@ describe("phased planner", () => {
 		expect(planned).toHaveLength(1);
 		expect(planned[0].purpose.length).toBeGreaterThan(1500);
 	});
+
+	it("scopes large-build file context tightly without dumping all server modules, compacts large API contracts, and flattens nested migrations", async () => {
+		const serverModules = Array.from({ length: 30 }, (_, i) => ({
+			path: `src/server/domain_${i}.ts`,
+			action: "create" as const,
+			purpose: `Domain ${i}`,
+			interface: `registerDomain${i}Routes()`,
+			imports: [] as string[],
+			wave: 1,
+		}));
+		const allFiles = [
+			{ path: "src/types/wallet.ts", action: "create" as const, purpose: "Types", interface: "Wallet", imports: [], wave: 0 },
+			{ path: "migrations/0003_wallets.sql", action: "create" as const, purpose: "Wallets SQL", interface: "", imports: [], wave: 0 },
+			...serverModules,
+			{
+				path: "src/server/routes.ts",
+				action: "edit" as const,
+				purpose: "Entry router",
+				interface: "registerRoutes(app)",
+				imports: ["./domain_0"],
+				wave: 2,
+			},
+			{
+				path: "src/lib/api.ts",
+				action: "create" as const,
+				purpose: "Client API",
+				interface: "getWallets()",
+				imports: ["../types/wallet"],
+				wave: 1,
+			},
+			{
+				path: "src/components/WalletCard.tsx",
+				action: "create" as const,
+				purpose: "Card",
+				interface: "WalletCard()",
+				imports: ["../lib/api", "../types/wallet"],
+				wave: 2,
+			},
+		];
+
+		// Migration target never receives 30 src/server/*.ts modules
+		const migScope = scopedPlanForFile(allFiles, allFiles[1], "Summary");
+		expect(migScope.files.map((f) => f.path)).toEqual(["migrations/0003_wallets.sql"]);
+
+		// UI component receives only itself, direct deps (api.ts, types/wallet.ts), NOT all 30 internal server modules
+		const uiTarget = allFiles[allFiles.length - 1];
+		const uiScope = scopedPlanForFile(allFiles, uiTarget, "Summary");
+		expect(uiScope.files.map((f) => f.path)).toEqual([
+			"src/types/wallet.ts",
+			"src/lib/api.ts",
+			"src/components/WalletCard.tsx",
+		]);
+
+		// Server module receives only itself, shared types, routes.ts (not 29 unrelated sibling modules)
+		const srvScope = scopedPlanForFile(allFiles, serverModules[5], "Summary");
+		expect(srvScope.files.map((f) => f.path)).toEqual([
+			"src/types/wallet.ts",
+			"src/server/domain_5.ts",
+			"src/server/routes.ts",
+		]);
+
+		// Nested migration directories flatten sequentially without collisions
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				modelJson({
+					files: [
+						{
+							path: "migrations/0009_sandbox/0009_sandbox_seed.sql",
+							action: "create",
+							purpose: "Seed",
+							interface: "",
+							imports: [],
+						},
+						{
+							path: "migrations/0009_sandbox_extra.sql",
+							action: "create",
+							purpose: "Extra",
+							interface: "",
+							imports: [],
+						},
+					],
+				}),
+			),
+		);
+		const reqs: RequirementsRecord = {
+			appTitle: "AED",
+			summary: "AED",
+			mustPreserveRequirements: ["Seed"],
+			requirementItems: [{ id: "REQ-1", category: "backend", text: "Seed" }],
+			userRoles: ["user"],
+			dataEntities: ["wallets"],
+			authRequired: false,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+			globalConstraints: [],
+		};
+		const arch: ArchitecturePlan = {
+			summary: "AED",
+			designTokens: "",
+			dataModel: [{ table: "wallets", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+			apiContracts: [],
+			authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+			sharedTypes: [],
+			integrationRules: [],
+			unsupportedCapabilities: [],
+			moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/App.tsx"] }],
+		};
+		const backendPlanned = await planBackendFiles(API_KEY, makeCtx(), reqs, arch, { complexity: "simple" });
+		expect(backendPlanned.map((f) => f.path)).toEqual([
+			"migrations/0003_sandbox_seed.sql",
+			"migrations/0004_sandbox_extra.sql",
+		]);
+	});
 });
