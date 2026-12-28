@@ -12,6 +12,7 @@ import {
 	type AiCallReserveHook,
 	AiGenerationError,
 	generateStructuredAppChanges,
+	selectDesignDirection,
 	type GenerationMode,
 	type ImageInput,
 } from "./anthropic";
@@ -545,6 +546,7 @@ async function executeGenerationRun(
 				existingPaths,
 				protectedPaths,
 				mode: run.mode,
+				designDirection: selectDesignDirection(combinedPrompt) || undefined,
 				images: request.images,
 				lookupPackage: input.lookupPackage,
 				readExisting,
@@ -642,6 +644,7 @@ async function executeGenerationRun(
 				existingPaths,
 				protectedPaths,
 				mode: run.mode,
+				designDirection: selectDesignDirection(combinedPrompt) || undefined,
 				images: request.images,
 				lookupPackage: input.lookupPackage,
 				readExisting,
@@ -1043,12 +1046,20 @@ async function executeGenerationRun(
 			});
 		}
 
+		const designBrief = [
+			architecture.designTokens ? `Planned design tokens: ${architecture.designTokens}` : "",
+			selectDesignDirection(plannerCtx.prompt),
+		]
+			.filter(Boolean)
+			.join("\n");
+
 		const genInput: GenerationInput = {
 			prompt: plannerCtx.prompt,
 			templateName: template.name,
 			existingPaths,
 			protectedPaths,
 			mode,
+			designDirection: designBrief || undefined,
 			images: request.images,
 			lookupPackage: input.lookupPackage,
 			readExisting,

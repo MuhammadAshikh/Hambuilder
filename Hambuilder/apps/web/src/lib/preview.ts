@@ -343,6 +343,22 @@ window.addEventListener("unhandledrejection", function (event) {
 // Builds the srcdoc for the preview iframe. Returns null when there is nothing to show.
 // - React/TS projects: compiled in the browser by previewRuntime (multi-file, npm packages via ESM CDN).
 // - Static sites: index.html with its local CSS and JS inlined.
+function collectFontLinks(indexHtml?: string): string[] {
+	if (!indexHtml) return [];
+	const links: string[] = [];
+	for (const match of indexHtml.matchAll(/<link\b[^>]*\bhref=["'](https:\/\/fonts\.(?:googleapis|bunny)\.(?:com|net)\/[^"']+)["'][^>]*>/gi)) {
+		const url = match[1].replace(/["<>]/g, "");
+		links.push(`<link rel="stylesheet" href="${url}" />`);
+	}
+	return links;
+}
+
+function titleFromIndexHtml(indexHtml?: string): string {
+	const match = indexHtml ? /<title>([^<]{1,120})<\/title>/i.exec(indexHtml) : null;
+	const raw = match?.[1]?.trim() || "App Preview";
+	return raw.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" })[c] ?? c);
+}
+
 export function buildMultiFilePreviewHtml(files: Record<string, string>): string | null {
 	const indexHtml = files["index.html"];
 	const dependencies = parsePackageDependencies(files);
@@ -392,14 +408,22 @@ window.__hbStyle = function (path) {
 				.join("\n")
 		: "";
 
+	const fontLinks = collectFontLinks(indexHtml);
+	const fontTags = fontLinks.length
+		? `${fontLinks.some((t) => t.includes("fonts.googleapis.com")) ? '<link rel="preconnect" href="https://fonts.googleapis.com" />\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />\n' : ""}${fontLinks.join("\n")}`
+		: '<link rel="preconnect" href="https://fonts.googleapis.com" />\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />\n<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" />';
+	const pageTitle = titleFromIndexHtml(indexHtml);
+
 	return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${pageTitle}</title>
+${fontTags}
 ${hasTailwind ? '<script src="https://cdn.tailwindcss.com"></script>' : ""}
 <script crossorigin src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
-<style>body { margin: 0; }</style>
+<style>*, *::before, *::after { box-sizing: border-box; } body { margin: 0; font-family: "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }</style>
 <script>${PREVIEW_BRIDGE_SCRIPT}</script>
 <script>${PREVIEW_ERROR_SCRIPT}</script>
 <script>${styleLoader}

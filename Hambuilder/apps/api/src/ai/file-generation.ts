@@ -38,6 +38,7 @@ const MAX_PLANNED_FILES = 60;
 const MAX_SUMMARY_CHARS = 6000;
 // Template placeholder text that must never reach a finished app.
 const PLACEHOLDER_PATTERN = /Starter App|Starter item|Replace with your own data|lorem ipsum/i;
+const NATIVE_MODAL_PATTERN = /(?:window\s*\.\s*)?\b(?:alert|confirm|prompt)\s*\(/;
 // Shared quality bar for the planner and every file writer. It raises output quality without a bigger model.
 export const QUALITY_BAR = [
 	"Quality bar: build a finished product for this exact use case, not a starter or demo. Use realistic domain content and sample data instead of placeholders. Every screen handles loading, empty, error and success states. The layout is responsive for phones and desktops, with clear navigation, consistent spacing and accessible labels.",
@@ -71,9 +72,16 @@ const messageSchema = z.object({
 });
 
 export function placeholderProblems(path: string, content: string): string[] {
-	return PLACEHOLDER_PATTERN.test(content)
-		? [`${path} still contains template placeholder text. Replace it with real content for this app.`]
-		: [];
+	const problems: string[] = [];
+	if (PLACEHOLDER_PATTERN.test(content)) {
+		problems.push(`${path} still contains template placeholder text. Replace it with real content for this app.`);
+	}
+	if (/\.(tsx|jsx)$/i.test(path) && NATIVE_MODAL_PATTERN.test(content)) {
+		problems.push(
+			`${path} calls native alert()/confirm()/prompt(), which is blocked in sandboxed previews. Replace it with an accessible in-app confirmation modal or banner.`,
+		);
+	}
+	return problems;
 }
 
 export type { GenerationActivity } from "@hambuilder/shared-types";
@@ -90,6 +98,8 @@ export type GenerationInput = {
 	protectedPaths?: string[];
 	// Frontend-only projects get rules without backend or sign-in; fullstack projects get the full set.
 	mode?: GenerationMode;
+	// Curated or planned design system tokens shared via ephemeral prompt cache across parallel wave files.
+	designDirection?: string;
 	// Screenshots or mockups the user attached to the request.
 	images?: ImageInput[];
 	// Registry metadata for choosing versions of packages the generated code imports.
@@ -358,7 +368,7 @@ export async function planApp(apiKey: string, input: GenerationInput): Promise<A
 			`Protected files (template-owned; never plan them): ${(input.protectedPaths ?? []).join(", ") || "none"}. ${input.mode === "frontend" ? "Build the feature in src/App.tsx and components under src/components/." : "Build the feature screens in src/Home.tsx and its components, and backend routes in src/server/routes.ts."}`,
 			...QUALITY_BAR,
 		"Before listing files, decide the design direction: palette, type scale, spacing, radius, and component style. Name it in the summary and make every file use the same tokens and classes so the app looks like one product.",
-		...generationRules(input.mode ?? "fullstack"),
+		...generationRules(input.mode ?? "fullstack", input.prompt),
 		'Respond ONLY with valid JSON: {"summary": string, "files": [{"path": string, "action": "create" | "edit" | "delete", "purpose": string, "interface": string}]}.',
 	].join("\n");
 	const { text, truncated } = await callModel(apiKey, {
@@ -419,7 +429,7 @@ export async function writeFile(
 		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define.",
 		...QUALITY_BAR,
 		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
-		...generationRules(input.mode ?? "fullstack"),
+		...generationRules(input.mode ?? "fullstack", input.prompt),
 	].join("\n");
 	const planLines = contextPlan.files
 		.filter((item) => item.action !== "delete")
@@ -434,7 +444,13 @@ export async function writeFile(
 			return `- ${item.path}${purpose}${iface ? ` | interface: ${iface}` : ""}`;
 		})
 		.join("\n");
-	const cachedContext = [`User request:\n${input.prompt}`, `App summary: ${plan.summary}`].join("\n\n");
+	const cachedContext = [
+		`User request:\n${input.prompt}`,
+		`App summary: ${plan.summary}`,
+		input.designDirection ? `Design system & tokens (follow strictly for visual consistency):\n${input.designDirection}` : "",
+	]
+		.filter(Boolean)
+		.join("\n\n");
 	const user = [
 		planLines ? `Relevant file interfaces:\n${planLines}` : "",
 		options?.extraContext ?? "",

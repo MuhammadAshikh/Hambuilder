@@ -5,6 +5,8 @@ import {
 	ANTHROPIC_MODEL,
 	AiGenerationError,
 	generationRules,
+	selectDesignDirection,
+	shouldPrioritizeUiUx,
 	userContent,
 	type GenerationMode,
 	type ImageInput,
@@ -1257,8 +1259,15 @@ async function extractRequirementsGroupOnce(
 		"Capture every functional rule, security control, business rule, backend/data rule, and negative constraint ('never'/'do not').",
 		"Allowed category values ONLY: functional, security, business, backend, ui, constraint.",
 		"If screenshots or mockups are attached, capture their layout, color palette, navigation, and components in visualRequirements.",
+		ctx.templateId !== "hono-api"
+			? shouldPrioritizeUiUx(ctx.prompt)
+				? "UI/UX PRIORITY: Always populate concrete visualRequirements (purposeful domain palette, typography feel, navigation/layout hierarchy, responsive behavior, and key loading/empty/error UX states) even if the user prompt focuses briefly on features."
+				: "UI/UX DE-EMPHASIZED BY USER: Keep visualRequirements minimal and focus requirement detail on the technical/non-UI domain specified by the user."
+			: "",
 		`Respond ONLY with valid JSON: ${REQUIREMENTS_GROUP_SCHEMA_DESC}`,
-	].join("\n");
+	]
+		.filter(Boolean)
+		.join("\n");
 
 	const baseUserParts = [
 		singleChunk ? "" : outline ? `Application section outline (context only): ${outline}` : "",
@@ -2185,7 +2194,7 @@ async function generateArchitectureBlueprint(
 						`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so downstream file planning never truncates.`,
-						...generationRules(ctx.mode),
+						...generationRules(ctx.mode, ctx.prompt),
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
 					].join("\n")
 				: [
@@ -2193,9 +2202,16 @@ async function generateArchitectureBlueprint(
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
+						ctx.templateId !== "hono-api"
+							? shouldPrioritizeUiUx(ctx.prompt)
+								? `UI/UX PRIORITY: Define cohesive, domain-specific designTokens (background/surface/accent hex palette, typography scale, spacing/radius rhythm, navigation structure) and organize UI domains for polished, responsive user workflows. ${selectDesignDirection(ctx.prompt)}`
+								: "UI/UX DE-EMPHASIZED BY USER: Keep designTokens brief and allocate domains primarily to the technical concerns requested by the user."
+							: "",
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
 						`Respond ONLY with compact valid JSON: ${ARCH_BLUEPRINT_SCHEMA_DESC}.`,
-					].join("\n");
+					]
+						.filter(Boolean)
+						.join("\n");
 
 		const baseUser =
 			mode === "minimal"
@@ -3260,7 +3276,7 @@ async function planFileGroupOnce(
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). Keep module imports strictly acyclic and include exact exports/props in interface and project-relative imports in imports.`,
-		...generationRules(ctx.mode),
+		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	].join("\n");
 

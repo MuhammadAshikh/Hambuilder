@@ -39,12 +39,14 @@ describe("preview bundling and runtime resilience", () => {
 			"package.json": JSON.stringify({
 				dependencies: { react: "19.3.1", "react-dom": "19.3.1" },
 			}),
-			"index.html": '<!doctype html><html><body><div id="root"></div><script type="module" src="./src/main.tsx"></script></body></html>',
+			"index.html": '<!doctype html><html><head><title>AED Ledger</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@500;700&display=swap" /></head><body><div id="root"></div><script type="module" src="./src/main.tsx"></script></body></html>',
 			"src/main.tsx": 'import "./App";',
 			"src/App.tsx": "export default function App() { return <div>OK</div>; }",
 		});
 		expect(html).toContain('"entries":["src/main.tsx"]');
 		expect(html).toContain('"mountApp":null');
+		expect(html).toContain("<title>AED Ledger</title>");
+		expect(html).toContain("fonts.googleapis.com/css2?family=DM+Sans");
 
 		const runtimeSrc = previewRuntime.toString();
 		expect(runtimeSrc).toContain('importKind === "type"');

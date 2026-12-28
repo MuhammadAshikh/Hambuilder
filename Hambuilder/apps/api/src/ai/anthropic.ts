@@ -604,11 +604,59 @@ const BACKEND_RULE_PREFIXES = [
 	"Never put secrets",
 ];
 
-export function generationRules(mode: GenerationMode): string[] {
-	if (mode === "fullstack") return APP_GENERATION_RULES;
+const UI_UX_DEFOCUS_PATTERNS = [
+	/\b(?:defocus|de-focus|deprioritize|de-prioritize|ignore|skip|omit|don'?t\s+(?:focus|optimize|prioritize|spend\s+(?:effort|tokens))(?:\s+on)?)\s+(?:the\s+)?(?:ui\/?ux|ui\s+and\s+ux|ui|ux|visual\s+design|styling|aesthetics|frontend\s+polish)\b/i,
+	/\bfocus\s+(?:only|solely|exclusively|purely)\s+on\s+(?:the\s+)?(?:backend|api|database|sql|schema|logic|security|performance|algorithms?|data\s+model)\b/i,
+	/\b(?:focus\s+on\s+.{1,60}\s+)?instead\s+of\s+(?:the\s+)?(?:ui\/?ux|ui|ux|styling|visual\s+design)\b/i,
+	/\bminimal\s+(?:unpolished|barebones|basic)\s+(?:ui|interface|frontend)\b/i,
+];
+
+export function shouldPrioritizeUiUx(prompt?: string): boolean {
+	if (!prompt?.trim()) return true;
+	return !UI_UX_DEFOCUS_PATTERNS.some((pattern) => pattern.test(prompt));
+}
+
+export function selectDesignDirection(prompt?: string): string {
+	if (!shouldPrioritizeUiUx(prompt)) return "";
+	const lower = (prompt ?? "").toLowerCase();
+	const prefix =
+		"Honor exact hex colors, theme polarity (light/dark), or visual styles named by the user first; otherwise apply this cohesive domain design system:";
+	if (/\b(wallet|ledger|fintech|bank|payment|checkout|invoice|payroll|expense|treasury|trading|crypto)\b/.test(lower)) {
+		return `${prefix} Financial precision aesthetic — crisp alabaster canvas (#F8FAFC) with elevated pure-white surfaces (#FFFFFF), 1px slate hairlines (#E2E8F0), high-contrast ink (#0F172A / #475569), deep emerald primary accent (#047857 hover #065F46), Google Font pairing "Plus Jakarta Sans" + "JetBrains Mono", tabular-nums for every monetary/numeric figure, compact KPI strip above the primary ledger table, and semantic status pills.`;
+	}
+	if (/\b(message|messaging|chat|inbox|realtime|forum|community|social|comments|dm|thread)\b/.test(lower)) {
+		return `${prefix} Tactile conversational workspace — warm stone canvas (#F7F3EE) with crisp white message surfaces (#FFFFFF), subtle warm borders (#E7E0D8), deep charcoal ink (#1C1917), rich terracotta/cobalt brand accent, Google Font "Inter" or "DM Sans", master-detail or focused thread shell with sticky compose dock, sender badges, relative timestamps, and instant inline optimistic feedback.`;
+	}
+	if (/\b(health|medical|clinic|habit|fitness|wellness|journal|recipe|yoga|booking|spa|appointment)\b/.test(lower)) {
+		return `${prefix} Calm studio aesthetic — soft off-white canvas (#FAF9F6), elevated paper cards (#FFFFFF), subtle stone borders (#E5E7EB), deep forest/teal accent (#0F766E hover #115E59), generous breathing room (24px–32px section padding), "Plus Jakarta Sans" headings with tight tracking, clear streak/progress indicators, and frictionless single-click actions.`;
+	}
+	if (/\b(analytics|dashboard|crm|inventory|admin|ops|monitor|telemetry|pipeline|erp|ticket|support|hr)\b/.test(lower)) {
+		return `${prefix} High-craft workspace console — crisp light workspace (#F8FAFC canvas, #FFFFFF elevated panels, #E2E8F0 1px borders) or obsidian dark console when requested, indigo-free primary cobalt/teal accent (#0F766E or #2563EB), Google Font "Inter" + "JetBrains Mono" with tabular-nums, persistent left navigation rail + clean top context bar with search/primary CTA, and compact scannable rows.`;
+	}
+	return `${prefix} Modern editorial craft — clean bright canvas (#FAFAFA), layered elevated white surfaces (#FFFFFF) with 1px neutral hairlines (#E4E4E7), high-contrast ink (#09090B / #52525B), distinctive single brand accent tailored to the product topic (avoid default Indigo+Slate boilerplate), "Plus Jakarta Sans" headings with tight tracking (-0.025em), intentional above-the-fold focal hierarchy, and balanced whitespace.`;
+}
+
+export function uiUxGuidanceRules(prompt?: string): string[] {
+	if (shouldPrioritizeUiUx(prompt)) {
+		const direction = selectDesignDirection(prompt);
+		return [
+			"UI/UX PRIORITY: Treat visual craft, hierarchy, and usability as a primary deliverable. Establish a cohesive domain-tailored visual system (3-level surface hierarchy with 1px borders and restrained shadows, >= 4.5:1 text contrast, clear typography scale with tight headings and tabular-nums on metrics, clear focal hierarchy above the fold, and intentional navigation layout instead of repetitive card stacks).",
+			"UX COMPLETENESS & PREVIEWS: Make every interactive flow effortless from 375px mobile to 1440px desktop (zero horizontal scroll, >= 40px comfortable touch targets, clear primary CTA, focus-visible rings, accessible labels). Include realistic content, crisp loading skeletons, actionable empty states with a primary next step, inline validation errors, smooth hover/disabled transitions, and accessible in-app confirmation dialogs/toasts. NEVER call window.alert(), window.confirm(), or window.prompt() (sandboxed previews block native dialogs).",
+			...(direction ? [`DESIGN DIRECTION: ${direction}`] : []),
+		];
+	}
+	return [
+		"UI/UX DE-EMPHASIZED BY USER: Keep the UI minimal, clean, and strictly functional without extra visual polish overhead, and prioritize the user's specified technical focus.",
+	];
+}
+
+export function generationRules(mode: GenerationMode, prompt?: string): string[] {
+	const uiRules = uiUxGuidanceRules(prompt);
+	if (mode === "fullstack") return [...APP_GENERATION_RULES, ...uiRules];
 	return [
 		...APP_GENERATION_RULES.filter((rule) => !BACKEND_RULE_PREFIXES.some((prefix) => rule.startsWith(prefix))),
 		"This project is a React, Vite and Tailwind frontend with no backend and no sign-in. src/App.tsx is the entry point: it has a default export and renders the whole feature, directly or through components it imports from src/components/. Every new component must be imported and rendered by a file reachable from src/App.tsx. Do not call /api routes, add sign-in, or store user data on a server.",
+		...uiRules,
 	];
 }
 
@@ -665,7 +713,7 @@ export async function generateStructuredAppChanges(
 		"You are Hambuilder's full-stack code generator.",
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
-		...generationRules(input.mode ?? "fullstack"),
+		...generationRules(input.mode ?? "fullstack", input.prompt),
 		'The "summary" field must describe what was actually built or changed in past tense (e.g. "Added...", "Updated..."), not restate the user prompt. Never mention Cloudflare, Hono, D1, Wrangler, or infrastructure names in "summary".',
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
