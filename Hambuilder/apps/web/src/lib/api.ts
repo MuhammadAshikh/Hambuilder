@@ -421,10 +421,30 @@ export async function provisionProjectDatabase(projectId: string): Promise<Proje
 	return getProjectDatabase(projectId);
 }
 
+const pendingPreviewSyncs = new Map<string, Promise<void>>();
+
 // Applies the head version's migrations to the browser database. Runs after each build and before the panel opens.
 export async function syncPreviewDatabase(projectId: string): Promise<void> {
-	const files = await loadHeadFiles(projectId);
-	await syncPreviewMigrations(projectId, files);
+	const syncPromise = (async () => {
+		const files = await loadHeadFiles(projectId);
+		await syncPreviewMigrations(projectId, files);
+	})();
+	pendingPreviewSyncs.set(projectId, syncPromise);
+	try {
+		await syncPromise;
+	} finally {
+		if (pendingPreviewSyncs.get(projectId) === syncPromise) {
+			pendingPreviewSyncs.delete(projectId);
+		}
+	}
+}
+
+// Ensures any in-flight migration sync for this project has completed before preview API calls read/write sql.js.
+export async function ensurePreviewDatabaseReady(projectId: string): Promise<void> {
+	const existing = pendingPreviewSyncs.get(projectId);
+	if (existing) {
+		await existing.catch(() => undefined);
+	}
 }
 
 // The head version's files. A project with no saved version has none yet.

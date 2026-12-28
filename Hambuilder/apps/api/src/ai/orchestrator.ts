@@ -64,7 +64,6 @@ import {
 import {
 	MAX_ARCH_CUMULATIVE_SPLITS,
 	MAX_BACKEND_CUMULATIVE_SPLITS,
-	MAX_BUILD_WALL_MS,
 	MAX_FILES_PER_BUILD,
 	MAX_FILES_PER_GENERATION_WAVE,
 	MAX_FILES_PER_PROJECT,
@@ -158,13 +157,6 @@ function buildAuthNote(stack: StackSelection): string {
 	return stack.auth
 		? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
 		: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
-}
-
-class ExecutionTimeSliceError extends Error {
-	constructor() {
-		super("Build paused after 15-minute execution slice — completed phases and files are saved. Click Resume build to continue.");
-		this.name = "ExecutionTimeSliceError";
-	}
 }
 
 export async function startOrchestratedGeneration(
@@ -459,9 +451,6 @@ async function executeGenerationRun(
 
 	const beforeAiCall = async () => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
-			throw new ExecutionTimeSliceError();
-		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
 		await assertCumulativeAiBudgets(db, {
 			organizationId: run.organizationId,
@@ -473,16 +462,13 @@ async function executeGenerationRun(
 	// Atomic per-call reservation: serializes token & retry budgets across parallel workers in D1.
 	const reserveCall: AiCallReserveHook = async (info) => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
-			throw new ExecutionTimeSliceError();
-		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
 		const reservation = await reserveAiCallBudget(db, {
 			organizationId: run.organizationId,
 			projectId: run.projectId,
 			runId: run.id,
 			reserveInputTokens: info.estimatedInputTokens,
-			reserveOutputTokens: Math.min(info.maxOutputTokens, 16_000),
+			reserveOutputTokens: Math.min(info.maxOutputTokens, 6_000),
 			isRetry: info.isRetry,
 		});
 		return async (outcome) => {
@@ -1151,49 +1137,6 @@ async function executeGenerationRun(
 		}
 		if (error instanceof StaleGenerationExecutionError || error instanceof GenerationConflictError) {
 			throw error;
-		}
-		if (error instanceof ExecutionTimeSliceError) {
-			const pauseNow = Date.now();
-			const pauseStage: GenerationStage = activeStage ?? inferStageFromRun(run, timing);
-			await updateGenerationRunState(db, {
-				projectId: run.projectId,
-				runId: run.id,
-				status: "paused",
-				currentStage: pauseStage,
-				lastCompletedStage,
-				failureReason: "timeout",
-				failedPhase: activePhaseKey,
-				errorMessage: error.message,
-				nowMs: pauseNow,
-			}).catch(() => undefined);
-			const pausedRow = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
-			const pausedTiming = pausedRow ? getGenerationRunTiming(pausedRow, pauseNow) : null;
-			await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
-			callbacks?.onStage?.({
-				stage: pauseStage,
-				phaseStatus: "paused",
-				stageStartedAt,
-				runStartedAt,
-				priorActiveMs: pausedTiming?.accumulatedActiveMs ?? priorActiveMs + Math.max(0, pauseNow - runStartedAt),
-				pausedDurationMs: pausedTiming?.pausedMs ?? runPausedMs,
-				lastCompletedStage: pausedTiming?.lastCompletedStage ?? lastCompletedStage,
-				stageDurationsMs: pausedTiming?.stageDurationsMs ?? snapshotStageDurations(pauseNow),
-				currentItem: activePhaseKey,
-				reason: "timeout",
-				resumable: true,
-				errorMessage: error.message,
-			});
-			console.info(
-				JSON.stringify({
-					event: "orchestrated_generation_paused_execution_slice",
-					runId: run.id,
-					projectId: run.projectId,
-					stage: pauseStage,
-					phase: activePhaseKey,
-					durationMs: Date.now() - runStartedAt,
-				}),
-			);
-			throw new AiGenerationError(error.message, "timeout");
 		}
 		if (isDailyQuotaBudgetError(error)) {
 			const failNow = Date.now();

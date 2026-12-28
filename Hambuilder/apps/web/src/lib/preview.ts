@@ -174,7 +174,21 @@ function projectPathFor(reference: string, files: Record<string, string>): strin
 // Finds the module entry the project's index.html loads, e.g. <script type="module" src="/src/main.tsx">.
 function moduleEntryFromIndex(indexHtml: string): string | null {
 	const match = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["']/i.exec(indexHtml);
-	return match ? match[1].replace(/^\/+/, "") : null;
+	return match ? match[1].replace(/^\.?\/+/, "") : null;
+}
+
+function collectFallbackStylesheets(files: Record<string, string>, indexHtml?: string): string[] {
+	const candidates = new Set<string>();
+	if (indexHtml) {
+		for (const match of indexHtml.matchAll(/<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=["']([^"']+)["'][^>]*>/gi)) {
+			const resolved = projectPathFor(match[1], files);
+			if (resolved) candidates.add(resolved);
+		}
+	}
+	for (const fallback of ["src/index.css", "src/styles.css", "src/App.css"]) {
+		if (Object.prototype.hasOwnProperty.call(files, fallback)) candidates.add(fallback);
+	}
+	return [...candidates];
 }
 
 const SCRIPT_ENTRY_CANDIDATES = [
@@ -232,8 +246,14 @@ const PREVIEW_BRIDGE_SCRIPT = `
     return bytes;
   }
   // FormData (file uploads) is sent to the parent as JSON with each file's bytes in base64.
-  function encodeBody(body) {
+  function encodeBody(body, input) {
     if (typeof body === "string") return Promise.resolve(body);
+    if (!body && typeof Request !== "undefined" && input instanceof Request) {
+      if (input.method !== "GET" && input.method !== "HEAD") {
+        return input.clone().text().then(function (t) { return t || null; }).catch(function () { return null; });
+      }
+      return Promise.resolve(null);
+    }
     if (typeof FormData === "undefined" || !(body instanceof FormData)) return Promise.resolve(null);
     var entries = [];
     body.forEach(function (value, key) { entries.push({ key: key, value: value }); });
@@ -254,14 +274,17 @@ const PREVIEW_BRIDGE_SCRIPT = `
   window.fetch = function (input, init) {
     var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
     var pathname = "";
+    var search = "";
     try {
-      pathname = new URL(String(input && input.url ? input.url : input), document.baseURI).pathname;
+      var parsedUrl = new URL(String(input && input.url ? input.url : input), document.baseURI);
+      pathname = parsedUrl.pathname;
+      search = parsedUrl.search || "";
     } catch (error) {
       return Promise.reject(error);
     }
     if (pathname.indexOf("/api/") !== 0) return nativeFetch.apply(window, arguments);
     var id = ++nextId;
-    return encodeBody(init && init.body).then(function (body) {
+    return encodeBody(init && init.body, input).then(function (body) {
       return new Promise(function (resolve) {
         pending[id] = function (reply) {
           if (reply.body && reply.body.__binary) {
@@ -287,6 +310,7 @@ const PREVIEW_BRIDGE_SCRIPT = `
           id: id,
           method: method,
           pathname: pathname,
+          search: search,
           body: body
         }, "*");
       });
@@ -295,21 +319,25 @@ const PREVIEW_BRIDGE_SCRIPT = `
 })();`;
 
 const PREVIEW_ERROR_SCRIPT = `
-window.__hbShowError = function (message) {
+window.__hbShowError = function (message, detail) {
   var root = document.getElementById("root") || document.body;
   var pre = document.createElement("pre");
   pre.style.cssText = "color:#f87171;background:#111;padding:16px;margin:0;white-space:pre-wrap;font:13px/1.5 monospace;min-height:100vh";
-  pre.textContent = "Preview error: " + message;
+  pre.textContent = "Preview error: " + message + (detail ? "\\n\\n" + String(detail) : "");
   root.replaceChildren(pre);
   // Lets the builder repair a missing package declaration and reload the preview.
-  window.parent.postMessage({ type: "hambuilder-preview-error", message: String(message) }, "*");
+  window.parent.postMessage({ type: "hambuilder-preview-error", message: String(message), detail: detail ? String(detail) : undefined }, "*");
 };
 window.addEventListener("error", function (event) {
-  window.__hbShowError(event.message || "Unknown error");
+  var loc = event.filename ? event.filename + (event.lineno ? ":" + event.lineno + (event.colno ? ":" + event.colno : "") : "") : "";
+  var detail = (event.error && event.error.stack) || loc || "";
+  window.__hbShowError(event.message || "Unknown error", detail);
 });
 window.addEventListener("unhandledrejection", function (event) {
   var reason = event.reason;
-  window.__hbShowError(reason && reason.message ? reason.message : String(reason));
+  var msg = reason && reason.message ? reason.message : String(reason);
+  var detail = reason && reason.stack ? reason.stack : "";
+  window.__hbShowError(msg, detail);
 });`;
 
 // Builds the srcdoc for the preview iframe. Returns null when there is nothing to show.
@@ -347,11 +375,22 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 		mountApp: entryIsValid ? null : appComponent,
 	};
 	const hasTailwind = Object.values(files).some((content) => /\bclassName=|\bclass=/.test(content));
-	const styleLoader = `window.__hbStyle = function (path) {
+	const styleLoader = `window.__hbLoadedStyles = {};
+window.__hbStyle = function (path) {
+  if (window.__hbLoadedStyles[path]) return;
+  window.__hbLoadedStyles[path] = true;
+  var raw = (${JSON.stringify(files).replace(/</g, "\\u003c")})[path] || "";
+  var cleaned = raw.replace(/@import\\s+["']tailwindcss[^"']*["']\\s*;?/gi, "");
+  if (!cleaned.trim()) return;
   var style = document.createElement("style");
-  style.textContent = ${JSON.stringify(files).replace(/</g, "\\u003c")}[path] || "";
+  style.textContent = cleaned;
   document.head.appendChild(style);
 };`;
+	const fallbackStyles = !entryIsValid
+		? collectFallbackStylesheets(files, indexHtml)
+				.map((path) => `window.__hbStyle(${JSON.stringify(path)});`)
+				.join("\n")
+		: "";
 
 	return `<!doctype html>
 <html lang="en">
@@ -363,7 +402,8 @@ ${hasTailwind ? '<script src="https://cdn.tailwindcss.com"></script>' : ""}
 <style>body { margin: 0; }</style>
 <script>${PREVIEW_BRIDGE_SCRIPT}</script>
 <script>${PREVIEW_ERROR_SCRIPT}</script>
-<script>${styleLoader}</script>
+<script>${styleLoader}
+${fallbackStyles}</script>
 </head>
 <body>
 <div id="root"></div>

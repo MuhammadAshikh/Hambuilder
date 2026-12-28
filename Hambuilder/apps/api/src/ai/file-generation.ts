@@ -150,7 +150,7 @@ export async function callModel(
 	apiKey: string,
 	options: {
 		model?: string;
-		effort?: "high";
+		effort?: "low" | "medium" | "high";
 		system: string;
 		cachedContext?: string;
 		user: string | unknown[];
@@ -449,12 +449,18 @@ export async function writeFile(
 	]
 		.filter(Boolean)
 		.join("\n\n");
+	const isLeafAsset =
+		/\.(css|json|sql|md|html)$/i.test(file.path) ||
+		/(?:^|\/)types?\.(?:ts|tsx)$/i.test(file.path);
+	const effort: "low" | "medium" | "high" = repairErrors ? "high" : isLeafAsset ? "low" : "medium";
+	const maxTokens = isLeafAsset && !repairErrors ? 16_000 : FILE_MAX_TOKENS;
+
 	const { text, truncated } = await callModel(apiKey, {
 		system,
 		cachedContext,
 		user: userContent(user, includeImages ? input.images : undefined),
-		effort: "high",
-		maxTokens: FILE_MAX_TOKENS,
+		effort,
+		maxTokens,
 		timeoutMs: FILE_TIMEOUT_MS,
 		label: file.path,
 		signal,

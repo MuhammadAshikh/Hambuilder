@@ -2898,7 +2898,7 @@ describe("orchestrated phased generation routes", () => {
 		}
 	});
 
-	it("pauses cleanly when hitting the 15-minute execution time slice and resumes without repeating completed phases", async () => {
+	it("runs long >15m builds continuously without artificial wall-clock pause and uses tiered effort with 6k wave output reservation", async () => {
 		vi.spyOn(console, "info").mockImplementation(() => {});
 		vi.spyOn(console, "warn").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
@@ -2907,23 +2907,22 @@ describe("orchestrated phased generation routes", () => {
 		vi.setSystemTime(startNow);
 
 		try {
-			const { cookie, projectId } = await createUserProject("Time Slice Pause App");
+			const { cookie, projectId } = await createUserProject("Continuous Long Build App");
 			const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
-			let reqCalls = 0;
+			const seenEfforts: Array<{ label: string; effort?: string }> = [];
 
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
 					const body = JSON.parse(String(init?.body)) as {
+						output_config?: { effort?: string };
 						system: Array<{ text: string }>;
 						messages: Array<{ content: string }>;
 					};
 					const sys = body.system[0]?.text ?? "";
 					const user = body.messages[0]?.content ?? "";
 					if (sys.includes("requirements analyst")) {
-						reqCalls += 1;
-						// Simulate periodic 30s lock lease renewals keeping the lock alive across a 16-minute build
-						// so requirements checkpoints cleanly and the next phase trips MAX_BUILD_WALL_MS (15m).
+						// Advance system clock past 16 minutes while keeping lock alive; build must NOT pause at 15m.
 						const db = drizzle(env.DB);
 						const jumpedMs = Date.now() + 16 * 60 * 1000;
 						await db
@@ -2932,7 +2931,7 @@ describe("orchestrated phased generation routes", () => {
 							.where(eq(projectGenerationLock.projectId, projectId));
 						vi.setSystemTime(new Date(jumpedMs));
 						return aiJsonResponse({
-							appTitle: "Time Slice Pause App",
+							appTitle: "Continuous Long Build App",
 							groupSummary: "Dashboard requirements",
 							requirements: [
 								{
@@ -2958,18 +2957,26 @@ describe("orchestrated phased generation routes", () => {
 									groupKey: "ui",
 									layer: "ui",
 									description: "Single UI group",
-									targetPaths: ["src/Home.tsx"],
+									targetPaths: ["src/index.css", "src/Home.tsx"],
 								},
 							],
 						});
 					}
 					if (sys.includes("frontend & shared-module planner") || sys.includes("file planner")) {
 						return aiJsonResponse({
-							files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+							files: [
+								{ path: "src/index.css", action: "create", purpose: "Styles", interface: "styles", imports: [] },
+								{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: ["./index.css"] },
+							],
 						});
 					}
-					if (user.includes("src/Home.tsx")) {
-						return aiJsonResponse("export function Home() { return <main>Resumed After 15m Slice</main>; }\n");
+					if (user.includes("Target file: src/index.css")) {
+						seenEfforts.push({ label: "css", effort: body.output_config?.effort });
+						return aiJsonResponse("body { background: #fff; }\n");
+					}
+					if (user.includes("Target file: src/Home.tsx")) {
+						seenEfforts.push({ label: "tsx", effort: body.output_config?.effort });
+						return aiJsonResponse('import "./index.css";\nexport function Home() { return <main>Continuous Build</main>; }\n');
 					}
 					return aiJsonResponse({});
 				}),
@@ -2994,42 +3001,11 @@ describe("orchestrated phased generation routes", () => {
 			);
 			expect(genRes.status).toBe(200);
 			const genSse = await genRes.text();
-			expect(genSse).toContain('"phaseStatus":"paused"');
-			expect(genSse).toContain('"resumable":true');
-			expect(genSse).toContain("15-minute execution slice");
-			expect(reqCalls).toBe(1);
-
-			const listRes = await app.request(
-				`${API_ORIGIN}/api/projects/${projectId}/generations`,
-				{ method: "GET", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
-				aiEnv,
-			);
-			const listJson = (await listRes.json()) as {
-				runs: Array<{ id: string; status: string; resumable: boolean; errorMessage: string | null }>;
-			};
-			expect(listJson.runs[0]?.status).toBe("paused");
-			expect(listJson.runs[0]?.resumable).toBe(true);
-			expect(listJson.runs[0]?.errorMessage).toContain("15-minute execution slice");
-
-			const resumeRes = await app.request(
-				`${API_ORIGIN}/api/projects/${projectId}/generations/${listJson.runs[0]!.id}/resume`,
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Origin: APP_ORIGIN,
-						Accept: "text/event-stream",
-						Cookie: cookie,
-					},
-				},
-				aiEnv,
-			);
-			expect(resumeRes.status).toBe(200);
-			const resumeSse = await resumeRes.text();
-			expect(resumeSse).toContain('"revisionNumber":1');
-			expect(resumeSse).toContain('"phaseStatus":"completed"');
-			// Requirements checkpoint was reused without repeating the requirements call.
-			expect(reqCalls).toBe(1);
+			expect(genSse).not.toContain('"phaseStatus":"paused"');
+			expect(genSse).toContain('"revisionNumber":1');
+			expect(genSse).toContain('"phaseStatus":"completed"');
+			expect(seenEfforts.find((e) => e.label === "css")?.effort).toBe("low");
+			expect(seenEfforts.find((e) => e.label === "tsx")?.effort).toBe("medium");
 		} finally {
 			vi.useRealTimers();
 		}

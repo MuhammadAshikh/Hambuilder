@@ -40,7 +40,8 @@ const VERSION_SPEC = /^[\^~]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
 // Returns the exact version a manifest specifier pins to, or null when the specifier is not pinnable
 // (for example "latest", "*", ">=1", "^5", a git URL or a file path).
-export function pinnedVersionOf(spec: string): string | null {
+export function pinnedVersionOf(spec: unknown): string | null {
+	if (typeof spec !== "string") return null;
 	const match = VERSION_SPEC.exec(spec.trim());
 	return match ? match[1] : null;
 }

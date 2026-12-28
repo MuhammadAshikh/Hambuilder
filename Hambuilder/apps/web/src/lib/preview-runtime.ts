@@ -205,13 +205,42 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 						}
 					},
 					ImportDeclaration(path: any) {
+						if (path.node.importKind === "type") return;
+						const specifiers = path.node.specifiers;
+						if (Array.isArray(specifiers) && specifiers.length > 0 && specifiers.every((s: any) => s?.importKind === "type")) {
+							return;
+						}
 						rewrite(path.node.source);
 					},
 					ExportNamedDeclaration(path: any) {
+						if (path.node.exportKind === "type") return;
 						rewrite(path.node.source);
 					},
 					ExportAllDeclaration(path: any) {
+						if (path.node.exportKind === "type") return;
 						rewrite(path.node.source);
+					},
+					MemberExpression(path: any) {
+						const obj = path.node.object;
+						const prop = path.node.property;
+						if (
+							obj?.type === "MetaProperty" &&
+							obj.meta?.name === "import" &&
+							obj.property?.name === "meta" &&
+							!path.node.computed &&
+							prop?.type === "Identifier" &&
+							prop.name === "env"
+						) {
+							path.replaceWith(
+								t.objectExpression([
+									t.objectProperty(t.identifier("MODE"), t.stringLiteral("development")),
+									t.objectProperty(t.identifier("DEV"), t.booleanLiteral(true)),
+									t.objectProperty(t.identifier("PROD"), t.booleanLiteral(false)),
+									t.objectProperty(t.identifier("SSR"), t.booleanLiteral(false)),
+									t.objectProperty(t.identifier("BASE_URL"), t.stringLiteral("/")),
+								]),
+							);
+						}
 					},
 					CallExpression(path: any) {
 						const arg = path.node.arguments[0];
@@ -238,14 +267,14 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 	}
 
 	function compileAsset(path: string): string {
-		const content = files[path];
+		const content = files[path] ?? "";
 		if (path.endsWith(".css")) {
 			const modular = /\.module\.css$/.test(path);
 			return `window.__hbStyle(${JSON.stringify(path)});\nexport default ${
 				modular ? "new Proxy({}, { get: (_, key) => String(key) })" : "{}"
 			};`;
 		}
-		if (path.endsWith(".json")) return `export default ${content};`;
+		if (path.endsWith(".json")) return `export default ${content.trim() || "{}"};`;
 		if (path.endsWith(".svg")) {
 			return `export default ${JSON.stringify(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`)};`;
 		}
@@ -268,7 +297,7 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 				const message = error instanceof Error ? error.message : String(error);
 				throw new Error(message.startsWith(path) ? message : `${path}: ${message}`);
 			}
-			imports[LOCAL_PREFIX + path] = blobUrl(code);
+			imports[LOCAL_PREFIX + path] = blobUrl(`${code}\n//# sourceURL=${path}`);
 			queue.push(...pending);
 		}
 	} catch (error) {
@@ -289,11 +318,20 @@ const App = mod.default ?? mod.App;
 if (typeof App !== "function" && typeof App !== "object") {
   throw new Error(${JSON.stringify(`${config.mountApp} must export a default component.`)});
 }
-const { createElement } = await import("react");
+const { Component, createElement } = await import("react");
 const { createRoot } = await import("react-dom/client");
+class __HbErrorBoundary extends Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error, info) {
+    const detail = [error && error.stack, info && info.componentStack].filter(Boolean).join("\\n");
+    if (window.__hbShowError) window.__hbShowError(error && error.message ? error.message : String(error), detail);
+  }
+  render() { return this.state.error ? null : this.props.children; }
+}
 let root = document.getElementById("root");
 if (!root) { root = document.createElement("div"); root.id = "root"; document.body.appendChild(root); }
-createRoot(root).render(createElement(App));`;
+createRoot(root).render(createElement(__HbErrorBoundary, null, createElement(App)));`;
 	}
 	const bootUrl = blobUrl(`${boot}\nexport {};`);
 	// Dynamic import from a classic script gives a catchable promise for network and link errors.

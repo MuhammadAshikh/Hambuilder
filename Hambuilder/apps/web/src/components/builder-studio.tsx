@@ -46,6 +46,7 @@ import {
 	createProjectDatabaseRow,
 	deleteProjectDatabaseRow,
 	deployProject,
+	ensurePreviewDatabaseReady,
 	exportProjectBundle,
 	generateProjectApp,
 	GenerationRequestError,
@@ -151,7 +152,7 @@ const DATABASE_SECTIONS: { id: DatabaseSection; label: string }[] = [
 // Production runs on Cloudflare only for these sections. The rest of the cloud is in the Preview environment.
 const PRODUCTION_CLOUD_SECTIONS: DatabaseSection[] = ["overview", "secret", "deploy"];
 
-type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; body: string | null };
+type PreviewApiRequest = { type: string; id: number; method: string; pathname: string; search?: string; body: string | null };
 
 // Sign-in tokens for each project's preview, held only in this tab. A reload signs the preview out.
 const previewAuthTokens = new Map<string, string>();
@@ -234,16 +235,56 @@ async function answerPreviewNestedRequest(
 }
 
 // Answers a request from the generated app's preview from the project's preview database.
-// /api/health is always ok; /api/<table>[/<rowKey>] maps to that table's rows.
+// /api/health is always ok; /api/realtime/<table>[/<afterId>] polls new rows; /api/<table>[/<rowKey>] maps to rows.
 async function answerPreviewApiRequest(
 	projectId: string,
 	method: string,
 	pathname: string,
+	search: string | undefined,
 	body: string | null,
 ): Promise<{ status: number; body: unknown }> {
+	await ensurePreviewDatabaseReady(projectId);
+	const params = new URLSearchParams(search ?? "");
 	const segments = pathname.replace(/^\/api\//, "").split("/").filter(Boolean).map(decodeURIComponent);
 	if (segments.length === 1 && segments[0] === "health" && method === "GET") {
 		return { status: 200, body: { status: "ok" } };
+	}
+	if (
+		method === "GET" &&
+		((segments[0] === "realtime" && (segments.length === 2 || segments.length === 3)) ||
+			(segments.length === 2 && segments[1] === "realtime"))
+	) {
+		const database = await getProjectDatabase(projectId);
+		const tableNames = database.tables.map((t) => t.name);
+		const targetSegment = segments[0] === "realtime" ? segments[1] : segments[0];
+		const targetTable = database.provisioned
+			? resolvePreviewTableName(targetSegment, tableNames)
+			: null;
+		if (!targetTable || RESERVED_PREVIEW_TABLES.includes(targetTable)) {
+			return { status: 404, body: { error: `No preview table matches ${pathname}.` } };
+		}
+		const tableInfo = await getProjectDatabaseTable(projectId, targetTable, { limit: 1, offset: 0 });
+		const afterRaw =
+			(segments[0] === "realtime" ? segments[2] : undefined) ??
+			params.get("afterId") ??
+			params.get("after") ??
+			"";
+		const afterNum = Number(afterRaw);
+		const hasId = tableInfo.columns.includes("id");
+		if (hasId && afterRaw !== "" && Number.isFinite(afterNum)) {
+			const result = await runPreviewQuestion(
+				projectId,
+				`SELECT * FROM "${targetTable}" WHERE "id" > ${Math.floor(afterNum)} ORDER BY "id" ASC LIMIT 100`,
+			);
+			return { status: 200, body: result.rows };
+		}
+		const page = await getProjectDatabaseTable(projectId, targetTable, {
+			limit: 100,
+			offset: 0,
+			sort: hasId ? "id" : undefined,
+			direction: "asc",
+		});
+		return { status: 200, body: page.rows };
 	}
 	if (segments.length === 3) {
 		return answerPreviewNestedRequest(projectId, method, pathname, segments, body);
@@ -268,12 +309,17 @@ async function answerPreviewApiRequest(
 	}
 
 	if (RESERVED_PREVIEW_TABLES.includes(tableName)) {
-			return { status: 403, body: { error: `/api/${resource} is reserved for sign-in and is not served by the preview API.` } };
-		}
+		return { status: 403, body: { error: `/api/${resource} is reserved for sign-in and is not served by the preview API.` } };
+	}
 
-		let values: Record<string, unknown> = {};
+	let values: Record<string, unknown> = {};
 	if (body) {
-		const parsed: unknown = JSON.parse(body);
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			return { status: 400, body: { error: "Request body must be valid JSON." } };
+		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 			return { status: 400, body: { error: "Request body must be a JSON object." } };
 		}
@@ -284,7 +330,32 @@ async function answerPreviewApiRequest(
 	switch (method) {
 		case "GET":
 			if (rowKey === undefined) {
-				return { status: 200, body: (await getProjectDatabaseTable(projectId, tableName)).rows };
+				const rawLimit = Number(params.get("limit"));
+				const rawOffset = Number(params.get("offset"));
+				const dirParam = (params.get("direction") ?? params.get("order") ?? "").toLowerCase();
+				const afterRaw = params.get("afterId") ?? params.get("after");
+				if (afterRaw !== null && Number.isFinite(Number(afterRaw))) {
+					const tableInfo = await getProjectDatabaseTable(projectId, tableName, { limit: 1, offset: 0 });
+					if (tableInfo.columns.includes("id")) {
+						const res = await runPreviewQuestion(
+							projectId,
+							`SELECT * FROM "${tableName}" WHERE "id" > ${Math.floor(Number(afterRaw))} ORDER BY "id" ASC LIMIT 100`,
+						);
+						return { status: 200, body: res.rows };
+					}
+				}
+				return {
+					status: 200,
+					body: (
+						await getProjectDatabaseTable(projectId, tableName, {
+							limit: Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, rawLimit) : 100,
+							offset: Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0,
+							search: params.get("search") ?? params.get("q") ?? undefined,
+							sort: params.get("sort") ?? undefined,
+							direction: dirParam === "asc" || dirParam === "desc" ? dirParam : undefined,
+						})
+					).rows,
+				};
 			}
 			return { status: 200, body: await getProjectDatabaseRow(projectId, tableName, rowKey) };
 		case "POST":
@@ -1410,7 +1481,7 @@ export function BuilderStudio({
 			const reply = (status: number, body: unknown) =>
 				frame.contentWindow?.postMessage({ type: "hambuilder-preview-api-result", id: data.id, status, body }, "*");
 			try {
-				const result = await answerPreviewApiRequest(projectId, data.method, data.pathname, data.body);
+				const result = await answerPreviewApiRequest(projectId, data.method, data.pathname, data.search, data.body);
 				reply(result.status, result.body);
 			} catch (error) {
 				reply(400, { error: error instanceof Error ? error.message : "Preview database request failed." });
@@ -2553,7 +2624,7 @@ export function BuilderStudio({
 									<div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
 										{previewHtml ? (
 											<iframe
-												key={`${selectedPath}-${previewKey}`}
+												key={`${projectId}-${currentVersionId ?? "draft"}-${previewKey}`}
 												ref={previewFrameRef}
 												title="Generated app preview"
 												sandbox="allow-scripts allow-forms allow-downloads"
