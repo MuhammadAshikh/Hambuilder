@@ -2202,4 +2202,256 @@ describe("orchestrated phased generation routes", () => {
 		expect(listedAfter.runs[0].stageDurationsMs.analyzing_requirements).toBe(91_000);
 		expect(listedAfter.runs[0].stageDurationsMs.planning_architecture).toBe(111_000);
 	});
+
+	it("resolves circular dependencies across saved backend and file-plan checkpoints on resume and freezes completed stage timings", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Cycle Repair Resume");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const { savePhaseCheckpoint, acquireGenerationLock, updateGenerationRunState } = await import("../src/ai/checkpoint-store");
+
+		const t0 = Date.now() - 120_000;
+		const runId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Build a secure AED wallet checkout platform with payment intents", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+		const lock = await acquireGenerationLock(db, { projectId, runId, userId: projRow.createdBy, nowMs: t0, ttlMs: 300_000 });
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: sampleRequirements(true),
+			nowMs: t0 + 20_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			nowMs: t0 + 20_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "architecture",
+			phaseOrder: 2,
+			status: "completed",
+			artifact: {
+				...sampleArchitecture(true),
+				moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+			},
+			nowMs: t0 + 50_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			currentStage: "planning_backend",
+			lastCompletedStage: "planning_architecture",
+			nowMs: t0 + 50_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "backend_manifest",
+			phaseOrder: 3,
+			status: "completed",
+			artifact: {
+				groups: [
+					{
+						groupKey: "routes_g0",
+						kind: "combined",
+						title: "Backend routes",
+						tables: [{ table: "payment_intents", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+						routes: [{ method: "POST", path: "/api/payment-intents", authRequired: true, summary: "Create intent" }],
+						depth: 0,
+					},
+				],
+				nextMigrationNumber: 3,
+				unsupportedCapabilities: [],
+			},
+			nowMs: t0 + 60_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "backend_routes_g0",
+			phaseOrder: 3,
+			status: "completed",
+			artifact: [
+				{
+					path: "src/server/payment-intents.ts",
+					action: "create",
+					purpose: "Intents",
+					interface: "registerPaymentIntents(app)",
+					imports: ["./checkout-token"],
+				},
+				{
+					path: "src/server/checkout-token.ts",
+					action: "create",
+					purpose: "Checkout tokens",
+					interface: "createToken()",
+					imports: ["./payment-intents"],
+				},
+			],
+			nowMs: t0 + 70_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			status: "failed",
+			currentStage: "failed",
+			lastCompletedStage: "planning_architecture",
+			failureReason: "validation_failed",
+			failedPhase: "backend",
+			errorMessage: "Backend plan contains circular module dependencies",
+			nowMs: t0 + 70_000,
+		});
+
+		let backendGroupCalls = 0;
+		let cycleRepairCalls = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as {
+					system: Array<{ text: string }>;
+					messages: Array<{ content: string }>;
+				};
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+				if (sys.includes("backend architect")) {
+					backendGroupCalls++;
+					return aiJsonResponse({ files: [] });
+				}
+				if (sys.includes("circular module import")) {
+					cycleRepairCalls++;
+					if (user.includes("src/server/payment-intents.ts")) {
+						return aiJsonResponse({
+							files: [
+								{
+									path: "src/server/checkout-token.ts",
+									action: "create",
+									purpose: "Checkout tokens",
+									interface: "createToken()",
+									imports: [],
+								},
+								{
+									path: "src/server/payment-intents.ts",
+									action: "create",
+									purpose: "Intents",
+									interface: "registerPaymentIntents(app)",
+									imports: ["./checkout-token"],
+								},
+							],
+						});
+					}
+					return aiJsonResponse({
+						files: [
+							{
+								path: "src/components/WidgetB.tsx",
+								action: "create",
+								purpose: "Widget B",
+								interface: "WidgetB",
+								imports: [],
+							},
+							{
+								path: "src/components/WidgetA.tsx",
+								action: "create",
+								purpose: "Widget A",
+								interface: "WidgetA",
+								imports: ["./WidgetB"],
+							},
+						],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [
+							{
+								path: "src/components/WidgetA.tsx",
+								action: "create",
+								purpose: "Widget A",
+								interface: "WidgetA",
+								imports: ["./WidgetB"],
+							},
+							{
+								path: "src/components/WidgetB.tsx",
+								action: "create",
+								purpose: "Widget B",
+								interface: "WidgetB",
+								imports: ["./WidgetA"],
+							},
+							{
+								path: "src/Home.tsx",
+								action: "edit",
+								purpose: "Home",
+								interface: "Home",
+								imports: ["./components/WidgetA"],
+							},
+						],
+					});
+				}
+				if (user.includes("payment-intents.ts")) {
+					return aiJsonResponse('import { createToken } from "./checkout-token";\nexport function registerPaymentIntents() { return createToken(); }\n');
+				}
+				if (user.includes("checkout-token.ts")) {
+					return aiJsonResponse('export function createToken() { return "tok"; }\n');
+				}
+				if (user.includes("WidgetB.tsx")) {
+					return aiJsonResponse('export function WidgetB() { return <span>B</span>; }\n');
+				}
+				if (user.includes("WidgetA.tsx")) {
+					return aiJsonResponse('import { WidgetB } from "./WidgetB";\nexport function WidgetA() { return <div><WidgetB /></div>; }\n');
+				}
+				return aiJsonResponse('import { WidgetA } from "./components/WidgetA";\nexport function Home({ onSignOut }: { onSignOut: () => void }) { return <main><WidgetA /><button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(backendGroupCalls).toBe(0);
+		expect(cycleRepairCalls).toBe(2);
+		expect(sseText).toContain('"phaseStatus":"completed"');
+		expect(sseText).toContain('"revisionNumber":1');
+
+		const listAfter = await app.request(`${API_ORIGIN}/api/projects/${projectId}/generations`, { headers: { Cookie: cookie } }, aiEnv);
+		const listed = (await listAfter.json()) as {
+			runs: Array<{ status: string; activeElapsedMs: number; stageDurationsMs: Record<string, number> }>;
+		};
+		expect(listed.runs[0].status).toBe("completed");
+		expect(listed.runs[0].activeElapsedMs).toBeGreaterThanOrEqual(70_000);
+		expect(listed.runs[0].stageDurationsMs.analyzing_requirements).toBe(20_000);
+		expect(listed.runs[0].stageDurationsMs.planning_architecture).toBe(30_000);
+		expect(listed.runs[0].stageDurationsMs.planning_backend).toBeGreaterThanOrEqual(20_000);
+	});
 });

@@ -77,6 +77,7 @@ import {
 	planArchitecture,
 	planBackendFiles,
 	planFileGroupAdaptive,
+	resolvePlannedFileCycles,
 	scopedPlanForFile,
 	toDetailedPlanFromLegacy,
 	validateAndOrderPlan,
@@ -964,9 +965,17 @@ async function executeGenerationRun(
 				allPlanned.push(...groupFiles);
 			}
 
+			const resolvedAllPlanned = await resolvePlannedFileCycles({
+				apiKey: input.apiKey,
+				ctx: plannerCtx,
+				planned: allPlanned,
+				stagePrefix: "files",
+				recoveryCoordinator,
+				sharedTypesJson: JSON.stringify(architecture.sharedTypes),
+			});
 			ordered = validateAndOrderPlan({
 				summary: architecture.summary,
-				files: allPlanned,
+				files: resolvedAllPlanned,
 				existingPaths,
 				protectedPaths,
 			});
@@ -1041,6 +1050,7 @@ async function executeGenerationRun(
 			const current = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
 			const wasCancelled = lostError instanceof GenerationCancelledError || current?.status === "cancelled";
 			if (current && !wasCancelled) {
+				const pausedNow = Date.now();
 				await updateGenerationRunState(db, {
 					projectId: run.projectId,
 					runId: run.id,
@@ -1050,19 +1060,23 @@ async function executeGenerationRun(
 					failureReason: "cancelled",
 					failedPhase: activePhaseKey,
 					errorMessage: "Connection interrupted or stopped. Completed phases and files are preserved — resume to continue.",
+					nowMs: pausedNow,
 				}).catch(() => undefined);
 				await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
 			}
+			const postRun = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+			const postNow = Date.now();
+			const postTiming = postRun ? getGenerationRunTiming(postRun, postNow) : null;
 			const effectiveStage: GenerationStage = activeStage ?? "analyzing_requirements";
 			callbacks?.onStage?.({
 				stage: effectiveStage,
 				phaseStatus: wasCancelled ? "cancelled" : "paused",
 				stageStartedAt,
 				runStartedAt,
-				priorActiveMs: priorActiveMs + Math.max(0, Date.now() - runStartedAt),
-				pausedDurationMs: runPausedMs,
-				lastCompletedStage,
-				stageDurationsMs: snapshotStageDurations(Date.now()),
+				priorActiveMs: postTiming?.accumulatedActiveMs ?? priorActiveMs + Math.max(0, postNow - runStartedAt),
+				pausedDurationMs: postTiming?.pausedMs ?? runPausedMs,
+				lastCompletedStage: postTiming?.lastCompletedStage ?? lastCompletedStage,
+				stageDurationsMs: postTiming?.stageDurationsMs ?? snapshotStageDurations(postNow),
 				reason: "cancelled",
 				resumable: true,
 				errorMessage: wasCancelled
@@ -1532,9 +1546,29 @@ async function finalizeAndCommit(
 		expectedVersionId: run.baseVersionId,
 		generationLock: { runId: run.id, fencingToken },
 	});
+	const completedAt = Date.now();
+	await updateGenerationRunState(db, {
+		projectId: run.projectId,
+		runId: run.id,
+		status: "completed",
+		currentStage: "completed",
+		lastCompletedStage: "completed",
+		nowMs: completedAt,
+	}).catch(() => undefined);
+	const completedRow = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+	const completedTiming = completedRow ? getGenerationRunTiming(completedRow, completedAt) : null;
 	input.callbacks?.onStage?.({
 		stage: "completed",
 		phaseStatus: "completed",
+		stageStartedAt: completedAt,
+		...(completedTiming
+			? {
+					priorActiveMs: completedTiming.accumulatedActiveMs,
+					pausedDurationMs: completedTiming.pausedMs,
+					lastCompletedStage: "completed" as const,
+					stageDurationsMs: completedTiming.stageDurationsMs,
+				}
+			: { lastCompletedStage: "completed" as const }),
 		waitingOnModel: false,
 	});
 

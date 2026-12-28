@@ -2614,10 +2614,10 @@ async function planBackendGroupOnce(
 		group.kind === "migrations"
 			? `Plan ONLY SQL migration files (migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql or additional numbered migrations). Include indexes, foreign keys, and realistic seed rows.`
 			: group.kind === "routes"
-				? "Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters."
+				? "Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Group cohesive domain endpoints into ~4-8 focused files instead of one file per endpoint. Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters."
 				: group.kind === "entry"
 					? `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
-					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only).";
+					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only). Keep imports strictly acyclic.";
 
 	const system = [
 		"You are Hambuilder's backend architect.",
@@ -2768,6 +2768,111 @@ function validateAndOrderBackendFiles(
 	return result;
 }
 
+// Breaks circular file-plan dependencies using bounded AI calls on only the cycle participants before validation fails.
+export async function resolvePlannedFileCycles(input: {
+	apiKey: string;
+	ctx: PlannerCallContext;
+	planned: z.infer<typeof detailedPlannedFileSchema>[];
+	stagePrefix: "backend" | "files";
+	recoveryCoordinator?: RecoveryBudgetCoordinator;
+	sharedTypesJson?: string;
+	maxPasses?: number;
+}): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
+	const protectedSet = new Set(input.ctx.protectedPaths);
+	const existingSet = new Set(input.ctx.existingPaths);
+	let current = input.planned.map((f) => ({ ...f, imports: [...f.imports] }));
+	const maxPasses = input.maxPasses ?? 2;
+
+	for (let pass = 1; pass <= maxPasses; pass++) {
+		const known = new Set([...input.ctx.existingPaths, ...current.filter((f) => f.action !== "delete").map((f) => f.path)]);
+		const cycle = detectPlannedFileCycles(current, known);
+		if (!cycle) return current;
+
+		const cyclePaths = new Set(cycle);
+		const involved = current.filter((f) => f.action !== "delete" && cyclePaths.has(f.path));
+		if (involved.length < 2) return current;
+
+		input.ctx.onActivity?.({
+			kind: "repair",
+			message: `Breaking circular module dependencies (${cycle.join(" -> ")})`,
+		});
+
+		const stageKey = `${input.stagePrefix}_cycle_repair_${pass}`;
+		const system = [
+			"You are resolving a circular module import in a planned TypeScript application.",
+			"Make module dependencies strictly acyclic (a DAG): remove mutual imports by making the dependency one-way or moving shared helpers/types into a leaf module (or an existing shared types module).",
+			`Protected files (never plan): ${input.ctx.protectedPaths.join(", ") || "none"}.`,
+			`Existing files: ${input.ctx.existingPaths.join(", ") || "none"}.`,
+			"Return ONLY the updated cyclic file entries (and at most 1 new leaf helper module if needed) in files[]. Never introduce new cycles.",
+			`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
+		].join("\n");
+
+		const baseUser = [
+			`Detected cycle: ${cycle.join(" -> ")}`,
+			input.sharedTypesJson ? `Shared types:\n${input.sharedTypesJson}` : "",
+			`Files in cycle:\n${JSON.stringify(involved)}`,
+		]
+			.filter(Boolean)
+			.join("\n\n");
+
+		const repaired = await executeWithStructuredRecovery({
+			phaseKey: `${input.stagePrefix}:cycle_repair_${pass}`,
+			displayLabel: "circular dependency repair",
+			schemaDescription: PHASE_FILES_SCHEMA_DESC,
+			signal: input.ctx.signal,
+			recoveryCoordinator: input.recoveryCoordinator,
+			dispatch: (correctionNote) =>
+				callModel(input.apiKey, {
+					model: PLANNER_MODEL,
+					label: stageKey,
+					system,
+					user: correctionNote ? `${baseUser}\n\n${correctionNote}` : baseUser,
+					maxTokens: PHASE_PLAN_MAX_TOKENS,
+					timeoutMs: PLAN_TIMEOUT_MS,
+					signal: input.ctx.signal,
+					beforeCall: input.ctx.beforeCall,
+					onUsage: input.ctx.onUsage,
+					onRetryAttempt: input.ctx.onRetryAttempt,
+					reserveCall: input.ctx.reserveCall,
+					initialIsRetry: Boolean(correctionNote),
+				}),
+			parse: (text) =>
+				parseStructuredJsonObject({
+					text,
+					stageKey,
+					displayLabel: "circular dependency repair",
+					schema: phaseFilePlanSchema,
+				}).files,
+			onRetryActivity: ({ category }) =>
+				input.ctx.onActivity?.({
+					kind: "retry",
+					attempt: 1,
+					maxAttempts: 2,
+					message: `Circular dependency repair returned ${category}; requesting structured correction.`,
+				}),
+		});
+
+		const updatedByPath = new Map<string, z.infer<typeof detailedPlannedFileSchema>>();
+		for (const item of repaired) {
+			const safePath = assertSafeProjectFilePath(item.path);
+			if (protectedSet.has(safePath)) continue;
+			if (safePath.startsWith("migrations/") && existingSet.has(safePath) && (item.action === "edit" || item.action === "delete")) {
+				continue;
+			}
+			updatedByPath.set(safePath, { ...item, path: safePath });
+		}
+
+		current = current.map((f) => updatedByPath.get(f.path) ?? f);
+		for (const [safePath, entry] of updatedByPath) {
+			if (!current.some((f) => f.path === safePath)) {
+				current.push(entry);
+			}
+		}
+	}
+
+	return current;
+}
+
 export async function planBackendFiles(
 	apiKey: string,
 	ctx: PlannerCallContext,
@@ -2907,7 +3012,15 @@ export async function planBackendFiles(
 		}
 	}
 
-	return validateAndOrderBackendFiles(allFiles, ctx.existingPaths, ctx.protectedPaths, manifest.nextMigrationNumber);
+	const resolvedFiles = await resolvePlannedFileCycles({
+		apiKey,
+		ctx,
+		planned: allFiles,
+		stagePrefix: "backend",
+		recoveryCoordinator: coordinator,
+		sharedTypesJson: JSON.stringify(architecture.sharedTypes),
+	});
+	return validateAndOrderBackendFiles(resolvedFiles, ctx.existingPaths, ctx.protectedPaths, manifest.nextMigrationNumber);
 }
 
 async function planFileGroupOnce(
@@ -2924,7 +3037,7 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan at most ${MAX_FILES_PER_PLAN_PHASE} files in this response. For each file include exact exports/props in interface and project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (remaining build file budget across frontend groups: ${Math.max(1, MAX_FILES_PER_BUILD - backendFiles.length)} of ${MAX_FILES_PER_BUILD} max files; at most ${MAX_FILES_PER_PLAN_PHASE} files in this group). Keep module imports strictly acyclic and include exact exports/props in interface and project-relative imports in imports.`,
 		...generationRules(ctx.mode),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	].join("\n");

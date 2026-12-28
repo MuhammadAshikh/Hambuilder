@@ -783,10 +783,15 @@ export function BuilderStudio({
 	const handleStageUpdate = (epoch: number, event: GenerationProgressEvent) => {
 		if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
 		const now = event.timestamp ?? Date.now();
+		const isTerminalPhase =
+			event.phaseStatus === "completed" ||
+			event.phaseStatus === "paused" ||
+			event.phaseStatus === "cancelled" ||
+			event.phaseStatus === "failed";
 		setLastHeartbeatAt(now);
 		setConnectionState("connected");
 
-		if (event.priorActiveMs !== undefined) {
+		if (!isTerminalPhase && event.priorActiveMs !== undefined) {
 			activeBaseMsRef.current = event.priorActiveMs;
 			setActiveBaseMs(event.priorActiveMs);
 		}
@@ -888,7 +893,8 @@ export function BuilderStudio({
 			terminalReachedRef.current = true;
 			const currentSegmentDelta =
 				segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
-			const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+			const finalActive =
+				event.priorActiveMs !== undefined ? event.priorActiveMs : activeBaseMsRef.current + currentSegmentDelta;
 			activeBaseMsRef.current = finalActive;
 			segmentClientStartedAtRef.current = null;
 			setActiveBaseMs(finalActive);
@@ -904,7 +910,8 @@ export function BuilderStudio({
 			terminalReachedRef.current = true;
 			const currentSegmentDelta =
 				segmentClientStartedAtRef.current !== null ? Math.max(0, now - segmentClientStartedAtRef.current) : 0;
-			const finalActive = activeBaseMsRef.current + currentSegmentDelta;
+			const finalActive =
+				event.priorActiveMs !== undefined ? event.priorActiveMs : activeBaseMsRef.current + currentSegmentDelta;
 			activeBaseMsRef.current = finalActive;
 			segmentClientStartedAtRef.current = null;
 			setActiveBaseMs(finalActive);

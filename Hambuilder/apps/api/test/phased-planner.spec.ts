@@ -1649,4 +1649,126 @@ describe("phased planner", () => {
 			"src/server/routes.ts",
 		]);
 	});
+
+	it("breaks circular backend module dependencies across saved group checkpoints via bounded cycle repair", async () => {
+		const saved = new Map<string, unknown>([
+			[
+				"backend_manifest",
+				{
+					groups: [
+						{
+							groupKey: "core",
+							kind: "combined",
+							title: "Backend core",
+							tables: [{ table: "payment_intents", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+							routes: [{ method: "POST", path: "/api/payment-intents", authRequired: true, summary: "Create intent" }],
+							depth: 0,
+						},
+					],
+					nextMigrationNumber: 3,
+					unsupportedCapabilities: [],
+				},
+			],
+			[
+				"backend_core",
+				[
+					{
+						path: "src/server/payment-intents.ts",
+						action: "create",
+						purpose: "Payment intents",
+						interface: "registerPaymentIntentRoutes(app)",
+						imports: ["./checkout-token"],
+					},
+					{
+						path: "src/server/checkout-token.ts",
+						action: "create",
+						purpose: "Checkout token helpers",
+						interface: "issueCheckoutToken()",
+						imports: ["./payment-intents"],
+					},
+				],
+			],
+		]);
+
+		let repairCalls = 0;
+		let repairPrompt = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as {
+					system: Array<{ text: string }>;
+					messages: Array<{ content: string }>;
+				};
+				repairPrompt = body.messages[0]?.content ?? "";
+				expect(body.system[0]?.text).toContain("circular module import");
+				repairCalls++;
+				return modelJson({
+					files: [
+						{
+							path: "src/server/shared-payment-types.ts",
+							action: "create",
+							purpose: "Shared checkout & intent types",
+							interface: "export type CheckoutTokenPayload",
+							imports: [],
+						},
+						{
+							path: "src/server/checkout-token.ts",
+							action: "create",
+							purpose: "Checkout token helpers",
+							interface: "issueCheckoutToken()",
+							imports: ["./shared-payment-types"],
+						},
+						{
+							path: "src/server/payment-intents.ts",
+							action: "create",
+							purpose: "Payment intents",
+							interface: "registerPaymentIntentRoutes(app)",
+							imports: ["./checkout-token", "./shared-payment-types"],
+						},
+					],
+				});
+			}),
+		);
+
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "Wallet checkout",
+			mustPreserveRequirements: ["Auth required"],
+			requirementItems: [{ id: "REQ-1", category: "backend", text: "Checkout" }],
+			userRoles: ["user"],
+			dataEntities: ["payment_intents"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+			globalConstraints: [],
+		};
+		const arch: ArchitecturePlan = {
+			summary: "Wallet checkout",
+			designTokens: "",
+			dataModel: [{ table: "payment_intents", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+			apiContracts: [{ method: "POST", path: "/api/payment-intents", authRequired: true, summary: "Create intent" }],
+			authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+			sharedTypes: [],
+			integrationRules: [],
+			unsupportedCapabilities: [],
+			moduleGroups: [{ groupKey: "core", layer: "shared", description: "Core", targetPaths: ["src/Home.tsx"] }],
+		};
+
+		const planned = await planBackendFiles(API_KEY, makeCtx(), reqs, arch, {
+			complexity: "simple",
+			loadPhase: async <T>(k: string) => (saved.get(k) as T | undefined) ?? null,
+			savePhase: async (p) => {
+				saved.set(p.phaseKey, p.artifact);
+			},
+		});
+
+		expect(repairCalls).toBe(1);
+		expect(repairPrompt).toContain("src/server/payment-intents.ts -> src/server/checkout-token.ts -> src/server/payment-intents.ts");
+		expect(planned.map((f) => f.path)).toEqual([
+			"src/server/payment-intents.ts",
+			"src/server/checkout-token.ts",
+			"src/server/shared-payment-types.ts",
+		]);
+	});
 });
