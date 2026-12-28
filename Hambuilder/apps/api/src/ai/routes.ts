@@ -131,6 +131,7 @@ async function mapGenerationErrorResponse(
 			{
 				error: error.message,
 				reason: error instanceof GenerationCancelledError ? "cancelled" : "conflict",
+				...(error instanceof GenerationCancelledError && extra?.runId ? { resumable: true } : {}),
 				...(error instanceof GenerationConflictError && error.activeRunId ? { activeRunId: error.activeRunId } : {}),
 				...(extra?.runId ? { runId: extra.runId } : {}),
 			},

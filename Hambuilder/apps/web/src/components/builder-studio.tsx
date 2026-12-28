@@ -522,6 +522,17 @@ export function BuilderStudio({
 				: null;
 
 	const restoredStageCandidate = restoredRun?.currentStage;
+	const inferredRecordedStage = (() => {
+		const recorded = restoredRun?.stageDurationsMs;
+		if (!recorded) return null;
+		let latest: GenerationStage | null = null;
+		for (const stage of LIVE_BUILD_STAGES) {
+			if (stage.id !== "completed" && Object.prototype.hasOwnProperty.call(recorded, stage.id)) {
+				latest = stage.id;
+			}
+		}
+		return latest;
+	})();
 	const panelStage: GenerationStage =
 		liveStatus !== "idle"
 			? generationStage
@@ -529,9 +540,11 @@ export function BuilderStudio({
 				? restoredStageCandidate
 				: restoredRun?.failedPhase && LIVE_BUILD_STAGES.some((stage) => stage.id === restoredRun.failedPhase)
 					? (restoredRun.failedPhase as GenerationStage)
-					: (restoredRun?.completedFiles ?? 0) > 0
-						? "generating_files"
-						: "analyzing_requirements";
+					: inferredRecordedStage
+						? inferredRecordedStage
+						: (restoredRun?.completedFiles ?? 0) > 0
+							? "generating_files"
+							: "analyzing_requirements";
 
 	const panelLastCompletedStage =
 		liveStatus !== "idle" ? lastCompletedStage : (restoredRun?.lastCompletedStage ?? null);
@@ -610,7 +623,12 @@ export function BuilderStudio({
 	const panelFailureReason =
 		liveStatus !== "idle" ? (generationErrorDetail?.reason ?? null) : (restoredRun?.failureReason ?? null);
 	const panelFailedPhase =
-		liveStatus !== "idle" ? (generationErrorDetail?.failedPhase ?? null) : (restoredRun?.failedPhase ?? null);
+		liveStatus !== "idle"
+			? (generationErrorDetail?.failedPhase ?? null)
+			: (restoredRun?.failedPhase ??
+				(restoredRun && (restoredRun.status === "cancelled" || restoredRun.status === "failed")
+					? panelStage
+					: null));
 	const panelResumable =
 		liveStatus !== "idle"
 			? (generationErrorDetail?.resumable ?? false)
@@ -782,8 +800,9 @@ export function BuilderStudio({
 			return;
 		}
 
-		const nextStage = event.stage;
 		const prevStage = generationStageRef.current;
+		const nextStage: GenerationStage =
+			event.stage === "cancelled" || event.stage === "failed" ? prevStage : event.stage;
 		generationStageRef.current = nextStage;
 		setGenerationStage(nextStage);
 		setVisitedStages((prev) => {
@@ -897,7 +916,7 @@ export function BuilderStudio({
 			setGenerationErrorDetail({
 				message: event.errorMessage ?? null,
 				reason: event.reason ?? null,
-				failedPhase: event.stage,
+				failedPhase: nextStage,
 				resumable: event.resumable ?? true,
 			});
 			if (!cancelRequestedRef.current || event.phaseStatus !== "cancelled") {
@@ -928,7 +947,9 @@ export function BuilderStudio({
 			const initialStage: GenerationStage =
 				seedRun && seedRun.currentStage !== "failed" && seedRun.currentStage !== "cancelled" && seedRun.currentStage !== "completed"
 					? seedRun.currentStage
-					: "analyzing_requirements";
+					: seedRun?.failedPhase && LIVE_BUILD_STAGES.some((s) => s.id === seedRun.failedPhase)
+						? (seedRun.failedPhase as GenerationStage)
+						: "analyzing_requirements";
 			const seedActiveMs = resumeRunId
 				? (seedRun?.activeElapsedMs ?? frozenActiveMs ?? activeBaseMsRef.current ?? 0)
 				: 0;
@@ -1072,7 +1093,7 @@ export function BuilderStudio({
 				activeRunIdRef.current = error.runId;
 				setActiveRunId(error.runId);
 			}
-			if (!cancelRequestedRef.current) {
+			if (!cancelRequestedRef.current && !terminalReachedRef.current) {
 				const now = Date.now();
 				terminalReachedRef.current = true;
 				const currentSegmentDelta =
@@ -1116,7 +1137,9 @@ export function BuilderStudio({
 						(error instanceof GenerationRequestError ? error.reason : null),
 					failedPhase: prev?.failedPhase ?? generationStageRef.current,
 					resumable:
-						error instanceof GenerationRequestError ? error.resumable : (prev?.resumable ?? false),
+						error instanceof GenerationRequestError
+							? (error.resumable ?? Boolean(activeRunIdRef.current))
+							: Boolean(prev?.resumable ?? activeRunIdRef.current),
 				}));
 			}
 			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
@@ -1213,6 +1236,25 @@ export function BuilderStudio({
 	async function stopBuild() {
 		if (liveStatus === "stopping") return;
 		cancelRequestedRef.current = true;
+		const stageAtStop =
+			liveStatus === "idle"
+				? panelStage
+				: generationStageRef.current !== "cancelled" &&
+					  generationStageRef.current !== "failed" &&
+					  generationStageRef.current !== "completed"
+					? generationStageRef.current
+					: panelStage;
+		if (liveStatus === "idle") {
+			generationStageRef.current = stageAtStop;
+			setGenerationStage(stageAtStop);
+			setVisitedStages(new Set(visibleGenerationStages.map((s) => s.id)));
+			setLastCompletedStage(panelLastCompletedStage);
+			setStageTimings(restoredStageTimings);
+			activeBaseMsRef.current = panelActiveBaseMs;
+			setActiveBaseMs(panelActiveBaseMs);
+			segmentClientStartedAtRef.current = panelSegmentClientStartedAt;
+			setSegmentClientStartedAt(panelSegmentClientStartedAt);
+		}
 		setLiveStatus("stopping");
 		setWaitingOnModel(false);
 		setRequestLabel("Stopping build and preserving checkpoints…");
@@ -1240,19 +1282,43 @@ export function BuilderStudio({
 			setPausedBaseMs(cancelledSummary?.pausedDurationMs ?? pausedBaseMs);
 			setPausedClientAt(now);
 			setActiveFiles([]);
+			const resolvedStoppedStage: GenerationStage =
+				cancelledSummary?.failedPhase &&
+				LIVE_BUILD_STAGES.some((s) => s.id === cancelledSummary?.failedPhase)
+					? (cancelledSummary.failedPhase as GenerationStage)
+					: stageAtStop;
+			generationStageRef.current = resolvedStoppedStage;
+			setGenerationStage(resolvedStoppedStage);
+			if (cancelledSummary?.lastCompletedStage !== undefined) {
+				setLastCompletedStage(cancelledSummary.lastCompletedStage);
+			}
 			setStageTimings((prev) => {
-				const current = prev[generationStageRef.current];
-				if (!current || current.endedAt) return prev;
-				const totalAcc =
-					(current.accumulatedMs ?? 0) + (current.startedAt ? Math.max(0, now - current.startedAt) : 0);
-				return { ...prev, [generationStageRef.current]: { accumulatedMs: totalAcc, endedAt: now } };
+				const next: Record<string, StageTiming> = { ...prev };
+				if (cancelledSummary?.stageDurationsMs) {
+					for (const [k, ms] of Object.entries(cancelledSummary.stageDurationsMs)) {
+						next[k] = { accumulatedMs: ms, endedAt: now };
+					}
+				}
+				const current = next[resolvedStoppedStage];
+				if (current && !current.endedAt) {
+					const totalAcc =
+						cancelledSummary?.stageDurationsMs?.[resolvedStoppedStage] ??
+						(current.accumulatedMs ?? 0) + (current.startedAt ? Math.max(0, now - current.startedAt) : 0);
+					next[resolvedStoppedStage] = { accumulatedMs: totalAcc, endedAt: now };
+				} else if (!current) {
+					next[resolvedStoppedStage] = {
+						accumulatedMs: cancelledSummary?.stageDurationsMs?.[resolvedStoppedStage] ?? 0,
+						endedAt: now,
+					};
+				}
+				return next;
 			});
 			setGenerationErrorDetail({
 				message:
 					cancelledSummary?.errorMessage ??
-					"Build stopped. Completed phases and files are preserved.",
+					"Build cancelled by user. Completed phases and files are preserved.",
 				reason: cancelledSummary?.failureReason ?? "cancelled",
-				failedPhase: cancelledSummary?.failedPhase ?? generationStageRef.current,
+				failedPhase: cancelledSummary?.failedPhase ?? resolvedStoppedStage,
 				resumable: cancelledSummary?.resumable ?? Boolean(runId),
 			});
 			setLiveStatus("cancelled");

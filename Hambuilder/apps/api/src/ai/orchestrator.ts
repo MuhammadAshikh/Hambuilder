@@ -1055,7 +1055,7 @@ async function executeGenerationRun(
 			}
 			const effectiveStage: GenerationStage = activeStage ?? "analyzing_requirements";
 			callbacks?.onStage?.({
-				stage: wasCancelled ? "cancelled" : effectiveStage,
+				stage: effectiveStage,
 				phaseStatus: wasCancelled ? "cancelled" : "paused",
 				stageStartedAt,
 				runStartedAt,
@@ -1064,9 +1064,9 @@ async function executeGenerationRun(
 				lastCompletedStage,
 				stageDurationsMs: snapshotStageDurations(Date.now()),
 				reason: "cancelled",
-				resumable: !wasCancelled,
+				resumable: true,
 				errorMessage: wasCancelled
-					? "Build cancelled. Completed phases and files are preserved."
+					? "Build cancelled by user. Completed phases and files are preserved."
 					: "Connection interrupted. Completed phases and files are preserved.",
 			});
 			throw new DOMException("Build cancelled.", "AbortError");

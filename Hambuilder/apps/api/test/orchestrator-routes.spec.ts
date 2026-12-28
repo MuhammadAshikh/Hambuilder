@@ -1407,9 +1407,26 @@ describe("orchestrated phased generation routes", () => {
 			aiEnv,
 		);
 		expect(cancelRes.status).toBe(200);
+		const cancelledSummary = (await cancelRes.json()) as {
+			status: string;
+			failedPhase: string | null;
+			lastCompletedStage: string | null;
+			resumable: boolean;
+			stageDurationsMs: Record<string, number>;
+		};
+		expect(cancelledSummary.status).toBe("cancelled");
+		expect(cancelledSummary.failedPhase).toBe("planning_architecture");
+		expect(cancelledSummary.lastCompletedStage).toBe("analyzing_requirements");
+		expect(cancelledSummary.resumable).toBe(true);
+		expect(typeof cancelledSummary.stageDurationsMs.analyzing_requirements).toBe("number");
+		expect(typeof cancelledSummary.stageDurationsMs.planning_architecture).toBe("number");
+
 		const sseText = await (await genPromise).text();
 		expect(abortedInArch).toBe(true);
 		expect(sseText).toContain('"phaseStatus":"cancelled"');
+		expect(sseText).toContain('"stage":"planning_architecture"');
+		expect(sseText).not.toContain('"stage":"cancelled"');
+		expect(sseText).toContain('"resumable":true');
 	});
 
 	it("recovers g0 invalid_output in AED wallet prompt via budgeted correction retry and supports cancellation before retry", async () => {

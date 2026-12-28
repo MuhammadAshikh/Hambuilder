@@ -1632,7 +1632,14 @@ export async function cancelGenerationRun(
 		throw new GenerationConflictError("A completed build cannot be cancelled.", existingBefore.id);
 	}
 	const parsed = parseRunConfig(existingBefore.configJson);
-	const frozenTiming = freezeActiveTiming(getGenerationRunTiming(existingBefore, nowMs), nowMs, "cancelled");
+	const timingBefore = getGenerationRunTiming(existingBefore, nowMs);
+	const stoppedStage =
+		existingBefore.currentStage !== "failed" &&
+		existingBefore.currentStage !== "cancelled" &&
+		existingBefore.currentStage !== "completed"
+			? existingBefore.currentStage
+			: (existingBefore.failedPhase ?? timingBefore.activeStageKey ?? null);
+	const frozenTiming = freezeActiveTiming(timingBefore, nowMs, "cancelled");
 	const nextConfigJson = JSON.stringify({ ...parsed, timing: frozenTiming });
 
 	// Atomically transition generation_run to 'cancelled' (only if not yet completed) and invalidate its lock
@@ -1644,6 +1651,7 @@ export async function cancelGenerationRun(
 				status: "cancelled",
 				currentStage: "cancelled",
 				failureReason: "cancelled",
+				failedPhase: stoppedStage,
 				errorMessage: cancelMessage,
 				configJson: nextConfigJson,
 				reservedInputTokens: 0,

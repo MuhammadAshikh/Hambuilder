@@ -344,16 +344,16 @@ export function LiveBuildPanel(props: {
 					}
 
 					if (isRunningStage || isStoppedStage) {
+						const rawStoppedStatus =
+							props.status === "paused" ? "Paused" : props.status === "cancelled" ? "Stopped" : "Failed";
 						const stateLabel =
 							props.status === "stopping"
 								? "Stopping"
 								: isRunningStage
 									? formatDuration(stageElapsedMs)
-									: props.status === "paused"
-										? "Paused"
-										: props.status === "cancelled"
-											? "Stopped"
-											: "Failed";
+									: durationMs !== null && durationMs > 0
+										? `${rawStoppedStatus} · ${formatDuration(durationMs)}`
+										: rawStoppedStatus;
 
 						return (
 							<li
