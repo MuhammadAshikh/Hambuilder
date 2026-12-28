@@ -20,6 +20,8 @@ import {
 	CheckpointIncompatibleError,
 	GenerationCancelledError,
 	GenerationConflictError,
+	getGenerationRun,
+	getGenerationRunTiming,
 	getReconciledGenerationSummary,
 	listReconciledGenerationSummaries,
 	recordAiUsageAndRetries,
@@ -103,12 +105,12 @@ export async function trackAiTokenUsage(
 	});
 }
 
-function mapGenerationErrorResponse(
+async function mapGenerationErrorResponse(
 	context: RouteContext,
 	helpers: RouteHelpers,
 	error: unknown,
 	extra?: { runId?: string },
-): Response {
+): Promise<Response> {
 	if (error instanceof DOMException && error.name === "AbortError") {
 		return context.json(
 			{
@@ -144,11 +146,21 @@ function mapGenerationErrorResponse(
 					: error.reason === "conflict" || error.reason === "cancelled"
 						? 409
 						: 502;
+		let resumable = error.reason !== "budget_exceeded";
+		if (extra?.runId && error.reason === "budget_exceeded") {
+			const projectId = context.req.param("projectId") ?? "";
+			const runRow = projectId
+				? await getGenerationRun(drizzle(context.env.DB), projectId, extra.runId).catch(() => null)
+				: null;
+			if (runRow) {
+				resumable = toGenerationRunSummary(runRow).resumable;
+			}
+		}
 		return context.json(
 			{
 				error: error.message,
 				reason: error.reason,
-				...(extra?.runId ? { runId: extra.runId, resumable: error.reason !== "budget_exceeded" } : {}),
+				...(extra?.runId ? { runId: extra.runId, resumable } : {}),
 			},
 			status,
 		);
@@ -345,7 +357,30 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 	};
 
 	if (wantsStream) {
-		return streamSseOperation(context, execute);
+		const projectId = context.req.param("projectId") ?? "";
+		const runId = context.req.param("runId") ?? "";
+		const existingRun =
+			projectId && runId
+				? await getGenerationRun(drizzle(context.env.DB), projectId, runId).catch(() => null)
+				: null;
+		const existingTiming = existingRun ? getGenerationRunTiming(existingRun) : null;
+		const initialStage =
+			existingRun &&
+			existingRun.currentStage !== "failed" &&
+			existingRun.currentStage !== "cancelled" &&
+			existingRun.currentStage !== "completed"
+				? existingRun.currentStage
+				: existingTiming?.activeStageKey ?? "analyzing_requirements";
+		return streamSseOperation(context, execute, {
+			stage: initialStage as GenerationProgressEvent["stage"],
+			...(existingTiming
+				? {
+						priorActiveMs: existingTiming.accumulatedActiveMs,
+						lastCompletedStage: existingTiming.lastCompletedStage,
+						stageDurationsMs: existingTiming.stageDurationsMs,
+					}
+				: {}),
+		});
 	}
 	return execute();
 }
@@ -393,6 +428,7 @@ function streamSseOperation(
 		},
 		signal: AbortSignal,
 	) => Promise<Response>,
+	initialProgress?: Partial<GenerationProgressEvent>,
 ) {
 	return streamSSE(context, async (stream) => {
 		const sseAbortController = new AbortController();
@@ -416,6 +452,7 @@ function streamSseOperation(
 			phaseStatus: "started",
 			stageStartedAt: streamStart,
 			runStartedAt: streamStart,
+			...initialProgress,
 		};
 		await write("progress", lastProgress);
 

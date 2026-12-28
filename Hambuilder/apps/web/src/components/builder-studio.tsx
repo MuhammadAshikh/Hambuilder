@@ -536,10 +536,25 @@ export function BuilderStudio({
 	const panelLastCompletedStage =
 		liveStatus !== "idle" ? lastCompletedStage : (restoredRun?.lastCompletedStage ?? null);
 
+	const restoredStageTimings: Record<string, StageTiming> = {};
+	if (liveStatus === "idle" && restoredRun) {
+		for (const [stageKey, ms] of Object.entries(restoredRun.stageDurationsMs ?? {})) {
+			restoredStageTimings[stageKey] =
+				restoredLockRunning && stageKey === panelStage
+					? { accumulatedMs: ms, startedAt: generationsQuery.dataUpdatedAt || undefined }
+					: { accumulatedMs: ms, endedAt: 1 };
+		}
+		if (restoredLockRunning && !restoredStageTimings[panelStage]) {
+			restoredStageTimings[panelStage] = { accumulatedMs: 0, startedAt: generationsQuery.dataUpdatedAt || undefined };
+		}
+	}
+
 	const visibleGenerationStages = LIVE_BUILD_STAGES.filter(
 		(stage) =>
 			(stage.id !== "planning_backend" && stage.id !== "repairing_errors") ||
-			(liveStatus !== "idle" ? visitedStages.has(stage.id) : false) ||
+			(liveStatus !== "idle"
+				? visitedStages.has(stage.id)
+				: Boolean(restoredRun?.stageDurationsMs?.[stage.id])) ||
 			panelStage === stage.id ||
 			panelLastCompletedStage === stage.id,
 	);
@@ -779,19 +794,44 @@ export function BuilderStudio({
 		});
 
 		setStageTimings((prev) => {
-			const next = { ...prev };
+			const next: Record<string, StageTiming> = { ...prev };
+			if (event.stageDurationsMs) {
+				for (const [stageKey, ms] of Object.entries(event.stageDurationsMs)) {
+					const existing = next[stageKey];
+					if (stageKey === nextStage && prevStage === nextStage && existing?.startedAt) {
+						next[stageKey] = { ...existing, accumulatedMs: ms };
+					} else if (stageKey !== nextStage) {
+						next[stageKey] = { accumulatedMs: ms, endedAt: existing?.endedAt ?? now };
+					} else {
+						next[stageKey] = { accumulatedMs: ms, startedAt: now };
+					}
+				}
+			}
 			if (prevStage !== nextStage && next[prevStage] && !next[prevStage].endedAt) {
-				next[prevStage] = { ...next[prevStage], endedAt: now };
+				const prevEntry = next[prevStage];
+				const prevAcc =
+					event.stageDurationsMs?.[prevStage] ??
+					(prevEntry.accumulatedMs ?? 0) + (prevEntry.startedAt ? Math.max(0, now - prevEntry.startedAt) : 0);
+				next[prevStage] = { accumulatedMs: prevAcc, endedAt: now };
 			}
 			if (!next[nextStage]) {
-				next[nextStage] = { startedAt: event.stageStartedAt ?? now };
+				next[nextStage] = {
+					accumulatedMs: event.stageDurationsMs?.[nextStage] ?? 0,
+					startedAt: now,
+				};
 			} else if (
 				event.phaseStatus === "completed" ||
 				event.phaseStatus === "paused" ||
 				event.phaseStatus === "cancelled" ||
 				event.phaseStatus === "failed"
 			) {
-				next[nextStage] = { ...next[nextStage], endedAt: now };
+				const cur = next[nextStage];
+				const totalAcc =
+					event.stageDurationsMs?.[nextStage] ??
+					(cur.accumulatedMs ?? 0) + (cur.startedAt ? Math.max(0, now - cur.startedAt) : 0);
+				next[nextStage] = { accumulatedMs: totalAcc, endedAt: now };
+			} else if (!next[nextStage].startedAt) {
+				next[nextStage] = { ...next[nextStage], startedAt: now, endedAt: undefined };
 			}
 			return next;
 		});
@@ -923,15 +963,28 @@ export function BuilderStudio({
 					? { completedFiles: seedRun.completedFiles, totalPlannedFiles: seedRun.totalPlannedFiles }
 					: {},
 			);
+			const seededTimings: Record<string, StageTiming> = {};
+			if (resumeRunId && seedRun?.stageDurationsMs) {
+				for (const [k, ms] of Object.entries(seedRun.stageDurationsMs)) {
+					seededTimings[k] = k === initialStage ? { accumulatedMs: ms, startedAt: now } : { accumulatedMs: ms, endedAt: now };
+				}
+			}
+			if (!seededTimings[initialStage]) {
+				seededTimings[initialStage] = {
+					accumulatedMs: seedRun?.stageDurationsMs?.[initialStage] ?? 0,
+					startedAt: now,
+				};
+			}
+			const restoredVisited = new Set<GenerationStage>([initialStage]);
+			if (seedRun?.lastCompletedStage) restoredVisited.add(seedRun.lastCompletedStage);
+			if (seedRun?.stageDurationsMs) {
+				for (const k of Object.keys(seedRun.stageDurationsMs)) {
+					restoredVisited.add(k as GenerationStage);
+				}
+			}
 			setGenerationStage(initialStage);
-			setVisitedStages(
-				new Set(
-					seedRun?.lastCompletedStage && seedRun.lastCompletedStage !== initialStage
-						? [seedRun.lastCompletedStage, initialStage]
-						: [initialStage],
-				),
-			);
-			setStageTimings({ [initialStage]: { startedAt: now } });
+			setVisitedStages(restoredVisited);
+			setStageTimings(seededTimings);
 
 			const trackFile = (path: string, action: "edit" | "create") => {
 				if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
@@ -996,7 +1049,9 @@ export function BuilderStudio({
 				setStageTimings((prev) => {
 					const current = prev[generationStageRef.current];
 					if (!current || current.endedAt) return prev;
-					return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+					const totalAcc =
+						(current.accumulatedMs ?? 0) + (current.startedAt ? Math.max(0, now - current.startedAt) : 0);
+					return { ...prev, [generationStageRef.current]: { accumulatedMs: totalAcc, endedAt: now } };
 				});
 				generationStageRef.current = "completed";
 				setLastCompletedStage("completed");
@@ -1034,7 +1089,9 @@ export function BuilderStudio({
 				setStageTimings((prev) => {
 					const current = prev[generationStageRef.current];
 					if (!current || current.endedAt) return prev;
-					return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+					const totalAcc =
+						(current.accumulatedMs ?? 0) + (current.startedAt ? Math.max(0, now - current.startedAt) : 0);
+					return { ...prev, [generationStageRef.current]: { accumulatedMs: totalAcc, endedAt: now } };
 				});
 				const isNetworkDrop =
 					error instanceof GenerationRequestError && error.reason === "network";
@@ -1186,7 +1243,9 @@ export function BuilderStudio({
 			setStageTimings((prev) => {
 				const current = prev[generationStageRef.current];
 				if (!current || current.endedAt) return prev;
-				return { ...prev, [generationStageRef.current]: { ...current, endedAt: now } };
+				const totalAcc =
+					(current.accumulatedMs ?? 0) + (current.startedAt ? Math.max(0, now - current.startedAt) : 0);
+				return { ...prev, [generationStageRef.current]: { accumulatedMs: totalAcc, endedAt: now } };
 			});
 			setGenerationErrorDetail({
 				message:
@@ -1944,7 +2003,7 @@ export function BuilderStudio({
 											status={panelStatus}
 											currentStage={panelStage}
 											visibleStages={visibleGenerationStages}
-											stageTimings={liveStatus !== "idle" ? stageTimings : {}}
+											stageTimings={liveStatus !== "idle" ? stageTimings : restoredStageTimings}
 											activeBaseMs={panelActiveBaseMs}
 											segmentClientStartedAt={panelSegmentClientStartedAt}
 											frozenActiveMs={panelFrozenActiveMs}

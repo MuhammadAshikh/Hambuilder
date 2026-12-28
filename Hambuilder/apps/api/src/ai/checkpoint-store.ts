@@ -86,6 +86,9 @@ export type GenerationRunTiming = {
 	lastPausedAt: number | null;
 	pausedMs: number;
 	lastCompletedStage: GenerationStage | null;
+	stageDurationsMs: Record<string, number>;
+	activeStageKey: GenerationStage | null;
+	activeStageStartedAt: number | null;
 };
 
 type ParsedRunConfig = Record<string, unknown> & { timing?: Partial<GenerationRunTiming> };
@@ -97,6 +100,17 @@ function parseRunConfig(configJson: string): ParsedRunConfig {
 	} catch {
 		return {};
 	}
+}
+
+function normalizeStageDurations(raw: unknown): Record<string, number> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, number> = {};
+	for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+			out[key] = Math.floor(val);
+		}
+	}
+	return out;
 }
 
 export function getGenerationRunTiming(
@@ -119,6 +133,12 @@ export function getGenerationRunTiming(
 				typeof raw.lastPausedAt === "number" && Number.isFinite(raw.lastPausedAt) ? raw.lastPausedAt : null,
 			pausedMs: typeof raw.pausedMs === "number" && Number.isFinite(raw.pausedMs) ? Math.max(0, raw.pausedMs) : 0,
 			lastCompletedStage: (raw.lastCompletedStage as GenerationStage | null | undefined) ?? null,
+			stageDurationsMs: normalizeStageDurations(raw.stageDurationsMs),
+			activeStageKey: (raw.activeStageKey as GenerationStage | null | undefined) ?? null,
+			activeStageStartedAt:
+				typeof raw.activeStageStartedAt === "number" && Number.isFinite(raw.activeStageStartedAt)
+					? raw.activeStageStartedAt
+					: null,
 		};
 	}
 	// Legacy run rows created before timing tracking: never infer multi-minute idle gaps as active AI time.
@@ -134,6 +154,9 @@ export function getGenerationRunTiming(
 			lastPausedAt: null,
 			pausedMs: inferredPausedMs,
 			lastCompletedStage: null,
+			stageDurationsMs: {},
+			activeStageKey: (row.currentStage as GenerationStage) ?? null,
+			activeStageStartedAt: span <= MAX_BUILD_WALL_MS ? createdMs : updatedMs,
 		};
 	}
 	return {
@@ -142,6 +165,9 @@ export function getGenerationRunTiming(
 		lastPausedAt: row.status === "completed" ? null : updatedMs,
 		pausedMs: row.status === "completed" ? inferredPausedMs : Math.max(0, nowMs - updatedMs) + inferredPausedMs,
 		lastCompletedStage: row.status === "completed" ? "completed" : null,
+		stageDurationsMs: {},
+		activeStageKey: null,
+		activeStageStartedAt: null,
 	};
 }
 
@@ -152,14 +178,36 @@ function freezeActiveTiming(
 ): GenerationRunTiming {
 	const addedActive =
 		timing.activeSegmentStartedAt !== null ? Math.max(0, freezeAtMs - timing.activeSegmentStartedAt) : 0;
-	const lastPausedAt =
-		nextStatus === "completed" ? null : (timing.lastPausedAt ?? freezeAtMs);
+	const stageDurationsMs = { ...timing.stageDurationsMs };
+	if (timing.activeStageKey && timing.activeStageStartedAt !== null) {
+		const stageDelta = Math.max(0, freezeAtMs - timing.activeStageStartedAt);
+		stageDurationsMs[timing.activeStageKey] = (stageDurationsMs[timing.activeStageKey] ?? 0) + stageDelta;
+	}
+	const lastPausedAt = nextStatus === "completed" ? null : (timing.lastPausedAt ?? freezeAtMs);
 	return {
 		...timing,
 		accumulatedActiveMs: timing.accumulatedActiveMs + addedActive,
 		activeSegmentStartedAt: null,
+		stageDurationsMs,
+		activeStageKey:
+			nextStatus === "completed" || nextStatus === "failed" || nextStatus === "cancelled"
+				? null
+				: timing.activeStageKey,
+		activeStageStartedAt: null,
 		lastPausedAt,
 	};
+}
+
+export function snapshotStageDurations(
+	timing: GenerationRunTiming,
+	status: GenerationRunStatus,
+	nowMs = Date.now(),
+): Record<string, number> {
+	const out = { ...timing.stageDurationsMs };
+	if (status === "running" && timing.activeStageKey && timing.activeStageStartedAt !== null) {
+		out[timing.activeStageKey] = (out[timing.activeStageKey] ?? 0) + Math.max(0, nowMs - timing.activeStageStartedAt);
+	}
+	return out;
 }
 
 export type GenerationSummaryContext = {
@@ -229,6 +277,7 @@ export function toGenerationRunSummary(
 		baseVersionCompatible,
 		checkpointExpired,
 		lockHeld,
+		stageDurationsMs: snapshotStageDurations(timing, row.status, nowMs),
 		expiresAt: row.expiresAt.toISOString(),
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString(),
@@ -590,6 +639,9 @@ export async function createGenerationRun(
 				lastPausedAt: null,
 				pausedMs: 0,
 				lastCompletedStage: null,
+				stageDurationsMs: {},
+				activeStageKey: "analyzing_requirements",
+				activeStageStartedAt: nowMs,
 			} satisfies GenerationRunTiming,
 		}),
 		status: "running",
@@ -669,7 +721,7 @@ export async function updateGenerationRunState(
 	}
 
 	let nextConfigJson: string | undefined;
-	if (input.status !== undefined || input.resumed || input.lastCompletedStage !== undefined) {
+	if (input.status !== undefined || input.resumed || input.lastCompletedStage !== undefined || input.currentStage !== undefined) {
 		const existing = await getGenerationRun(db, input.projectId, input.runId);
 		if (existing) {
 			const parsed = parseRunConfig(existing.configJson);
@@ -677,11 +729,19 @@ export async function updateGenerationRunState(
 			if (input.resumed && input.status === "running") {
 				const addedPause =
 					timing.lastPausedAt !== null ? Math.max(0, nowMs - timing.lastPausedAt) : 0;
+				const hasInProgressStage =
+					existing.currentStage !== "failed" &&
+					existing.currentStage !== "cancelled" &&
+					existing.currentStage !== "completed";
+				const resumeStage =
+					input.currentStage ?? (hasInProgressStage ? (existing.currentStage as GenerationStage) : null);
 				timing = {
 					...timing,
 					pausedMs: timing.pausedMs + addedPause,
 					lastPausedAt: null,
 					activeSegmentStartedAt: nowMs,
+					activeStageKey: resumeStage,
+					activeStageStartedAt: resumeStage ? nowMs : null,
 				};
 			} else if (
 				input.status === "paused" ||
@@ -690,6 +750,23 @@ export async function updateGenerationRunState(
 				input.status === "completed"
 			) {
 				timing = freezeActiveTiming(timing, nowMs, input.status);
+			} else if (
+				input.currentStage &&
+				input.currentStage !== "failed" &&
+				input.currentStage !== "cancelled" &&
+				input.currentStage !== timing.activeStageKey
+			) {
+				const stageDurationsMs = { ...timing.stageDurationsMs };
+				if (timing.activeStageKey && timing.activeStageStartedAt !== null) {
+					stageDurationsMs[timing.activeStageKey] =
+						(stageDurationsMs[timing.activeStageKey] ?? 0) + Math.max(0, nowMs - timing.activeStageStartedAt);
+				}
+				timing = {
+					...timing,
+					stageDurationsMs,
+					activeStageKey: input.currentStage === "completed" ? null : input.currentStage,
+					activeStageStartedAt: input.currentStage === "completed" ? null : nowMs,
+				};
 			}
 			if (input.lastCompletedStage !== undefined) {
 				timing = { ...timing, lastCompletedStage: input.lastCompletedStage };

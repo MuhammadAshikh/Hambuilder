@@ -9,6 +9,7 @@ import {
 	planBackendFiles,
 	planFileGroupAdaptive,
 	scopedPlanForFile,
+	splitBackendGroup,
 	splitRequirementChunk,
 	validateAndOrderPlan,
 	validateArchitecturePlanConsistency,
@@ -1533,5 +1534,119 @@ describe("phased planner", () => {
 		expect(capturedUser).toContain("GET /api/wallets");
 		expect(activities.some((m) => m.includes("(1/2): platform-foundation"))).toBe(true);
 		expect(plan.dataModel.map((t) => t.table)).toEqual(["wallets", "ledger_entries"]);
+	});
+
+	it("keeps routes_entry non-splittable, omits duplicate full route JSON when routeModules exist, and recovers oversized responses via retry", async () => {
+		expect(
+			splitBackendGroup({
+				groupKey: "routes_entry",
+				kind: "entry",
+				title: "Backend router wiring & shared auth guards",
+				tables: [],
+				routes: [{ method: "GET", path: "/api/a", authRequired: true, summary: "A" }],
+				depth: 0,
+			}),
+		).toBeNull();
+
+		const reqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "Wallet backend with multiple route modules",
+			mustPreserveRequirements: ["Auth guard on all private routes"],
+			requirementItems: [{ id: "REQ-001", category: "backend", text: "Wallet ledger API" }],
+			userRoles: ["user"],
+			dataEntities: ["wallets", "ledger"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+			globalConstraints: [],
+		};
+		const arch: ArchitecturePlan = {
+			summary: "Modular backend",
+			designTokens: "",
+			dataModel: [{ table: "wallets", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+			apiContracts: [
+				{ method: "GET", path: "/api/wallets", authRequired: true, summary: "List wallets" },
+				{ method: "POST", path: "/api/wallets", authRequired: true, summary: "Create wallet" },
+				{ method: "GET", path: "/api/ledger", authRequired: true, summary: "List entries" },
+				{ method: "POST", path: "/api/transfers", authRequired: true, summary: "Transfer funds" },
+			],
+			authAndSecurity: { authRequired: true, rules: ["Enforce session cookie"], secretNames: [] },
+			sharedTypes: [],
+			integrationRules: [],
+			unsupportedCapabilities: [],
+			moduleGroups: [{ groupKey: "backend", layer: "backend", description: "API", targetPaths: ["src/server/routes.ts"] }],
+		};
+
+		let entryCalls = 0;
+		let entryInitialUserPrompt = "";
+		let entryRetryUserPrompt = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				const user = body.messages[0]?.content ?? "";
+				if (user.includes("Group: db_migrations")) {
+					return modelJson({
+						files: [{ path: "migrations/0002_wallets.sql", action: "create", purpose: "Wallets table", interface: "CREATE TABLE wallets", imports: [] }],
+					});
+				}
+				if (user.includes("Group: routes_main")) {
+					return modelJson({
+						files: [
+							{ path: "src/server/routes/wallets.ts", action: "create", purpose: "Wallets routes", interface: "registerWalletRoutes", imports: [] },
+							{ path: "src/server/routes/ledger.ts", action: "create", purpose: "Ledger routes", interface: "registerLedgerRoutes", imports: [] },
+						],
+					});
+				}
+				// routes_entry
+				entryCalls++;
+				if (entryCalls === 1) {
+					entryInitialUserPrompt = user;
+					// Oversized interface (>6000 chars) simulates structured budget failure without exceeding 16k output tokens
+					return modelJson({
+						files: [
+							{
+								path: "src/server/routes.ts",
+								action: "edit",
+								purpose: "Mount route modules",
+								interface: "x".repeat(6200),
+								imports: [],
+							},
+						],
+					});
+				}
+				entryRetryUserPrompt = user;
+				return modelJson({
+					files: [
+						{
+							path: "src/server/routes.ts",
+							action: "edit",
+							purpose: "Mount route modules with auth middleware",
+							interface: "registerRoutes(app)",
+							imports: ["src/server/routes/wallets.ts", "src/server/routes/ledger.ts"],
+						},
+					],
+				});
+			}),
+		);
+
+		const phases: string[] = [];
+		const planned = await planBackendFiles(API_KEY, makeCtx({ onPhase: (p) => phases.push(`${p.phaseKey}:${p.status}`) }), reqs, arch, {
+			complexity: "complex",
+		});
+
+		expect(entryCalls).toBe(2);
+		expect(entryInitialUserPrompt).toContain("Planned backend sub-modules");
+		expect(entryInitialUserPrompt).toContain("src/server/routes/wallets.ts");
+		expect(entryInitialUserPrompt).not.toContain("Routes to mount:");
+		expect(entryRetryUserPrompt).toContain("CORRECTION REQUIRED");
+		expect(phases.some((p) => p.includes("split"))).toBe(false);
+		expect(planned.map((f) => f.path)).toEqual([
+			"migrations/0003_wallets.sql",
+			"src/server/routes/wallets.ts",
+			"src/server/routes/ledger.ts",
+			"src/server/routes.ts",
+		]);
 	});
 });

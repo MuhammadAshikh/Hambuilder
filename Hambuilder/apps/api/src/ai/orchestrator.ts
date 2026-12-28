@@ -40,6 +40,7 @@ import {
 	savePhaseCheckpoint,
 	settleAiCallBudget,
 	StaleGenerationExecutionError,
+	toGenerationRunSummary,
 	updateGenerationRunState,
 } from "./checkpoint-store";
 import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
@@ -353,13 +354,22 @@ async function executeGenerationRun(
 	const priorActiveMs = timing.accumulatedActiveMs;
 	const runPausedMs = timing.pausedMs;
 	const runStartedAt = timing.activeSegmentStartedAt ?? Date.now();
-	let activeStage: GenerationStage =
+	const stageDurations: Record<string, number> = { ...timing.stageDurationsMs };
+	let activeStage: GenerationStage | null =
 		run.currentStage !== "failed" && run.currentStage !== "cancelled" && run.currentStage !== "completed"
 			? (run.currentStage as GenerationStage)
-			: "analyzing_requirements";
-	let stageStartedAt = Date.now();
+			: null;
+	let stageStartedAt = timing.activeStageStartedAt ?? Date.now();
 	let activePhaseKey = run.failedPhase || "requirements";
 	let lastCompletedStage: GenerationStage | null = timing.lastCompletedStage;
+
+	const snapshotStageDurations = (nowMs = Date.now()): Record<string, number> => {
+		const out = { ...stageDurations };
+		if (activeStage && activeStage !== "completed" && activeStage !== "failed" && activeStage !== "cancelled") {
+			out[activeStage] = (out[activeStage] ?? 0) + Math.max(0, nowMs - stageStartedAt);
+		}
+		return out;
+	};
 
 	const lease = createGenerationLockLease(db, {
 		projectId: run.projectId,
@@ -386,11 +396,13 @@ async function executeGenerationRun(
 	const build = createBuildRecorder(request.prompt);
 
 	const emitStage = async (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => {
+		const nowMs = Date.now();
 		if (stage !== activeStage) {
-			if (activeStage !== "completed" && activeStage !== "failed" && activeStage !== "cancelled") {
+			if (activeStage && activeStage !== "completed" && activeStage !== "failed" && activeStage !== "cancelled") {
+				stageDurations[activeStage] = (stageDurations[activeStage] ?? 0) + Math.max(0, nowMs - stageStartedAt);
 				lastCompletedStage = activeStage;
 			}
-			stageStartedAt = Date.now();
+			stageStartedAt = nowMs;
 		}
 		activeStage = stage;
 		if (stage === "completed") {
@@ -414,12 +426,13 @@ async function executeGenerationRun(
 			priorActiveMs,
 			pausedDurationMs: runPausedMs,
 			lastCompletedStage,
+			stageDurationsMs: { ...stageDurations },
 			...detail,
 		});
 	};
 
 	const emitActivity = (activity: GenerationActivity) => {
-		const stamped = activity.timestamp ? activity : { ...activity, timestamp: Date.now(), stage: activity.stage ?? activeStage };
+		const stamped = activity.timestamp ? activity : { ...activity, timestamp: Date.now(), stage: activity.stage ?? activeStage ?? undefined };
 		build.activity(stamped);
 		callbacks?.onActivity?.(stamped);
 	};
@@ -676,10 +689,6 @@ async function executeGenerationRun(
 
 		// Phased planning pipeline: Requirements -> Architecture -> Backend -> Adaptive File Groups.
 		activePhaseKey = "requirements";
-		await emitStage("analyzing_requirements", {
-			waitingOnModel: true,
-			requestLabel: "Analyzing user requirements",
-		});
 		const initialCtx: PlannerCallContext = {
 			prompt: combinedPrompt,
 			templateId: stack.templateId,
@@ -756,6 +765,10 @@ async function executeGenerationRun(
 
 		let requirements = await loadCompletedPhaseArtifact<RequirementsRecord>(db, bucket, run.id, "requirements");
 		if (!requirements) {
+			await emitStage("analyzing_requirements", {
+				waitingOnModel: true,
+				requestLabel: "Analyzing user requirements",
+			});
 			emitActivity({ kind: "plan", message: "Analyzing user requirements and preserving constraints." });
 			requirements = await extractRequirementsRecord(input.apiKey, initialCtx, {
 				complexity: run.complexity,
@@ -805,12 +818,12 @@ async function executeGenerationRun(
 		};
 
 		activePhaseKey = "architecture";
-		await emitStage("planning_architecture", {
-			waitingOnModel: true,
-			requestLabel: "Planning application architecture & contracts",
-		});
 		let architecture = await loadCompletedPhaseArtifact<ArchitecturePlan>(db, bucket, run.id, "architecture");
 		if (!architecture) {
+			await emitStage("planning_architecture", {
+				waitingOnModel: true,
+				requestLabel: "Planning application architecture & contracts",
+			});
 			emitActivity({ kind: "plan", message: "Planning application architecture, shared types, and API contracts." });
 			architecture = await planArchitecture(input.apiKey, plannerCtx, requirements, {
 				complexity: run.complexity,
@@ -849,15 +862,15 @@ async function executeGenerationRun(
 			let backendFiles: Awaited<ReturnType<typeof planBackendFiles>> = [];
 			if (mode === "fullstack" || stack.templateId === "hono-api") {
 				activePhaseKey = "backend";
-				await emitStage("planning_backend", {
-					waitingOnModel: true,
-					requestLabel: "Designing backend and database structure",
-				});
 				const savedBackend = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, "backend");
 				if (savedBackend) {
 					backendFiles = savedBackend;
 					emitActivity({ kind: "checkpoint", message: "Reused saved backend plan checkpoint" });
 				} else {
+					await emitStage("planning_backend", {
+						waitingOnModel: true,
+						requestLabel: "Designing backend and database structure",
+					});
 					emitActivity({ kind: "plan", message: "Designing backend routes and database migrations." });
 					backendFiles = await planBackendFiles(input.apiKey, plannerCtx, requirements, architecture, {
 						complexity: run.complexity,
@@ -1032,7 +1045,7 @@ async function executeGenerationRun(
 					projectId: run.projectId,
 					runId: run.id,
 					status: "paused",
-					currentStage: activeStage,
+					currentStage: activeStage ?? (current.currentStage as GenerationStage),
 					lastCompletedStage,
 					failureReason: "cancelled",
 					failedPhase: activePhaseKey,
@@ -1040,14 +1053,16 @@ async function executeGenerationRun(
 				}).catch(() => undefined);
 				await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
 			}
+			const effectiveStage: GenerationStage = activeStage ?? "analyzing_requirements";
 			callbacks?.onStage?.({
-				stage: wasCancelled ? "cancelled" : activeStage,
+				stage: wasCancelled ? "cancelled" : effectiveStage,
 				phaseStatus: wasCancelled ? "cancelled" : "paused",
 				stageStartedAt,
 				runStartedAt,
 				priorActiveMs: priorActiveMs + Math.max(0, Date.now() - runStartedAt),
 				pausedDurationMs: runPausedMs,
 				lastCompletedStage,
+				stageDurationsMs: snapshotStageDurations(Date.now()),
 				reason: "cancelled",
 				resumable: !wasCancelled,
 				errorMessage: wasCancelled
@@ -1061,6 +1076,7 @@ async function executeGenerationRun(
 		}
 		const reason: AiFailureReason = classifyFailure(error);
 		const publicErr = toPublicError(error);
+		const failNow = Date.now();
 		await updateGenerationRunState(db, {
 			projectId: run.projectId,
 			runId: run.id,
@@ -1069,15 +1085,26 @@ async function executeGenerationRun(
 			failureReason: reason,
 			failedPhase: activePhaseKey,
 			errorMessage: publicErr.message.slice(0, 500),
+			nowMs: failNow,
 		}).catch(() => undefined);
+		const updatedFailedRun = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+		const failResumable = updatedFailedRun
+			? toGenerationRunSummary(updatedFailedRun, failNow).resumable
+			: reason !== "budget_exceeded";
+		const failTiming = updatedFailedRun ? getGenerationRunTiming(updatedFailedRun, failNow) : null;
 		await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
+		const failStage: GenerationStage = activeStage ?? "analyzing_requirements";
 		callbacks?.onStage?.({
-			stage: activeStage,
+			stage: failStage,
 			phaseStatus: "failed",
 			stageStartedAt,
 			runStartedAt,
+			priorActiveMs: failTiming?.accumulatedActiveMs ?? priorActiveMs + Math.max(0, failNow - runStartedAt),
+			lastCompletedStage: failTiming?.lastCompletedStage ?? lastCompletedStage,
+			stageDurationsMs: failTiming?.stageDurationsMs ?? snapshotStageDurations(failNow),
 			currentItem: activePhaseKey,
 			reason,
+			resumable: failResumable,
 			errorMessage: publicErr.message.slice(0, 300),
 		});
 		console.error(

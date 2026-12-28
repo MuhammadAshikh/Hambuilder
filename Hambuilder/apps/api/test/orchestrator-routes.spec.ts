@@ -2018,4 +2018,132 @@ describe("orchestrated phased generation routes", () => {
 		expect(sseText).toContain('"revisionNumber":1');
 		expect(reqCalls).toBe(0);
 	});
+
+	it("preserves completed stage durations across resume without resetting them and keeps stage split failures resumable", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Stage Duration Resume");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		const db = drizzle(env.DB);
+		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
+		const { savePhaseCheckpoint, acquireGenerationLock, updateGenerationRunState } = await import("../src/ai/checkpoint-store");
+
+		const tStart = Date.now() - 10 * 60 * 1000;
+		const runId = crypto.randomUUID();
+		await createGenerationRun(db, env.STORAGE, {
+			runId,
+			orgId: projRow.organizationId,
+			projectId,
+			userId: projRow.createdBy,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: { phasedEnabled: true },
+			request: { prompt: "Build a multi-tab compliance portal with audit logs and KPI charts", requestedTemplate: "auto" },
+			nowMs: tStart,
+		});
+		const lock = await acquireGenerationLock(db, {
+			projectId,
+			runId,
+			userId: projRow.createdBy,
+			nowMs: tStart,
+			ttlMs: 300_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "requirements",
+			phaseOrder: 1,
+			status: "completed",
+			artifact: sampleRequirements(true),
+			nowMs: tStart + 91_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			nowMs: tStart + 91_000,
+		});
+		await savePhaseCheckpoint(db, env.STORAGE, {
+			orgId: projRow.organizationId,
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			phaseKey: "architecture",
+			phaseOrder: 2,
+			status: "completed",
+			artifact: {
+				...sampleArchitecture(true),
+				moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+			},
+			nowMs: tStart + 202_000,
+		});
+		// Simulate failing on planning_backend after split #5 (under MAX_PHASE_SPLITS=6) so resumable must remain true
+		await updateGenerationRunState(db, {
+			projectId,
+			runId,
+			fencingToken: lock.fencingToken,
+			status: "failed",
+			currentStage: "failed",
+			lastCompletedStage: "planning_architecture",
+			failureReason: "budget_exceeded",
+			failedPhase: "planning_backend",
+			splitCountIncrement: 5,
+			errorMessage: "Build reached its adaptive phase-split budget. (planning_backend)",
+			nowMs: tStart + 202_000,
+		});
+
+		const listBefore = await app.request(`${API_ORIGIN}/api/projects/${projectId}/generations`, { headers: { Cookie: cookie } }, aiEnv);
+		expect(listBefore.status).toBe(200);
+		const listedBefore = (await listBefore.json()) as {
+			runs: Array<{ id: string; resumable: boolean; stageDurationsMs: Record<string, number>; activeElapsedMs: number }>;
+		};
+		expect(listedBefore.runs[0].resumable).toBe(true);
+		expect(listedBefore.runs[0].activeElapsedMs).toBe(202_000);
+		expect(listedBefore.runs[0].stageDurationsMs).toMatchObject({
+			analyzing_requirements: 91_000,
+			planning_architecture: 111_000,
+		});
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }> };
+				const sys = body.system[0]?.text ?? "";
+				if (sys.includes("backend architect")) return aiJsonResponse({ files: [] });
+				if (sys.includes("frontend & shared-module planner")) {
+					return aiJsonResponse({
+						files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+					});
+				}
+				return aiJsonResponse('export function Home({ onSignOut }: { onSignOut: () => void }) { return <main><button onClick={onSignOut}>Out</button></main>; }\n');
+			}),
+		);
+
+		const resumeRes = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generations/${runId}/resume`,
+			{ method: "POST", headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie } },
+			aiEnv,
+		);
+		expect(resumeRes.status).toBe(200);
+		const sseText = await resumeRes.text();
+		expect(sseText).toContain('"analyzing_requirements":91000');
+		expect(sseText).toContain('"planning_architecture":111000');
+		expect(sseText).not.toContain('"stage":"analyzing_requirements","phaseStatus":"running"');
+		expect(sseText).not.toContain('"stage":"planning_architecture","phaseStatus":"running"');
+		expect(sseText).toContain('"revisionNumber":1');
+
+		const listAfter = await app.request(`${API_ORIGIN}/api/projects/${projectId}/generations`, { headers: { Cookie: cookie } }, aiEnv);
+		const listedAfter = (await listAfter.json()) as {
+			runs: Array<{ stageDurationsMs: Record<string, number> }>;
+		};
+		expect(listedAfter.runs[0].stageDurationsMs.analyzing_requirements).toBe(91_000);
+		expect(listedAfter.runs[0].stageDurationsMs.planning_architecture).toBe(111_000);
+	});
 });

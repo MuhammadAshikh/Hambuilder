@@ -502,7 +502,7 @@ const detailedPlannedFileSchema = z.object({
 	path: z.string().trim().min(1).max(1024),
 	action: normalizedFileActionSchema,
 	purpose: z.string().trim().max(1200).nullish().transform((t) => t ?? ""),
-	interface: normalizedShapeTextSchema(4000).transform((t) => t ?? ""),
+	interface: normalizedShapeTextSchema(6000).transform((t) => t ?? ""),
 	imports: strictStringListSchema(1024, 60),
 });
 
@@ -2545,7 +2545,7 @@ export function buildInitialBackendGroups(
 }
 
 export function splitBackendGroup(group: BackendPlanGroupSpec): [BackendPlanGroupSpec, BackendPlanGroupSpec] | null {
-	if (group.depth >= MAX_BACKEND_SPLIT_DEPTH) return null;
+	if (group.kind === "entry" || group.depth >= MAX_BACKEND_SPLIT_DEPTH) return null;
 	if (group.kind === "combined") {
 		return [
 			{
@@ -2616,7 +2616,7 @@ async function planBackendGroupOnce(
 			: group.kind === "routes"
 				? "Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters."
 				: group.kind === "entry"
-					? `Plan ONLY src/server/routes.ts (or src/index.ts for API-only) wiring the modular backend sub-routers cleanly without circular imports.`
+					? `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
 					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only).";
 
 	const system = [
@@ -2631,27 +2631,43 @@ async function planBackendGroupOnce(
 		manifest.unsupportedCapabilities.length
 			? `Unsupported capabilities (do NOT fake them): ${manifest.unsupportedCapabilities.map((c) => `${c.capability}: ${c.workaround ?? c.reason}`).join("; ")}`
 			: "",
-		`Return at most ${MAX_FILES_PER_PLAN_PHASE} backend files.`,
+		group.kind === "entry"
+			? "Return ONLY 1 file entry in files[]."
+			: `Return at most ${MAX_FILES_PER_PLAN_PHASE} backend files.`,
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
 		.join("\n");
 
+	const compactRouteIndex =
+		group.kind === "entry" && group.routes.length > 0
+			? group.routes.map((r) => `${r.method} ${r.path}`).slice(0, 60)
+			: [];
 	const baseUserParts = [
 		`Group: ${group.groupKey} (${group.kind})`,
-		`Shared types:\n${JSON.stringify(architecture.sharedTypes)}`,
+		group.kind === "entry"
+			? ""
+			: `Shared types:\n${JSON.stringify(architecture.sharedTypes)}`,
 		`Auth & security:\n${JSON.stringify(architecture.authAndSecurity)}`,
 		group.tables.length ? `Assigned data model:\n${JSON.stringify(group.tables)}` : "",
-		group.routes.length ? `Assigned API contracts:\n${JSON.stringify(group.routes)}` : "",
-		migrationFiles.length
+		group.kind === "entry"
+			? compactRouteIndex.length > 0 && routeModules.length === 0
+				? `Routes to mount:\n${JSON.stringify(compactRouteIndex)}`
+				: ""
+			: group.routes.length
+				? `Assigned API contracts:\n${JSON.stringify(group.routes)}`
+				: "",
+		migrationFiles.length && group.kind !== "entry"
 			? `Finalized migration files:\n${migrationFiles.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n")}`
 			: "",
 		routeModules.length
-			? `Planned backend sub-modules:\n${routeModules.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n")}`
+			? `Planned backend sub-modules (import and mount these — do NOT recreate them in files[]):\n${routeModules.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n")}`
 			: "",
-		`Requirements & security constraints:\n${JSON.stringify(
-			(requirements.globalConstraints ?? requirements.constraints).slice(0, 30),
-		)}`,
+		group.kind === "entry"
+			? ""
+			: `Requirements & security constraints:\n${JSON.stringify(
+					(requirements.globalConstraints ?? requirements.constraints).slice(0, 30),
+				)}`,
 	].filter(Boolean);
 
 	const stageKey = group.kind === "combined" ? "plan_backend" : `plan_backend:${group.groupKey}`;
@@ -2661,6 +2677,7 @@ async function planBackendGroupOnce(
 		schemaDescription: PHASE_FILES_SCHEMA_DESC,
 		signal: ctx.signal,
 		recoveryCoordinator,
+		allowRetryOnOversized: group.kind === "entry",
 		dispatch: (correctionNote) => {
 			const user = [...baseUserParts, correctionNote ?? ""].filter(Boolean).join("\n\n");
 			return callModel(apiKey, {

@@ -680,6 +680,10 @@ describe("generation checkpoint store and locking", () => {
 		expect(summariesPaused[0].lastCompletedStage).toBe("analyzing_requirements");
 		expect(summariesPaused[0].activeElapsedMs).toBe(80_000);
 		expect(summariesPaused[0].pausedDurationMs).toBe(51 * 60 * 1000);
+		expect(summariesPaused[0].stageDurationsMs).toEqual({
+			analyzing_requirements: 80_000,
+			planning_architecture: 0,
+		});
 
 		// Resume at tReconcile + 60s, run for 30s, then complete.
 		const tResume = tReconcile + 60_000;
@@ -696,6 +700,10 @@ describe("generation checkpoint store and locking", () => {
 		expect(duringResume[0].status).toBe("running");
 		expect(duringResume[0].lockHeld).toBe(true);
 		expect(duringResume[0].activeElapsedMs).toBe(90_000);
+		expect(duringResume[0].stageDurationsMs).toEqual({
+			analyzing_requirements: 80_000,
+			planning_architecture: 10_000,
+		});
 
 		await updateGenerationRunState(db, {
 			projectId,
@@ -712,6 +720,10 @@ describe("generation checkpoint store and locking", () => {
 		// Active elapsed stays frozen at 80s + 30s = 110s even 90s later; 52m paused time is excluded!
 		expect(afterFinish[0].activeElapsedMs).toBe(110_000);
 		expect(afterFinish[0].pausedDurationMs).toBe(52 * 60 * 1000);
+		expect(afterFinish[0].stageDurationsMs).toEqual({
+			analyzing_requirements: 80_000,
+			planning_architecture: 30_000,
+		});
 
 		// Verify expired checkpoint flags and frontend selection/timer helpers across multiple generation records.
 		await createGenerationRun(db, env.STORAGE, {

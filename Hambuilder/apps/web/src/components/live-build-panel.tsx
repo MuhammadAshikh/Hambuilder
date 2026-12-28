@@ -1,7 +1,7 @@
 import type { GenerationStage } from "@hambuilder/shared-types";
 import { AlertCircle, Check, ChevronDown, Clock, FileCode2, Loader2, Pause, Play, Square, Wifi, WifiOff } from "lucide-react";
 import { useEffect, useState } from "react";
-import { computeActiveElapsedMs, computePausedDurationMs, formatStageLabel } from "./live-build-state";
+import { computeActiveElapsedMs, formatStageLabel } from "./live-build-state";
 
 export type LiveBuildStatus = "running" | "stopping" | "paused" | "cancelled" | "failed" | "completed";
 
@@ -73,7 +73,8 @@ export type LiveActivityEntry = {
 };
 
 export type StageTiming = {
-	startedAt: number;
+	accumulatedMs: number;
+	startedAt?: number;
 	endedAt?: number;
 };
 
@@ -120,14 +121,13 @@ export function LiveBuildPanel(props: {
 	onResume: () => void;
 }) {
 	const isActive = props.status === "running" || props.status === "stopping";
-	const shouldTick = isActive || (props.status === "paused" && props.pausedClientAt !== null && props.pausedClientAt !== undefined);
 	const [now, setNow] = useState(() => Date.now());
 
 	useEffect(() => {
-		if (!shouldTick) return;
+		if (!isActive) return;
 		const timer = setInterval(() => setNow(Date.now()), 1000);
 		return () => clearInterval(timer);
-	}, [shouldTick]);
+	}, [isActive]);
 
 	const totalElapsedMs = computeActiveElapsedMs({
 		isActive,
@@ -136,16 +136,10 @@ export function LiveBuildPanel(props: {
 		frozenActiveMs: props.frozenActiveMs,
 		nowMs: now,
 	});
-	const pausedDurationMs = computePausedDurationMs({
-		status: props.status,
-		basePausedMs: props.pausedBaseMs ?? 0,
-		pausedClientAt: props.pausedClientAt ?? null,
-		nowMs: now,
-	});
 	const currentTiming = props.stageTimings[props.currentStage];
-	const stageElapsedMs = currentTiming
-		? Math.max(0, (isActive ? now : (currentTiming.endedAt ?? now)) - currentTiming.startedAt)
-		: 0;
+	const stageElapsedMs =
+		(currentTiming?.accumulatedMs ?? 0) +
+		(isActive && currentTiming?.startedAt ? Math.max(0, now - currentTiming.startedAt) : 0);
 	const lastCompletedLabel = formatStageLabel(props.lastCompletedStage);
 
 	const currentIndex = Math.max(
@@ -230,16 +224,6 @@ export function LiveBuildPanel(props: {
 						<Clock size={11} aria-hidden="true" />
 						<span>{formatDuration(totalElapsedMs)}</span>
 					</span>
-					{pausedDurationMs >= 1000 && props.status !== "completed" && (
-						<span className="inline-flex items-center gap-1 opacity-80" title="Time spent paused or waiting between runs">
-							<Pause size={10} aria-hidden="true" />
-							<span>
-								{props.status === "paused"
-									? `Paused ${formatDuration(pausedDurationMs)}`
-									: `Prior pause ${formatDuration(pausedDurationMs)}`}
-							</span>
-						</span>
-					)}
 					{isActive && (
 						<span
 							className="inline-flex items-center gap-1"
@@ -337,12 +321,11 @@ export function LiveBuildPanel(props: {
 					const isStoppedStage =
 						isCurrent && (props.status === "paused" || props.status === "cancelled" || props.status === "failed");
 
-					const durationMs =
-						timing && timing.endedAt
-							? Math.max(0, timing.endedAt - timing.startedAt)
-							: isRunningStage
-								? stageElapsedMs
-								: null;
+					const durationMs = isRunningStage
+						? stageElapsedMs
+						: timing
+							? (timing.accumulatedMs ?? 0)
+							: null;
 
 					if (isCompleted) {
 						return (

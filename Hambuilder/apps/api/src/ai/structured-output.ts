@@ -199,6 +199,7 @@ export async function executeWithStructuredRecovery<T>(input: {
 	signal?: AbortSignal;
 	recoveryCoordinator?: RecoveryBudgetCoordinator;
 	maxBuildRecoveries?: number;
+	allowRetryOnOversized?: boolean;
 	dispatch: (correctionNote?: string) => Promise<{ text: string; truncated: boolean }>;
 	parse: (text: string) => T;
 	onRetryActivity?: (detail: { category: StructuredFailureCategory; issues: StructuredIssueDetail[] }) => void;
@@ -214,8 +215,8 @@ export async function executeWithStructuredRecovery<T>(input: {
 		if (!(error instanceof StructuredOutputValidationError) || input.signal?.aborted) {
 			throw error;
 		}
-		// Let caller split oversized payloads before attempting a correction retry.
-		if (error.oversized) {
+		// Let caller split oversized payloads before attempting a correction retry unless splitting is disallowed.
+		if (error.oversized && !input.allowRetryOnOversized) {
 			throw error;
 		}
 
