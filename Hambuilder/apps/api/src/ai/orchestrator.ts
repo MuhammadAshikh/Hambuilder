@@ -6,6 +6,7 @@ import {
 	type GenerationStage,
 	type ProjectVersion,
 	type StackSelection,
+	sanitizeUserFacingText,
 } from "@hambuilder/shared-types";
 import {
 	type AiCallReserveHook,
@@ -14,7 +15,7 @@ import {
 	type GenerationMode,
 	type ImageInput,
 } from "./anthropic";
-import { createBuildRecorder, revisionMessage } from "./build-record";
+import { buildCompletedSummary, createBuildRecorder, revisionMessage } from "./build-record";
 import {
 	acquireGenerationLock,
 	assertCumulativeAiBudgets,
@@ -23,11 +24,13 @@ import {
 	cleanupExpiredGenerationCheckpoints,
 	createGenerationLockLease,
 	createGenerationRun,
+	DAILY_QUOTA_COOLDOWN_MS,
 	GenerationCancelledError,
 	GenerationConflictError,
 	getGenerationRun,
 	getGenerationRunTiming,
 	inferStageFromRun,
+	isDailyQuotaBudgetError,
 	loadCompletedCheckpointFiles,
 	loadCompletedPhaseArtifact,
 	loadGenerationRequest,
@@ -157,6 +160,13 @@ function buildAuthNote(stack: StackSelection): string {
 		: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
 }
 
+class ExecutionTimeSliceError extends Error {
+	constructor() {
+		super("Build paused after 15-minute execution slice — completed phases and files are saved. Click Resume build to continue.");
+		this.name = "ExecutionTimeSliceError";
+	}
+}
+
 export async function startOrchestratedGeneration(
 	db: Database,
 	bucket: R2Bucket,
@@ -280,6 +290,13 @@ export async function resumeOrchestratedGeneration(
 			"The project changed after this checkpoint was created. Start a new build from the current version.",
 		);
 	}
+	const existingTiming = getGenerationRunTiming(existingRun);
+	if (existingTiming.resumeAfterAt && Date.now() < existingTiming.resumeAfterAt) {
+		throw new AiGenerationError(
+			"Daily AI token limit reached. Resume will be available after 24 hrs.",
+			"budget_exceeded",
+		);
+	}
 
 	await assertCumulativeAiBudgets(db, {
 		organizationId: input.orgId,
@@ -301,6 +318,7 @@ export async function resumeOrchestratedGeneration(
 		fencingToken,
 		status: "running",
 		resumed: true,
+		resumeAfterAt: null,
 		failureReason: null,
 		failedPhase: null,
 		errorMessage: null,
@@ -442,7 +460,7 @@ async function executeGenerationRun(
 	const beforeAiCall = async () => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
 		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
-			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
+			throw new ExecutionTimeSliceError();
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
 		await assertCumulativeAiBudgets(db, {
@@ -456,7 +474,7 @@ async function executeGenerationRun(
 	const reserveCall: AiCallReserveHook = async (info) => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
 		if (Date.now() - runStartedAt > MAX_BUILD_WALL_MS) {
-			throw new AiGenerationError("Build execution budget exceeded.", "budget_exceeded");
+			throw new ExecutionTimeSliceError();
 		}
 		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
 		const reservation = await reserveAiCallBudget(db, {
@@ -556,6 +574,7 @@ async function executeGenerationRun(
 				reserveCall,
 			};
 
+			activePhaseKey = "generating_files";
 			await emitStage("generating_files", {
 				waitingOnModel: true,
 				requestLabel: "Generating application files",
@@ -611,6 +630,11 @@ async function executeGenerationRun(
 				ipAddress: input.ipAddress,
 				emitStage,
 				emitActivity,
+				callbacks: input.callbacks,
+				renewIfNeeded: lease.renewIfNeeded,
+				setActivePhaseKey: (phase) => {
+					activePhaseKey = phase;
+				},
 				skipRepairAi: true,
 			});
 		}
@@ -686,6 +710,9 @@ async function executeGenerationRun(
 				emitActivity,
 				callbacks,
 				renewIfNeeded: lease.renewIfNeeded,
+				setActivePhaseKey: (phase) => {
+					activePhaseKey = phase;
+				},
 			});
 		}
 
@@ -968,6 +995,7 @@ async function executeGenerationRun(
 					stepUnit: "groups",
 				});
 				emitActivity({ kind: "plan", message: `Planning file group: ${group.groupKey}` });
+				const remainingFrontendGroups = Math.max(1, architecture.moduleGroups.length - idx);
 				const groupFiles = await planFileGroupAdaptive(
 					input.apiKey,
 					plannerCtx,
@@ -978,6 +1006,10 @@ async function executeGenerationRun(
 					consumeStageSplitBudget(MAX_PHASE_SPLITS),
 					0,
 					recoveryCoordinator,
+					{
+						remainingFiles: Math.max(1, MAX_FILES_PER_BUILD - allPlanned.length),
+						remainingGroups: remainingFrontendGroups,
+					},
 				);
 				await savePhaseCheckpoint(db, bucket, {
 					orgId: run.organizationId,
@@ -1046,6 +1078,7 @@ async function executeGenerationRun(
 			reserveCall,
 		};
 
+		activePhaseKey = "generating_files";
 		return await runWavesAndCommit(db, bucket, {
 			apiKey: input.apiKey,
 			run,
@@ -1063,6 +1096,9 @@ async function executeGenerationRun(
 			emitActivity,
 			callbacks,
 			renewIfNeeded: lease.renewIfNeeded,
+			setActivePhaseKey: (phase) => {
+				activePhaseKey = phase;
+			},
 		});
 	} catch (error) {
 		const lostError = lease.getLostError();
@@ -1115,6 +1151,100 @@ async function executeGenerationRun(
 		}
 		if (error instanceof StaleGenerationExecutionError || error instanceof GenerationConflictError) {
 			throw error;
+		}
+		if (error instanceof ExecutionTimeSliceError) {
+			const pauseNow = Date.now();
+			const pauseStage: GenerationStage = activeStage ?? inferStageFromRun(run, timing);
+			await updateGenerationRunState(db, {
+				projectId: run.projectId,
+				runId: run.id,
+				status: "paused",
+				currentStage: pauseStage,
+				lastCompletedStage,
+				failureReason: "timeout",
+				failedPhase: activePhaseKey,
+				errorMessage: error.message,
+				nowMs: pauseNow,
+			}).catch(() => undefined);
+			const pausedRow = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+			const pausedTiming = pausedRow ? getGenerationRunTiming(pausedRow, pauseNow) : null;
+			await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
+			callbacks?.onStage?.({
+				stage: pauseStage,
+				phaseStatus: "paused",
+				stageStartedAt,
+				runStartedAt,
+				priorActiveMs: pausedTiming?.accumulatedActiveMs ?? priorActiveMs + Math.max(0, pauseNow - runStartedAt),
+				pausedDurationMs: pausedTiming?.pausedMs ?? runPausedMs,
+				lastCompletedStage: pausedTiming?.lastCompletedStage ?? lastCompletedStage,
+				stageDurationsMs: pausedTiming?.stageDurationsMs ?? snapshotStageDurations(pauseNow),
+				currentItem: activePhaseKey,
+				reason: "timeout",
+				resumable: true,
+				errorMessage: error.message,
+			});
+			console.info(
+				JSON.stringify({
+					event: "orchestrated_generation_paused_execution_slice",
+					runId: run.id,
+					projectId: run.projectId,
+					stage: pauseStage,
+					phase: activePhaseKey,
+					durationMs: Date.now() - runStartedAt,
+				}),
+			);
+			throw new AiGenerationError(error.message, "timeout");
+		}
+		if (isDailyQuotaBudgetError(error)) {
+			const failNow = Date.now();
+			const resumeAfterMs = failNow + DAILY_QUOTA_COOLDOWN_MS;
+			const stopMessage =
+				"Daily AI token limit reached. Build stopped safely — resume after 24 hrs (completed phases and files are preserved).";
+			const stopStage: GenerationStage = activeStage ?? inferStageFromRun(run, timing);
+			await updateGenerationRunState(db, {
+				projectId: run.projectId,
+				runId: run.id,
+				status: "paused",
+				currentStage: stopStage,
+				lastCompletedStage,
+				failureReason: "budget_exceeded",
+				failedPhase: activePhaseKey,
+				errorMessage: stopMessage,
+				resumeAfterAt: resumeAfterMs,
+				expiresAt: Math.max(run.expiresAt.getTime(), failNow + 2 * DAILY_QUOTA_COOLDOWN_MS),
+				nowMs: failNow,
+			}).catch(() => undefined);
+			const updatedStoppedRun = await getGenerationRun(db, run.projectId, run.id).catch(() => null);
+			const stopTiming = updatedStoppedRun ? getGenerationRunTiming(updatedStoppedRun, failNow) : null;
+			const resumeAfterIso = new Date(stopTiming?.resumeAfterAt ?? resumeAfterMs).toISOString();
+			await releaseGenerationLock(db, { projectId: run.projectId, runId: run.id, fencingToken }).catch(() => undefined);
+			callbacks?.onStage?.({
+				stage: stopStage,
+				phaseStatus: "paused",
+				stageStartedAt,
+				runStartedAt,
+				priorActiveMs: stopTiming?.accumulatedActiveMs ?? priorActiveMs + Math.max(0, failNow - runStartedAt),
+				pausedDurationMs: stopTiming?.pausedMs ?? runPausedMs,
+				lastCompletedStage: stopTiming?.lastCompletedStage ?? lastCompletedStage,
+				stageDurationsMs: stopTiming?.stageDurationsMs ?? snapshotStageDurations(failNow),
+				currentItem: activePhaseKey,
+				reason: "budget_exceeded",
+				resumable: true,
+				resumeAfterAt: resumeAfterIso,
+				errorMessage: stopMessage,
+			});
+			console.warn(
+				JSON.stringify({
+					event: "orchestrated_generation_paused_daily_limit",
+					runId: run.id,
+					projectId: run.projectId,
+					stage: stopStage,
+					phase: activePhaseKey,
+					resumeAfterAt: resumeAfterIso,
+					durationMs: Date.now() - runStartedAt,
+				}),
+			);
+			throw new AiGenerationError(stopMessage, "budget_exceeded");
 		}
 		const reason: AiFailureReason = classifyFailure(error);
 		const publicErr = toPublicError(error);
@@ -1188,9 +1318,11 @@ async function runWavesAndCommit(
 		emitActivity: (activity: GenerationActivity) => void;
 		callbacks?: OrchestratorCallbacks;
 		renewIfNeeded?: (nowMs?: number) => Promise<void>;
+		setActivePhaseKey?: (phase: string) => void;
 	},
 ): Promise<OrchestratedBuildResult> {
 	const { run, fencingToken, ordered, genInput, emitStage, emitActivity } = input;
+	input.setActivePhaseKey?.("generating_files");
 	const existingSet = new Set(input.existingPaths);
 	const writeFiles = ordered.files.filter((f) => f.action !== "delete");
 	const deletePaths = ordered.files
@@ -1327,6 +1459,8 @@ async function runWavesAndCommit(
 		emitStage,
 		emitActivity,
 		callbacks: input.callbacks,
+		renewIfNeeded: input.renewIfNeeded,
+		setActivePhaseKey: input.setActivePhaseKey,
 		skipRepairAi: false,
 	});
 }
@@ -1356,6 +1490,8 @@ async function finalizeAndCommit(
 		emitStage: (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => Promise<void>;
 		emitActivity: (activity: GenerationActivity) => void;
 		callbacks?: OrchestratorCallbacks;
+		renewIfNeeded?: (nowMs?: number) => Promise<void>;
+		setActivePhaseKey?: (phase: string) => void;
 		skipRepairAi: boolean;
 	},
 ): Promise<OrchestratedBuildResult> {
@@ -1366,6 +1502,7 @@ async function finalizeAndCommit(
 	);
 	let workingFiles = input.generatedFiles.filter((f) => !input.protectedPaths.includes(f.path));
 
+	input.setActivePhaseKey?.("validating_dependencies");
 	await emitStage("validating_dependencies", {
 		waitingOnModel: false,
 		requestLabel: "Validating imports and dependencies",
@@ -1373,6 +1510,7 @@ async function finalizeAndCommit(
 	emitActivity({ kind: "validate", message: "Validating package.json and dependency pins" });
 	workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
 
+	input.setActivePhaseKey?.("checking_integration");
 	await emitStage("checking_integration", {
 		waitingOnModel: false,
 		requestLabel: "Checking frontend and backend integration",
@@ -1417,8 +1555,12 @@ async function finalizeAndCommit(
 
 	if (
 		!input.skipRepairAi &&
-		(check.syntaxErrors.length > 0 || check.importErrs.length > 0 || check.unrendered.length > 0)
+		(check.syntaxErrors.length > 0 ||
+			check.placeholderErrs.length > 0 ||
+			check.importErrs.length > 0 ||
+			check.unrendered.length > 0)
 	) {
+		input.setActivePhaseKey?.("repairing_errors");
 		await emitStage("repairing_errors", {
 			waitingOnModel: true,
 			requestLabel: "Repairing identified errors",
@@ -1428,13 +1570,15 @@ async function finalizeAndCommit(
 		input.signal?.addEventListener("abort", abortListener, { once: true });
 
 		try {
-			// 1. Repair syntax/placeholder errors in affected files only.
-			if (check.syntaxErrors.length > 0) {
-				const brokenPaths = new Set(check.syntaxErrors.map((msg) => msg.split(":")[0]).filter(Boolean));
+			// 1. Repair syntax and placeholder errors in affected files only.
+			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs];
+			if (codeErrors.length > 0) {
+				const brokenPaths = new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean));
 				for (const path of brokenPaths) {
 					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
 					const file = workingFiles.find((f) => f.path === path);
 					if (!file) continue;
+					await input.renewIfNeeded?.();
 					await assertCumulativeAiBudgets(db, {
 						organizationId: run.organizationId,
 						projectId: run.projectId,
@@ -1461,7 +1605,7 @@ async function finalizeAndCommit(
 						planned,
 						file.content,
 						controller.signal,
-						check.syntaxErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
+						codeErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
 					);
 					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
 					await saveFileCheckpoint(db, bucket, {
@@ -1479,10 +1623,12 @@ async function finalizeAndCommit(
 
 			// 2. Wire unrendered components into entry file if any exist.
 			if (check.unrendered.length > 0) {
+				await input.renewIfNeeded?.();
 				await assertCumulativeAiBudgets(db, {
 					organizationId: run.organizationId,
 					projectId: run.projectId,
 					runId: run.id,
+					runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
 				});
 				await updateGenerationRunState(db, {
 					projectId: run.projectId,
@@ -1490,6 +1636,7 @@ async function finalizeAndCommit(
 					fencingToken,
 					repairCountDelta: 1,
 				});
+				const beforeWire = new Map(workingFiles.map((f) => [f.path, f.content]));
 				workingFiles = await wireUnrenderedComponents(
 					input.apiKey,
 					input.genInput,
@@ -1498,16 +1645,32 @@ async function finalizeAndCommit(
 					safeDeletePaths,
 					controller.signal,
 				);
+				for (const updated of workingFiles) {
+					if (beforeWire.get(updated.path) !== updated.content) {
+						await saveFileCheckpoint(db, bucket, {
+							orgId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							path: updated.path,
+							wave: 9,
+							action: existingSet.has(updated.path) ? "edit" : "create",
+							content: updated.content,
+						});
+					}
+				}
 			}
 
 			// 3. Re-sync dependencies and repair broken imports cleanly.
 			workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
 			const remainingImports = (await findAllIntegrationProblems(workingFiles)).importErrs;
 			if (remainingImports.length > 0) {
+				await input.renewIfNeeded?.();
 				await assertCumulativeAiBudgets(db, {
 					organizationId: run.organizationId,
 					projectId: run.projectId,
 					runId: run.id,
+					runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
 				});
 				await updateGenerationRunState(db, {
 					projectId: run.projectId,
@@ -1515,9 +1678,24 @@ async function finalizeAndCommit(
 					fencingToken,
 					repairCountDelta: 1,
 				});
+				const beforeImportRepair = new Map(workingFiles.map((f) => [f.path, f.content]));
 				workingFiles = await import("./file-generation").then((m) =>
 					m.repairImportProblems(input.apiKey, input.genInput, fullPlan, workingFiles, safeDeletePaths, controller.signal),
 				);
+				for (const updated of workingFiles) {
+					if (beforeImportRepair.get(updated.path) !== updated.content) {
+						await saveFileCheckpoint(db, bucket, {
+							orgId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							path: updated.path,
+							wave: 9,
+							action: existingSet.has(updated.path) ? "edit" : "create",
+							content: updated.content,
+						});
+					}
+				}
 				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
 			}
 		} finally {
@@ -1535,6 +1713,7 @@ async function finalizeAndCommit(
 		throw new GenerationCancelledError();
 	}
 
+	input.setActivePhaseKey?.("saving_app");
 	await emitStage("saving_app", {
 		waitingOnModel: false,
 		requestLabel: "Saving project version atomically",
@@ -1562,13 +1741,23 @@ async function finalizeAndCommit(
 	const checkedUpsertFiles =
 		contractPaths.length > 0 ? enforceAuthContracts(upsertFiles, input.template.files) : upsertFiles;
 
-	const buildRecord: BuildRecord = input.build.finish(input.summary, filteredDeletePaths);
+	const finalSummary =
+		(input.skipRepairAi ? sanitizeUserFacingText(input.summary) : "") ||
+		buildCompletedSummary({
+			writtenPaths: workingFiles.map((f) => f.path),
+			existingPaths: input.existingPaths,
+			deletedPaths: filteredDeletePaths,
+			plannedFiles: input.orderedPlan?.files,
+			fallbackSummary: input.summary,
+		});
+
+	const buildRecord: BuildRecord = input.build.finish(finalSummary, filteredDeletePaths);
 	const { version } = await commitRevision(db, bucket, {
 		orgId: run.organizationId,
 		projectId: run.projectId,
 		userId: run.userId,
 		checkpointType: "post_ai",
-		message: revisionMessage(input.summary),
+		message: revisionMessage(finalSummary),
 		upsertFiles: checkedUpsertFiles,
 		deletePaths: filteredDeletePaths,
 		build: buildRecord,
@@ -1625,6 +1814,6 @@ async function finalizeAndCommit(
 		runId: run.id,
 		stack: input.stack,
 		version,
-		summary: input.summary,
+		summary: finalSummary,
 	};
 }

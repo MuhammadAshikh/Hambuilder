@@ -146,7 +146,7 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 						<span>
 							<span className="font-medium text-zinc-200">Production</span>{" "}
 							<span className="text-zinc-500">
-								· Cloudflare D1{environments?.production.databaseName ? ` · ${environments.production.databaseName}` : ""}
+								· Cloud database{environments?.production.databaseName ? ` · ${environments.production.databaseName}` : ""}
 							</span>
 						</span>
 						{environments?.production.provisioned ? (

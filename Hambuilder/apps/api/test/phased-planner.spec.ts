@@ -1963,4 +1963,186 @@ describe("phased planner", () => {
 			"migrations/0004_sandbox_extra.sql",
 		]);
 	});
+
+	it("recursively splits architecture blueprint part A when truncated and proactively partitions 195+ requirement specifications", async () => {
+		// Case 1: Recursive blueprint split when initial blueprint AND part A both truncate
+		const savedPhases = new Map<string, unknown>();
+		const splits: Array<[string, [string, string]]> = [];
+		const calls: string[] = [];
+
+		const medReqs: RequirementsRecord = {
+			appTitle: "AED Wallet",
+			summary: "Full AED ledger and approval platform",
+			mustPreserveRequirements: Array.from({ length: 12 }, (_, i) => `Req ${i + 1}`),
+			requirementItems: Array.from({ length: 12 }, (_, i) => ({
+				id: `REQ-${String(i + 1).padStart(3, "0")}`,
+				category: i % 2 === 0 ? "functional" : "security",
+				text: `Requirement item ${i + 1}`,
+			})),
+			userRoles: ["admin", "customer"],
+			dataEntities: ["wallets"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: [],
+			constraints: [],
+			globalConstraints: [],
+		};
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+
+				if (sys.includes("partition the app into bounded domain groups")) {
+					if (!user.includes('"scope":')) {
+						calls.push("root_trunc");
+						return Response.json({
+							content: [{ type: "text", text: '{"summary":"AED' }],
+							stop_reason: "max_tokens",
+							usage: { input_tokens: 900, output_tokens: 12288 },
+						});
+					}
+					if (user.includes('"scope":"core_backend_shared"')) {
+						calls.push("part_a_trunc");
+						return Response.json({
+							content: [{ type: "text", text: '{"summary":"Part A' }],
+							stop_reason: "max_tokens",
+							usage: { input_tokens: 800, output_tokens: 12288 },
+						});
+					}
+					const scopeMatch = user.match(/"scope":"([^"]+)"/);
+					const scope = scopeMatch?.[1] ?? "unknown";
+					calls.push(`slice:${scope}`);
+					return modelJson({
+						summary: `Blueprint ${scope}`,
+						designTokens: scope.includes("core_backend_shared_a") ? "Emerald theme" : "",
+						authAndSecurity: { authRequired: true, rules: ["Require session"], secretNames: [] },
+						sharedTypes: [{ path: "src/lib/types.ts", exports: ["Wallet"], description: "Types" }],
+						integrationRules: ["Integer fils"],
+						unsupportedCapabilities: [],
+						domains: [
+							{
+								domainKey: `dom_${scope.replace(/[^a-z0-9_]/g, "")}`,
+								title: `Domain ${scope}`,
+								layer: "pages",
+								description: `Covers ${scope}`,
+								requirementIds: ["REQ-001"],
+								dependsOn: [],
+								targetPaths: [`src/pages/${scope}.tsx`],
+							},
+						],
+					});
+				}
+
+				const dkMatch = user.match(/"domainKey":"([^"]+)"/);
+				const dk = dkMatch?.[1] ?? "dom";
+				return modelJson({
+					dataModel: [],
+					apiContracts: [],
+					moduleGroups: [
+						{
+							groupKey: `grp_${dk}`,
+							layer: "pages",
+							description: dk,
+							targetPaths: [`src/pages/${dk}.tsx`],
+							dependsOn: [],
+							requirementIds: ["REQ-001"],
+						},
+					],
+				});
+			}),
+		);
+
+		const recoveredArch = await planArchitecture(API_KEY, makeCtx({ prompt: "AED wallet" }), medReqs, {
+			complexity: "complex",
+			loadPhase: async <T>(key: string) => (savedPhases.get(key) as T) ?? null,
+			savePhase: async ({ phaseKey, artifact }) => {
+				savedPhases.set(phaseKey, artifact);
+			},
+			onSplit: async (fromKey, intoKeys) => {
+				splits.push([fromKey, intoKeys]);
+			},
+		});
+
+		expect(calls).toContain("root_trunc");
+		expect(calls).toContain("part_a_trunc");
+		expect(calls).toContain("slice:core_backend_shared_a");
+		expect(calls).toContain("slice:core_backend_shared_b");
+		expect(calls).toContain("slice:ui_pages_workflows");
+		expect(splits).toContainEqual(["arch_blueprint", ["arch_blueprint_a", "arch_blueprint_b"]]);
+		expect(splits).toContainEqual(["arch_blueprint_a", ["arch_blueprint_a_a", "arch_blueprint_a_b"]]);
+		expect(savedPhases.has("arch_blueprint_a_a")).toBe(true);
+		expect(savedPhases.has("arch_blueprint_a_b")).toBe(true);
+		expect(recoveredArch.moduleGroups).toHaveLength(3);
+
+		// Case 2: 195 requirements proactively partitions without burning split budget and coalesces >14 domains
+		const largeReqs: RequirementsRecord = {
+			...medReqs,
+			requirementItems: Array.from({ length: 195 }, (_, i) => ({
+				id: `REQ-${String(i + 1).padStart(3, "0")}`,
+				category: i % 2 === 0 ? "functional" : "security",
+				text: `Complex wallet & compliance constraint #${i + 1}`,
+			})),
+		};
+		const largeSplits: string[] = [];
+		const largeScopes: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { system: Array<{ text: string }>; messages: Array<{ content: string }> };
+				const sys = body.system[0]?.text ?? "";
+				const user = body.messages[0]?.content ?? "";
+				if (sys.includes("partition the app into bounded domain groups")) {
+					const m = user.match(/"scope":"([^"]+)"/);
+					const scope = m?.[1] ?? "root";
+					largeScopes.push(scope);
+					return modelJson({
+						summary: `Part ${scope}`,
+						designTokens: "Emerald",
+						authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+						sharedTypes: [],
+						integrationRules: [],
+						unsupportedCapabilities: [],
+						domains: Array.from({ length: 4 }, (_, idx) => ({
+							domainKey: `${scope}_d${idx + 1}`,
+							title: `${scope} D${idx + 1}`,
+							layer: "pages",
+							description: `Group ${idx + 1}`,
+							requirementIds: [`REQ-${String(idx + 1).padStart(3, "0")}`],
+							dependsOn: [],
+							targetPaths: [`src/pages/${scope}_${idx + 1}.tsx`],
+						})),
+					});
+				}
+				const dkMatch = user.match(/"domainKey":"([^"]+)"/);
+				const dk = dkMatch?.[1] ?? "d";
+				return modelJson({
+					dataModel: [],
+					apiContracts: [],
+					moduleGroups: [
+						{
+							groupKey: `grp_${dk}`,
+							layer: "pages",
+							description: dk,
+							targetPaths: [`src/pages/${dk}.tsx`],
+							dependsOn: [],
+							requirementIds: ["REQ-001"],
+						},
+					],
+				});
+			}),
+		);
+
+		const largeArch = await planArchitecture(API_KEY, makeCtx({ prompt: "Complex 195-requirement AED Wallet" }), largeReqs, {
+			complexity: "complex",
+			onSplit: async (fromKey) => {
+				largeSplits.push(fromKey);
+			},
+		});
+		expect(largeScopes).toEqual(["core_backend_shared_p1", "domain_slice_p2", "domain_slice_p3", "domain_slice_p4"]);
+		expect(largeSplits).toHaveLength(0);
+		expect(largeArch.moduleGroups.length).toBeLessThanOrEqual(14);
+	});
 });

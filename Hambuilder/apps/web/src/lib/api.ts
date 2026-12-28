@@ -201,13 +201,19 @@ export class GenerationRequestError extends ApiError {
 	readonly runId?: string;
 	readonly reason?: string;
 	readonly resumable: boolean;
+	readonly resumeAfterAt?: string | null;
 
-	constructor(message: string, status: number, detail?: { runId?: string; reason?: string; resumable?: boolean }) {
+	constructor(
+		message: string,
+		status: number,
+		detail?: { runId?: string; reason?: string; resumable?: boolean; resumeAfterAt?: string | null },
+	) {
 		super(message, status);
 		this.name = "GenerationRequestError";
 		this.runId = detail?.runId;
 		this.reason = detail?.reason;
 		this.resumable = Boolean(detail?.resumable);
+		this.resumeAfterAt = detail?.resumeAfterAt ?? null;
 	}
 }
 
@@ -293,11 +299,18 @@ async function readGenerationSseStream(
 		);
 	}
 	if (finished.status >= 400) {
-		const errBody = finished.body as { error?: string; runId?: string; reason?: string; resumable?: boolean } | null;
+		const errBody = finished.body as {
+			error?: string;
+			runId?: string;
+			reason?: string;
+			resumable?: boolean;
+			resumeAfterAt?: string | null;
+		} | null;
 		throw new GenerationRequestError(errBody?.error ?? "App generation failed.", finished.status, {
 			runId: errBody?.runId ?? seenRunId,
 			reason: errBody?.reason,
 			resumable: errBody?.resumable,
+			resumeAfterAt: errBody?.resumeAfterAt ?? null,
 		});
 	}
 	const body = finished.body as { stack: unknown; version: unknown; summary: string };

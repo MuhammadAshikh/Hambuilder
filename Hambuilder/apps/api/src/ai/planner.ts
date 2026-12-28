@@ -1874,8 +1874,10 @@ export function splitArchitectureDomain(
 }
 
 function buildCompactRequirementsDigest(requirements: RequirementsRecord): string {
-	const items = (requirements.requirementItems ?? [])
-		.map((r) => `[${r.id}|${r.category}] ${r.text}`)
+	const rawItems = requirements.requirementItems ?? [];
+	const lineMax = rawItems.length > 60 ? 140 : 240;
+	const items = rawItems
+		.map((r) => `[${r.id}|${r.category}] ${r.text.length > lineMax ? `${r.text.slice(0, lineMax - 1)}…` : r.text}`)
 		.join("\n");
 	const fallback = requirements.mustPreserveRequirements.join("\n");
 	return JSON.stringify({
@@ -1887,8 +1889,105 @@ function buildCompactRequirementsDigest(requirements: RequirementsRecord): strin
 		dataEntities: requirements.dataEntities,
 		globalConstraints: requirements.globalConstraints ?? requirements.constraints,
 		crossGroupDependencies: requirements.crossGroupDependencies ?? [],
-		requirementsList: (items || fallback).slice(0, 9000),
+		requirementsList: (items || fallback).slice(0, 14000),
 	});
+}
+
+function mergeArchitectureBlueprints(blueprints: ArchitectureBlueprint[]): ArchitectureBlueprint {
+	const seenDomains = new Set<string>();
+	const combinedDomains = blueprints
+		.flatMap((bp) => bp.domains)
+		.map((d) => {
+			let key = d.domainKey;
+			while (seenDomains.has(key)) key = `${key}_2`;
+			seenDomains.add(key);
+			return { ...d, domainKey: key };
+		});
+
+	// If recursive blueprint splits produced > 14 domains, coalesce smallest same-layer domains without dropping requirements.
+	while (combinedDomains.length > 14) {
+		let bestPair: [number, number] | null = null;
+		let bestScore = Number.POSITIVE_INFINITY;
+		for (let i = 0; i < combinedDomains.length; i++) {
+			for (let j = i + 1; j < combinedDomains.length; j++) {
+				if (combinedDomains[i].layer !== combinedDomains[j].layer) continue;
+				const score =
+					combinedDomains[i].requirementIds.length +
+					combinedDomains[j].requirementIds.length +
+					combinedDomains[i].targetPaths.length +
+					combinedDomains[j].targetPaths.length;
+				if (score < bestScore) {
+					bestScore = score;
+					bestPair = [i, j];
+				}
+			}
+		}
+		if (!bestPair) {
+			bestPair = [combinedDomains.length - 2, combinedDomains.length - 1];
+		}
+		const [idxA, idxB] = bestPair;
+		const a = combinedDomains[idxA];
+		const b = combinedDomains[idxB];
+		combinedDomains[idxA] = {
+			...a,
+			title: `${a.title} & ${b.title}`.slice(0, 140),
+			description: `${a.description}; ${b.description}`.slice(0, 600),
+			requirementIds: dedupeStrings([...a.requirementIds, ...b.requirementIds], 80),
+			dependsOn: dedupeStrings(
+				[...a.dependsOn, ...b.dependsOn].filter((dep) => dep !== a.domainKey && dep !== b.domainKey),
+				20,
+			),
+			targetPaths: dedupeStrings([...a.targetPaths, ...b.targetPaths], 25),
+		};
+		combinedDomains.splice(idxB, 1);
+	}
+
+	const sharedTypeMap = new Map<string, ArchitectureBlueprint["sharedTypes"][number]>();
+	for (const bp of blueprints) {
+		for (const st of bp.sharedTypes) {
+			const existing = sharedTypeMap.get(st.path);
+			if (!existing) {
+				sharedTypeMap.set(st.path, st);
+			} else {
+				sharedTypeMap.set(st.path, {
+					...existing,
+					exports: dedupeStrings([...existing.exports, ...st.exports], 40),
+				});
+			}
+		}
+	}
+
+	const summary = dedupeStrings(
+		blueprints.map((b) => b.summary.trim()).filter(Boolean),
+		blueprints.length,
+	)
+		.join(" ")
+		.slice(0, MAX_SUMMARY_CHARS);
+
+	return {
+		summary: summary || blueprints[0]?.summary || "Application architecture blueprint",
+		designTokens: blueprints.map((b) => b.designTokens).find(Boolean) ?? "",
+		authAndSecurity: {
+			authRequired: blueprints.some((b) => b.authAndSecurity.authRequired),
+			rules: dedupeStrings(
+				blueprints.flatMap((b) => b.authAndSecurity.rules),
+				35,
+			),
+			secretNames: dedupeStrings(
+				blueprints.flatMap((b) => b.authAndSecurity.secretNames),
+				25,
+			),
+		},
+		sharedTypes: [...sharedTypeMap.values()].slice(0, 20),
+		integrationRules: dedupeStrings(
+			blueprints.flatMap((b) => b.integrationRules),
+			35,
+		),
+		unsupportedCapabilities: blueprints
+			.flatMap((b) => b.unsupportedCapabilities)
+			.slice(0, 20),
+		domains: combinedDomains,
+	};
 }
 
 const ARCH_DOMAIN_SCHEMA_DESC =
@@ -2093,6 +2192,7 @@ async function generateArchitectureBlueprint(
 						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (4-10 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
+						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
 						`Respond ONLY with compact valid JSON: ${ARCH_BLUEPRINT_SCHEMA_DESC}.`,
 					].join("\n");
@@ -2110,7 +2210,7 @@ async function generateArchitectureBlueprint(
 			label: mode === "direct" ? "plan_architecture" : "plan_architecture_blueprint",
 			system,
 			user: userContent(user, mode === "direct" && !correctionNote ? ctx.images : undefined),
-			maxTokens: ARCH_PLAN_MAX_TOKENS,
+			maxTokens: mode === "direct" ? ARCH_PLAN_MAX_TOKENS : ARCH_DOMAIN_MAX_TOKENS,
 			timeoutMs: PLAN_TIMEOUT_MS,
 			signal: ctx.signal,
 			beforeCall: ctx.beforeCall,
@@ -2126,6 +2226,125 @@ async function generateArchitectureBlueprint(
 					message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying architecture blueprint (${info.attempt}/${info.maxAttempts - 1}).`,
 				}),
 		});
+	};
+
+	const baseItems: RequirementItem[] =
+		(requirements.requirementItems?.length ?? 0) > 0
+			? requirements.requirementItems!
+			: requirements.mustPreserveRequirements.map((text, index) => ({
+					id: `REQ-${String(index + 1).padStart(3, "0")}`,
+					category: "functional" as const,
+					text,
+				}));
+
+	const formatSlicePayload = (sliceItems: RequirementItem[], scope: string, isPrimary: boolean) =>
+		JSON.stringify({
+			appTitle: requirements.appTitle,
+			summary: requirements.summary.slice(0, 600),
+			authRequired: requirements.authRequired,
+			globalConstraints: (requirements.globalConstraints ?? requirements.constraints).slice(0, 20),
+			scope,
+			...(isPrimary
+				? {}
+				: {
+						sharedContractNote:
+							"Primary slice defines global designTokens/sharedTypes. Emit 1-4 domains strictly for these items; keep sharedTypes/designTokens minimal unless adding missing entries.",
+					}),
+			items: sliceItems.map((r) => `[${r.id}|${r.category}] ${r.text}`),
+		});
+
+	const planBlueprintSlice = async (
+		sliceItems: RequirementItem[],
+		scope: string,
+		phaseKey: string,
+		displayLabel: string,
+		depth: number,
+		isPrimary = false,
+	): Promise<ArchitectureBlueprint> => {
+		const savedSlice = await options.loadPhase?.<ArchitectureBlueprint>(phaseKey);
+		if (savedSlice) {
+			ctx.onActivity?.({
+				kind: "checkpoint",
+				message: `Reused ${displayLabel} checkpoint`,
+			});
+			return savedSlice;
+		}
+		try {
+			const parsed = await executeWithStructuredRecovery({
+				phaseKey,
+				displayLabel,
+				schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
+				signal: ctx.signal,
+				recoveryCoordinator,
+				dispatch: (correctionNote) =>
+					callBlueprint("minimal", formatSlicePayload(sliceItems, scope, isPrimary), correctionNote),
+				parse: (text) =>
+					parseStructuredJsonObject({
+						text,
+						stageKey: `plan_architecture_blueprint:${phaseKey}`,
+						displayLabel,
+						schema: architectureBlueprintSchema,
+					}),
+				onRetryActivity: ({ category }) =>
+					ctx.onActivity?.({
+						kind: "retry",
+						attempt: 1,
+						maxAttempts: 2,
+						message: `${displayLabel} returned ${category}; requesting structured correction.`,
+					}),
+			});
+			await options.savePhase?.({
+				phaseKey,
+				phaseOrder: 2,
+				status: "completed",
+				artifact: parsed,
+			});
+			return parsed;
+		} catch (sliceError) {
+			const canSplitSlice =
+				((sliceError instanceof AiGenerationError && sliceError.reason === "truncated") ||
+					(sliceError instanceof StructuredOutputValidationError && sliceError.oversized)) &&
+				!ctx.signal?.aborted &&
+				depth < MAX_ARCH_SPLIT_DEPTH &&
+				sliceItems.length >= 2;
+			if (!canSplitSlice) {
+				throw sliceError;
+			}
+			const leftKey = `${phaseKey}_a`;
+			const rightKey = `${phaseKey}_b`;
+			await options.onSplit?.(phaseKey, [leftKey, rightKey]);
+			ctx.onActivity?.({
+				kind: "plan",
+				message: `${displayLabel} exceeded output budget; splitting into smaller domain slices (${leftKey}, ${rightKey}).`,
+			});
+			const subMid = Math.ceil(sliceItems.length / 2);
+			const [subLeft, subRight] = await Promise.all([
+				planBlueprintSlice(
+					sliceItems.slice(0, subMid),
+					`${scope}_a`,
+					leftKey,
+					`${displayLabel} (1/2)`,
+					depth + 1,
+					isPrimary,
+				),
+				planBlueprintSlice(
+					sliceItems.slice(subMid),
+					`${scope}_b`,
+					rightKey,
+					`${displayLabel} (2/2)`,
+					depth + 1,
+					false,
+				),
+			]);
+			const merged = mergeArchitectureBlueprints([subLeft, subRight]);
+			await options.savePhase?.({
+				phaseKey,
+				phaseOrder: 2,
+				status: "completed",
+				artifact: merged,
+			});
+			return merged;
+		}
 	};
 
 	const runSkeletonWithRecovery = () =>
@@ -2145,6 +2364,39 @@ async function generateArchitectureBlueprint(
 					message: `Architecture blueprint returned ${category}; requesting structured correction.`,
 				}),
 		});
+
+	// For very large requirement records (>90 items), proactively partition into bounded <=50-item slices
+	// so blueprint generation avoids an almost-certain initial truncation and preserves adaptive split budget.
+	if (!preferDirect && baseItems.length > 90) {
+		const chunkCount = Math.min(4, Math.ceil(baseItems.length / 50));
+		const chunkSize = Math.ceil(baseItems.length / chunkCount);
+		ctx.onActivity?.({
+			kind: "plan",
+			message: `Large specification (${baseItems.length} requirements); planning architecture blueprint across ${chunkCount} bounded groups.`,
+		});
+		const sliceBlueprints: ArchitectureBlueprint[] = [];
+		for (let i = 0; i < chunkCount; i += 2) {
+			const batch = [i, i + 1].filter((idx) => idx < chunkCount);
+			const results = await Promise.all(
+				batch.map((idx) => {
+					const start = idx * chunkSize;
+					const end = idx === chunkCount - 1 ? baseItems.length : Math.min(baseItems.length, start + chunkSize);
+					return planBlueprintSlice(
+						baseItems.slice(start, end),
+						idx === 0 ? "core_backend_shared_p1" : `domain_slice_p${idx + 1}`,
+						`arch_blueprint_p${idx + 1}`,
+						`architecture blueprint (${idx + 1}/${chunkCount})`,
+						1,
+						idx === 0,
+					);
+				}),
+			);
+			sliceBlueprints.push(...results);
+		}
+		return {
+			blueprint: mergeArchitectureBlueprints(sliceBlueprints),
+		};
+	}
 
 	try {
 		if (preferDirect) {
@@ -2186,79 +2438,34 @@ async function generateArchitectureBlueprint(
 		if (!shouldSplitBlueprint || ctx.signal?.aborted) {
 			throw error;
 		}
-		// Split requirement digest into core & UI halves and recover blueprint safely within split budget.
+		// Split requirement digest recursively with saved sub-checkpoints so oversized requirement lists never fail on a 2-way split.
 		await options.onSplit?.("arch_blueprint", ["arch_blueprint_a", "arch_blueprint_b"]);
 		ctx.onActivity?.({
 			kind: "plan",
-			message: "Global architecture blueprint exceeded output budget; splitting blueprint generation into two domain halves.",
+			message: "Global architecture blueprint exceeded output budget; splitting blueprint generation into bounded domain slices.",
 		});
-		const allIds = (requirements.requirementItems ?? []).map((r) => r.id);
-		const mid = Math.ceil(allIds.length / 2);
-		const leftItems = (requirements.requirementItems ?? []).slice(0, mid);
-		const rightItems = (requirements.requirementItems ?? []).slice(mid);
+
+		const mid = Math.ceil(baseItems.length / 2);
 		const [leftBpRes, rightBpRes] = await Promise.all([
-			executeWithStructuredRecovery({
-				phaseKey: "arch_blueprint_a",
-				displayLabel: "architecture blueprint (part A)",
-				schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
-				signal: ctx.signal,
-				recoveryCoordinator,
-				dispatch: (correctionNote) =>
-					callBlueprint(
-						"minimal",
-						JSON.stringify({ appTitle: requirements.appTitle, scope: "core_backend_shared", items: leftItems }),
-						correctionNote,
-					),
-				parse: (text) =>
-					parseStructuredJsonObject({
-						text,
-						stageKey: "plan_architecture_blueprint:part_a",
-						displayLabel: "architecture blueprint (part A)",
-						schema: architectureBlueprintSchema,
-					}),
-			}),
-			executeWithStructuredRecovery({
-				phaseKey: "arch_blueprint_b",
-				displayLabel: "architecture blueprint (part B)",
-				schemaDescription: ARCH_BLUEPRINT_SCHEMA_DESC,
-				signal: ctx.signal,
-				recoveryCoordinator,
-				dispatch: (correctionNote) =>
-					callBlueprint(
-						"minimal",
-						JSON.stringify({ appTitle: requirements.appTitle, scope: "ui_pages_workflows", items: rightItems }),
-						correctionNote,
-					),
-				parse: (text) =>
-					parseStructuredJsonObject({
-						text,
-						stageKey: "plan_architecture_blueprint:part_b",
-						displayLabel: "architecture blueprint (part B)",
-						schema: architectureBlueprintSchema,
-					}),
-			}),
+			planBlueprintSlice(
+				baseItems.slice(0, mid),
+				"core_backend_shared",
+				"arch_blueprint_a",
+				"architecture blueprint (part A)",
+				1,
+				true,
+			),
+			planBlueprintSlice(
+				baseItems.slice(mid),
+				"ui_pages_workflows",
+				"arch_blueprint_b",
+				"architecture blueprint (part B)",
+				1,
+				false,
+			),
 		]);
-		const seenDomains = new Set<string>();
-		const combinedDomains = [...leftBpRes.domains, ...rightBpRes.domains].map((d) => {
-			let key = d.domainKey;
-			while (seenDomains.has(key)) key = `${key}_2`;
-			seenDomains.add(key);
-			return { ...d, domainKey: key };
-		});
 		return {
-			blueprint: {
-				summary: `${leftBpRes.summary} ${rightBpRes.summary}`.slice(0, MAX_SUMMARY_CHARS),
-				designTokens: leftBpRes.designTokens || rightBpRes.designTokens,
-				authAndSecurity: {
-					authRequired: leftBpRes.authAndSecurity.authRequired || rightBpRes.authAndSecurity.authRequired,
-					rules: dedupeStrings([...leftBpRes.authAndSecurity.rules, ...rightBpRes.authAndSecurity.rules], 30),
-					secretNames: dedupeStrings([...leftBpRes.authAndSecurity.secretNames, ...rightBpRes.authAndSecurity.secretNames], 25),
-				},
-				sharedTypes: [...leftBpRes.sharedTypes, ...rightBpRes.sharedTypes].slice(0, 20),
-				integrationRules: dedupeStrings([...leftBpRes.integrationRules, ...rightBpRes.integrationRules], 30),
-				unsupportedCapabilities: [...leftBpRes.unsupportedCapabilities, ...rightBpRes.unsupportedCapabilities].slice(0, 20),
-				domains: combinedDomains.slice(0, 14),
-			},
+			blueprint: mergeArchitectureBlueprints([leftBpRes, rightBpRes]),
 		};
 	}
 }
@@ -2610,11 +2817,17 @@ async function planBackendGroupOnce(
 	const migrationFiles = priorBackendFiles.filter((f) => f.path.startsWith("migrations/"));
 	const routeModules = priorBackendFiles.filter((f) => f.path.startsWith("src/server/") && f.path !== "src/server/routes.ts");
 
+	const routeGroupCount = Math.max(1, manifest.groups.filter((g) => g.kind === "routes").length);
+	const perRouteGroupMaxFiles =
+		routeGroupCount <= 1
+			? Math.min(8, MAX_FILES_PER_PLAN_PHASE)
+			: Math.max(2, Math.min(4, Math.floor(26 / routeGroupCount)));
+
 	const roleRule =
 		group.kind === "migrations"
-			? `Plan ONLY SQL migration files (migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql or additional numbered migrations). Include indexes, foreign keys, and realistic seed rows.`
+			? `Plan 1-2 cohesive SQL migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Include indexes, foreign keys, and realistic seed rows.`
 			: group.kind === "routes"
-				? "Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Group cohesive domain endpoints into ~4-8 focused files instead of one file per endpoint. Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters."
+				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/<domain>.ts or src/server/validators.ts). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters.`
 				: group.kind === "entry"
 					? `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
 					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only). Keep imports strictly acyclic.";
@@ -2633,7 +2846,9 @@ async function planBackendGroupOnce(
 			: "",
 		group.kind === "entry"
 			? "Return ONLY 1 file entry in files[]."
-			: `Return at most ${MAX_FILES_PER_PLAN_PHASE} backend files.`,
+			: group.kind === "routes"
+				? `Return at most ${perRouteGroupMaxFiles} backend files.`
+				: `Return at most ${MAX_FILES_PER_PLAN_PHASE} backend files.`,
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
@@ -3031,13 +3246,20 @@ async function planFileGroupOnce(
 	backendFiles: z.infer<typeof detailedPlannedFileSchema>[],
 	group: ModuleGroup,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
+	fileBudget?: { remainingFiles: number; remainingGroups: number },
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
+	const remainingFiles = Math.max(1, fileBudget?.remainingFiles ?? MAX_FILES_PER_BUILD - backendFiles.length);
+	const remainingGroups = Math.max(1, fileBudget?.remainingGroups ?? 1);
+	const perGroupMax =
+		fileBudget && remainingGroups > 1
+			? Math.max(1, Math.min(MAX_FILES_PER_PLAN_PHASE, Math.ceil(remainingFiles / remainingGroups)))
+			: Math.min(MAX_FILES_PER_PLAN_PHASE, remainingFiles);
 	const system = [
 		"You are Hambuilder's frontend & shared-module planner. Plan detailed file specs ONLY for the requested module group.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (remaining build file budget across frontend groups: ${Math.max(1, MAX_FILES_PER_BUILD - backendFiles.length)} of ${MAX_FILES_PER_BUILD} max files; at most ${MAX_FILES_PER_PLAN_PHASE} files in this group). Keep module imports strictly acyclic and include exact exports/props in interface and project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). Keep module imports strictly acyclic and include exact exports/props in interface and project-relative imports in imports.`,
 		...generationRules(ctx.mode),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	].join("\n");
@@ -3204,21 +3426,25 @@ export async function planFileGroupAdaptive(
 	onSplit?: (fromKey: string, intoKeys: [string, string]) => Promise<void> | void,
 	depth = 0,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
+	fileBudget?: { remainingFiles: number; remainingGroups: number },
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	if (group.targetPaths.length > MAX_FILES_PER_PLAN_PHASE && depth < 3) {
 		const pair = splitModuleGroup(group);
 		if (pair) {
 			await onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
+			const splitBudget = fileBudget
+				? { remainingFiles: fileBudget.remainingFiles, remainingGroups: fileBudget.remainingGroups + 1 }
+				: undefined;
 			const [left, right] = await Promise.all([
-				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator),
-				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator),
+				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator, splitBudget),
+				planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator, splitBudget),
 			]);
 			return [...left, ...right];
 		}
 	}
 
 	try {
-		return await planFileGroupOnce(apiKey, ctx, requirements, architecture, backendFiles, group, recoveryCoordinator);
+		return await planFileGroupOnce(apiKey, ctx, requirements, architecture, backendFiles, group, recoveryCoordinator, fileBudget);
 	} catch (error) {
 		const splittable =
 			((error instanceof AiGenerationError && error.reason === "truncated") ||
@@ -3233,9 +3459,12 @@ export async function planFileGroupAdaptive(
 					kind: "plan",
 					message: `Splitting ${group.groupKey} into smaller planning batches (${pair[0].groupKey}, ${pair[1].groupKey}).`,
 				});
+				const splitBudget = fileBudget
+					? { remainingFiles: fileBudget.remainingFiles, remainingGroups: fileBudget.remainingGroups + 1 }
+					: undefined;
 				const [left, right] = await Promise.all([
-					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator),
-					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator),
+					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[0], onSplit, depth + 1, recoveryCoordinator, splitBudget),
+					planFileGroupAdaptive(apiKey, ctx, requirements, architecture, backendFiles, pair[1], onSplit, depth + 1, recoveryCoordinator, splitBudget),
 				]);
 				return [...left, ...right];
 			}

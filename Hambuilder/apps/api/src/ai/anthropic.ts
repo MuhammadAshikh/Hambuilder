@@ -1,5 +1,6 @@
 import {
 	projectAiResponseSchema,
+	sanitizeUserFacingText,
 	type AiFailureReason,
 	type ProjectAiBatchItem,
 } from "@hambuilder/shared-types";
@@ -233,14 +234,13 @@ async function completeText(
 const PLAN_QUALITY_DIRECTIVE =
 	"Plan the app as a premium product that would be worth $50,000 of design and engineering work. Favor polished UI/UX: clear visual hierarchy, responsive layout, empty and loading states, accessible controls, and thoughtful interactions.";
 
-// Keeps the hidden quality target and provider names out of the plan the client sees.
+// Keeps the hidden quality target and provider/infrastructure names out of the plan the client sees.
 export function sanitizePlanText(text: string): string {
-	return text
+	const withoutPricesAndModels = text
 		.replace(/worth\s+\$?\s?50,?000/gi, "")
 		.replace(/\$\s?\d[\d,.]*\s?[kKmM]?/g, "")
-		.replace(/cloudflare|\bworkers?\b|haiku(\s*[\d.]+)?|anthropic|claude(\s*[\d.]+)?/gi, "")
-		.replace(/[ \t]{2,}/g, " ")
-		.trim();
+		.replace(/haiku(\s*[\d.]+)?|anthropic|claude(\s*[\d.]+)?/gi, "");
+	return sanitizeUserFacingText(withoutPricesAndModels);
 }
 
 export async function generateProjectPlan(
@@ -665,6 +665,7 @@ export async function generateStructuredAppChanges(
 		`Target template: ${input.templateName}.`,
 		`Existing project files: ${input.existingPaths.join(", ") || "none"}.`,
 		...generationRules(input.mode ?? "fullstack"),
+		'The "summary" field must describe what was actually built or changed in past tense (e.g. "Added...", "Updated..."), not restate the user prompt. Never mention Cloudflare, Hono, D1, Wrangler, or infrastructure names in "summary".',
 		'Respond ONLY with valid JSON: {"summary": string, "upsertFiles": [{"path": string, "content": string}], "deletePaths": string[]}.',
 	].join("\n");
 
@@ -768,6 +769,7 @@ export async function generateStructuredAppChanges(
 			}
 		}
 		const result = parseStructuredOutput(output);
+		result.summary = sanitizeUserFacingText(result.summary) || "Applied the requested changes.";
 		console.info(
 			JSON.stringify({
 				event: "ai_generation_completed",

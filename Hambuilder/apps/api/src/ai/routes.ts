@@ -149,13 +149,16 @@ async function mapGenerationErrorResponse(
 						? 409
 						: 502;
 		let resumable = error.reason !== "budget_exceeded";
+		let resumeAfterAt: string | null = null;
 		if (extra?.runId && error.reason === "budget_exceeded") {
 			const projectId = context.req.param("projectId") ?? "";
 			const runRow = projectId
 				? await getGenerationRun(drizzle(context.env.DB), projectId, extra.runId).catch(() => null)
 				: null;
 			if (runRow) {
-				resumable = toGenerationRunSummary(runRow).resumable;
+				const summary = toGenerationRunSummary(runRow);
+				resumable = summary.resumable;
+				resumeAfterAt = summary.resumeAfterAt ?? null;
 			}
 		}
 		return context.json(
@@ -163,6 +166,7 @@ async function mapGenerationErrorResponse(
 				error: error.message,
 				reason: error.reason,
 				...(extra?.runId ? { runId: extra.runId, resumable } : {}),
+				...(resumeAfterAt ? { resumeAfterAt } : {}),
 			},
 			status,
 		);

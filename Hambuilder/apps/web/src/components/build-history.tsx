@@ -1,4 +1,4 @@
-import type { BuildStep, ProjectVersion } from "@hambuilder/shared-types";
+import { type BuildStep, type ProjectVersion, sanitizeUserFacingText } from "@hambuilder/shared-types";
 import { ChevronDown, RotateCcw } from "lucide-react";
 import type { GenerationActivity } from "../lib/api";
 
@@ -8,7 +8,6 @@ const STEP_GROUPS: { action: BuildStep["action"]; label: string }[] = [
 	{ action: "edited", label: "Edited" },
 	{ action: "fixed", label: "Fixed" },
 	{ action: "deleted", label: "Deleted" },
-	{ action: "planned", label: "Plan" },
 	{ action: "note", label: "Notes" },
 ];
 
@@ -28,10 +27,10 @@ export function stepFromActivity(activity: GenerationActivity): BuildStep | null
 	}
 }
 
-// A planned file shows its path and purpose; the plan summary and other notes show their text.
+// A step shows its path or sanitized note text.
 function planLine(step: BuildStep): string {
-	if (step.action === "planned" && step.path) return step.message ? `${step.path} — ${step.message}` : step.path;
-	return step.path ?? step.message ?? "";
+	const raw = step.path ?? step.message ?? "";
+	return step.path ? raw : sanitizeUserFacingText(raw);
 }
 
 function formatWhen(iso: string) {
@@ -55,7 +54,7 @@ export function BuildSteps(props: { steps: BuildStep[] }) {
 				const items = props.steps.filter((step) => step.action === action);
 				if (items.length === 0) return null;
 				return (
-					<details key={action} open={action === "planned"} className="group rounded-lg border border-zinc-800 bg-zinc-950/60">
+					<details key={action} className="group rounded-lg border border-zinc-800 bg-zinc-950/60">
 						<summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300">
 							<span>
 								{label} <span className="text-zinc-500">({items.length})</span>
@@ -64,7 +63,7 @@ export function BuildSteps(props: { steps: BuildStep[] }) {
 						</summary>
 						<ul className="max-h-72 space-y-1 overflow-y-auto border-t border-zinc-800 px-2.5 py-1.5 text-[10px] text-zinc-400">
 							{items.map((item, index) => (
-								<li key={index} className={action === "planned" ? "whitespace-pre-wrap break-words text-[11px] leading-4 text-zinc-300" : "truncate font-mono"}>
+								<li key={index} className="truncate font-mono">
 									{planLine(item)}
 								</li>
 							))}
@@ -139,14 +138,16 @@ export function BuildHistory(props: {
 								</div>
 								<div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-2.5">
 									<div className="text-[10px] font-semibold uppercase tracking-wider text-green-700">Askanz</div>
-									<p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-green-950">{build.summary}</p>
+									<p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-green-950">
+										{sanitizeUserFacingText(build.summary)}
+									</p>
 									<p className="mt-1 text-[11px] text-zinc-500">
 										{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB
 									</p>
 								</div>
 							</>
 						) : (
-							<p className="mt-1.5 text-xs text-zinc-400">{version.message}</p>
+							<p className="mt-1.5 text-xs text-zinc-400">{sanitizeUserFacingText(version.message)}</p>
 						)}
 					</li>
 				);

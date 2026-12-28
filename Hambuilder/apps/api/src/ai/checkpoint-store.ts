@@ -76,6 +76,16 @@ export class CheckpointIncompatibleError extends Error {
 	}
 }
 
+export const DAILY_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export function isDailyQuotaBudgetError(error: unknown): boolean {
+	return (
+		error instanceof AiGenerationError &&
+		error.reason === "budget_exceeded" &&
+		/\bdaily AI token budget exceeded\b/i.test(error.message)
+	);
+}
+
 export function isResumableStatus(status: GenerationRunStatus): boolean {
 	return status === "failed" || status === "paused" || status === "cancelled";
 }
@@ -89,6 +99,7 @@ export type GenerationRunTiming = {
 	stageDurationsMs: Record<string, number>;
 	activeStageKey: GenerationStage | null;
 	activeStageStartedAt: number | null;
+	resumeAfterAt?: number | null;
 };
 
 type ParsedRunConfig = Record<string, unknown> & { timing?: Partial<GenerationRunTiming> };
@@ -139,6 +150,8 @@ export function getGenerationRunTiming(
 				typeof raw.activeStageStartedAt === "number" && Number.isFinite(raw.activeStageStartedAt)
 					? raw.activeStageStartedAt
 					: null,
+			resumeAfterAt:
+				typeof raw.resumeAfterAt === "number" && Number.isFinite(raw.resumeAfterAt) ? raw.resumeAfterAt : null,
 		};
 	}
 	// Legacy run rows created before timing tracking: never infer multi-minute idle gaps as active AI time.
@@ -322,6 +335,7 @@ export function toGenerationRunSummary(
 		checkpointExpired,
 		lockHeld,
 		stageDurationsMs: snapshotStageDurations(timing, row.status, nowMs),
+		resumeAfterAt: timing.resumeAfterAt ? new Date(timing.resumeAfterAt).toISOString() : null,
 		expiresAt: row.expiresAt.toISOString(),
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString(),
@@ -751,6 +765,8 @@ export async function updateGenerationRunState(
 		splitCountDelta?: number;
 		repairCountDelta?: number;
 		resultVersionId?: string | null;
+		resumeAfterAt?: number | null;
+		expiresAt?: number;
 		nowMs?: number;
 	},
 ): Promise<void> {
@@ -797,7 +813,13 @@ export async function updateGenerationRunState(
 	}
 
 	let nextConfigJson: string | undefined;
-	if (input.status !== undefined || input.resumed || input.lastCompletedStage !== undefined || input.currentStage !== undefined) {
+	if (
+		input.status !== undefined ||
+		input.resumed ||
+		input.lastCompletedStage !== undefined ||
+		input.currentStage !== undefined ||
+		input.resumeAfterAt !== undefined
+	) {
 		const existing = await getGenerationRun(db, input.projectId, input.runId);
 		if (existing) {
 			const parsed = parseRunConfig(existing.configJson);
@@ -818,6 +840,7 @@ export async function updateGenerationRunState(
 					activeSegmentStartedAt: nowMs,
 					activeStageKey: resumeStage,
 					activeStageStartedAt: resumeStage ? nowMs : null,
+					resumeAfterAt: input.resumeAfterAt !== undefined ? input.resumeAfterAt : null,
 				};
 			} else if (
 				input.status === "paused" ||
@@ -847,6 +870,9 @@ export async function updateGenerationRunState(
 			if (input.lastCompletedStage !== undefined) {
 				timing = { ...timing, lastCompletedStage: input.lastCompletedStage };
 			}
+			if (input.resumeAfterAt !== undefined) {
+				timing = { ...timing, resumeAfterAt: input.resumeAfterAt };
+			}
 			nextConfigJson = JSON.stringify({ ...parsed, timing });
 		}
 	}
@@ -868,6 +894,7 @@ export async function updateGenerationRunState(
 				? { repairCount: sql`${generationRun.repairCount} + ${input.repairCountDelta}` }
 				: {}),
 			...(input.resultVersionId !== undefined ? { resultVersionId: input.resultVersionId } : {}),
+			...(input.expiresAt !== undefined ? { expiresAt: new Date(input.expiresAt) } : {}),
 			...(nextConfigJson !== undefined ? { configJson: nextConfigJson } : {}),
 			...(input.status === "paused" || input.status === "failed" || input.status === "cancelled"
 				? { reservedInputTokens: 0, reservedOutputTokens: 0, reservedRetries: 0 }

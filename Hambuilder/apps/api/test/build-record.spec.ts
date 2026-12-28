@@ -1,5 +1,6 @@
+import { sanitizeUserFacingText } from "@hambuilder/shared-types";
 import { describe, expect, it } from "vitest";
-import { createBuildRecorder } from "../src/ai/build-record";
+import { buildCompletedSummary, createBuildRecorder, revisionMessage } from "../src/ai/build-record";
 
 describe("build recorder", () => {
 	it("keeps the prompt, grouped steps and final summary for a build", () => {
@@ -34,5 +35,38 @@ describe("build recorder", () => {
 		expect(record.steps).toHaveLength(500);
 		expect(record.prompt).toBe(prompt);
 		expect(record.summary).toHaveLength(4000);
+	});
+
+	it("strips infrastructure names from user-facing summaries and revision messages", () => {
+		const raw =
+			"Fullstack Cloudflare messaging web app (React + Hono + D1) with a blue and brown theme. Messages are stored in D1.";
+		const cleaned = sanitizeUserFacingText(raw);
+
+		expect(cleaned).not.toMatch(/cloudflare|hono|\bd1\b/i);
+		expect(cleaned).toContain("Messages are stored in the database");
+
+		const build = createBuildRecorder("Build messaging app");
+		const record = build.finish(raw, []);
+		expect(record.summary).not.toMatch(/cloudflare|hono|\bd1\b/i);
+		expect(revisionMessage(raw)).not.toMatch(/cloudflare|hono|\bd1\b/i);
+	});
+
+	it("builds a past-tense summary of what was done without infrastructure terms", () => {
+		const summary = buildCompletedSummary({
+			writtenPaths: ["migrations/0003_messages.sql", "src/server/routes.ts", "src/Home.tsx"],
+			existingPaths: ["src/Home.tsx"],
+			deletedPaths: ["src/old.tsx"],
+			plannedFiles: [
+				{ path: "migrations/0003_messages.sql", purpose: "Create D1 messages table with seed rows" },
+				{ path: "src/server/routes.ts", purpose: "Add Hono messaging endpoints" },
+				{ path: "src/Home.tsx", purpose: "Add blue and brown messaging UI" },
+			],
+		});
+
+		expect(summary).toContain("Completed build across 4 files (2 created, 1 updated, 1 deleted):");
+		expect(summary).toContain("- Created migrations/0003_messages.sql");
+		expect(summary).toContain("- Updated src/Home.tsx: Add blue and brown messaging UI");
+		expect(summary).toContain("- Deleted src/old.tsx");
+		expect(summary).not.toMatch(/cloudflare|hono|\bd1\b/i);
 	});
 });

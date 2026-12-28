@@ -85,6 +85,20 @@ export function formatDuration(ms: number): string {
 	return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+export function formatCooldownRemaining(remainingMs: number): string {
+	const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+	const hours = Math.floor(totalSeconds / 3600);
+	const minutes = Math.floor((totalSeconds % 3600) / 60);
+	const seconds = totalSeconds % 60;
+	if (hours > 0) {
+		return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+	}
+	if (minutes > 0) {
+		return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+	}
+	return `${seconds}s`;
+}
+
 function formatActivityTime(ts: number): string {
 	return new Date(ts).toLocaleTimeString(undefined, { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
@@ -113,6 +127,7 @@ export function LiveBuildPanel(props: {
 	failureReason: string | null;
 	failedPhase: string | null;
 	resumable: boolean;
+	resumeAfterAt?: string | null;
 	resuming?: boolean;
 	checkpointExpired?: boolean;
 	baseVersionCompatible?: boolean;
@@ -121,13 +136,16 @@ export function LiveBuildPanel(props: {
 	onResume: () => void;
 }) {
 	const isActive = props.status === "running" || props.status === "stopping";
+	const resumeAfterMs = props.resumeAfterAt ? Date.parse(props.resumeAfterAt) : NaN;
+	const hasCooldownTimestamp = props.status === "paused" && Number.isFinite(resumeAfterMs);
 	const [now, setNow] = useState(() => Date.now());
+	const isLimitCooldownActive = hasCooldownTimestamp && now < resumeAfterMs;
 
 	useEffect(() => {
-		if (!isActive) return;
+		if (!isActive && !isLimitCooldownActive) return;
 		const timer = setInterval(() => setNow(Date.now()), 1000);
 		return () => clearInterval(timer);
-	}, [isActive]);
+	}, [isActive, isLimitCooldownActive]);
 
 	const totalElapsedMs = computeActiveElapsedMs({
 		isActive,
@@ -163,7 +181,11 @@ export function LiveBuildPanel(props: {
 			: props.status === "running"
 				? "Building application"
 				: props.status === "paused"
-					? "Build paused"
+					? hasCooldownTimestamp
+						? isLimitCooldownActive
+							? "Build stopped (limit reached)"
+							: "Build paused (ready to resume)"
+						: "Build paused"
 					: props.status === "cancelled"
 						? "Build stopped"
 						: props.status === "failed"
@@ -345,7 +367,13 @@ export function LiveBuildPanel(props: {
 
 					if (isRunningStage || isStoppedStage) {
 						const rawStoppedStatus =
-							props.status === "paused" ? "Paused" : props.status === "cancelled" ? "Stopped" : "Failed";
+							props.status === "paused"
+								? hasCooldownTimestamp
+									? "Stopped"
+									: "Paused"
+								: props.status === "cancelled"
+									? "Stopped"
+									: "Failed";
 						const stateLabel =
 							props.status === "stopping"
 								? "Stopping"
@@ -387,8 +415,14 @@ export function LiveBuildPanel(props: {
 									</span>
 								</div>
 								<p className="mt-0.5 pl-4 text-[10px]" style={{ color: "var(--hb-build-muted)" }}>
-									{props.requestLabel ?? stage.description}
-									{props.currentItem && !props.requestLabel?.includes(props.currentItem) ? ` · ${props.currentItem}` : ""}
+									{hasCooldownTimestamp && isStoppedStage
+										? isLimitCooldownActive
+											? "Daily AI token limit reached — resume after 24 hrs"
+											: "24-hour limit cooldown finished — ready to resume"
+										: (props.requestLabel ?? stage.description)}
+									{!hasCooldownTimestamp && props.currentItem && !props.requestLabel?.includes(props.currentItem)
+										? ` · ${props.currentItem}`
+										: ""}
 								</p>
 								{stage.id === "generating_files" && props.activeFiles.length > 0 && isRunningStage && (
 									<ul className="mt-1.5 flex flex-wrap gap-1 pl-4" aria-label="Files currently generating">
@@ -443,9 +477,19 @@ export function LiveBuildPanel(props: {
 						className="mt-3 rounded-lg border px-2.5 py-2 text-[11px]"
 					>
 						<p className="font-medium">
-							{props.errorMessage ?? "Build paused at saved checkpoint."}
+							{props.errorMessage ??
+								(hasCooldownTimestamp
+									? "Daily AI token limit reached. Build stopped safely — resume after 24 hrs (completed phases and files are preserved)."
+									: "Build paused at saved checkpoint.")}
 							{props.failedPhase ? ` (${props.failedPhase})` : ""}
 						</p>
+						{hasCooldownTimestamp && (
+							<p className="mt-1 text-[10px] font-medium" style={{ color: "var(--hb-build-accent)" }}>
+								{isLimitCooldownActive
+									? `Resume available after 24 hrs (${formatCooldownRemaining(resumeAfterMs - now)} remaining · unlocks at ${new Date(resumeAfterMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`
+									: "24-hour limit cooldown finished — you can resume this build now."}
+							</p>
+						)}
 						<div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px]" style={{ color: "var(--hb-build-muted)" }}>
 							{props.failureReason && <span>Reason: {props.failureReason}</span>}
 							{lastCompletedLabel && <span>Last completed: {lastCompletedLabel}</span>}
@@ -523,7 +567,7 @@ export function LiveBuildPanel(props: {
 					{!isActive && props.resumable && props.status !== "completed" && (
 						<button
 							type="button"
-							disabled={Boolean(props.resuming)}
+							disabled={Boolean(props.resuming) || isLimitCooldownActive}
 							onClick={props.onResume}
 							style={{ backgroundColor: "var(--hb-build-accent)" }}
 							className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
@@ -533,7 +577,13 @@ export function LiveBuildPanel(props: {
 							) : (
 								<Play size={10} fill="currentColor" aria-hidden="true" />
 							)}
-							<span>{props.resuming ? "Resuming build…" : "Resume build"}</span>
+							<span>
+								{props.resuming
+									? "Resuming build…"
+									: isLimitCooldownActive
+										? `Resume after 24 hrs (${formatCooldownRemaining(resumeAfterMs - now)})`
+										: "Resume build"}
+							</span>
 						</button>
 					)}
 				</div>

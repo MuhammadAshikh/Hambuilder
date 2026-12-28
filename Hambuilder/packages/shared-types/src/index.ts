@@ -629,6 +629,7 @@ export const generationRunSummarySchema = z.object({
 	checkpointExpired: z.boolean().default(false),
 	lockHeld: z.boolean().default(false),
 	stageDurationsMs: z.record(z.string(), z.number().int().nonnegative()).default({}),
+	resumeAfterAt: z.iso.datetime().nullable().default(null),
 	expiresAt: z.iso.datetime(),
 	createdAt: z.iso.datetime(),
 	updatedAt: z.iso.datetime(),
@@ -664,6 +665,7 @@ export type GenerationProgressEvent = {
 	reason?: AiFailureReason;
 	errorMessage?: string;
 	resumable?: boolean;
+	resumeAfterAt?: string | null;
 	timestamp?: number;
 };
 
@@ -678,3 +680,27 @@ export type GenerationActivity = {
 };
 
 export * from "./dependencies";
+
+/** Strips infrastructure provider and runtime names from user-facing text. */
+export function sanitizeUserFacingText(text: string): string {
+	return text
+		.replace(/\bcloudflare\s+d1\b/gi, "database")
+		.replace(/\bd1\s+database\b/gi, "database")
+		.replace(/\b(?:in|into|from|to|on|with|via|using)\s+d1\b/gi, (match) => {
+			const idx = match.lastIndexOf(" ");
+			return `${match.slice(0, idx)} the database`;
+		})
+		.replace(/\bd1\b/gi, "database")
+		.replace(/\bcloudflare\b/gi, "")
+		.replace(/\bhono\b/gi, "")
+		.replace(/\bwrangler\b/gi, "")
+		.replace(/\bworkers?\b/gi, "")
+		.replace(/\(\s*\+/g, "(")
+		.replace(/\+\s*\)/g, ")")
+		.replace(/\+\s*\+/g, "+")
+		.replace(/\(\s*\)/g, "")
+		.replace(/[ \t]{2,}/g, " ")
+		.replace(/ +([.,;:!?])/g, "$1")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}

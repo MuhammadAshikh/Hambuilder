@@ -799,4 +799,98 @@ describe("generation checkpoint store and locking", () => {
 		expect(toGenerationRunSummary(stageSplitRun, tResume).resumable).toBe(true);
 		expect(toGenerationRunSummary(globalExhaustedRun, tResume).resumable).toBe(false);
 	});
+
+	it("persists resumeAfterAt and extended expiresAt on daily quota pause and clears resumeAfterAt on resume", async () => {
+		const { DAILY_QUOTA_COOLDOWN_MS, isDailyQuotaBudgetError, toGenerationRunSummary } = await import(
+			"../src/ai/checkpoint-store"
+		);
+		expect(isDailyQuotaBudgetError(new AiGenerationError("Project daily AI token budget exceeded.", "budget_exceeded"))).toBe(
+			true,
+		);
+		expect(
+			isDailyQuotaBudgetError(new AiGenerationError("Organization daily AI token budget exceeded.", "budget_exceeded")),
+		).toBe(true);
+		expect(isDailyQuotaBudgetError(new AiGenerationError("Build reached its cumulative input token budget.", "budget_exceeded"))).toBe(
+			false,
+		);
+
+		const db = drizzle(env.DB);
+		const { orgId, projectId, userId } = await createTestProject();
+		const t0 = 1_700_000_000_000;
+		const resumeAfterMs = t0 + DAILY_QUOTA_COOLDOWN_MS;
+		const extendedExpiresMs = t0 + 2 * DAILY_QUOTA_COOLDOWN_MS;
+
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-daily-stop",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "frontend",
+			complexity: "standard",
+			templateId: "react-vite-tailwind",
+			config: {},
+			request: { prompt: "Daily limit stop test", requestedTemplate: "auto" },
+			nowMs: t0,
+		});
+		const lock = await acquireGenerationLock(db, {
+			projectId,
+			runId: "run-daily-stop",
+			userId,
+			nowMs: t0,
+			ttlMs: 30_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-daily-stop",
+			fencingToken: lock.fencingToken,
+			status: "paused",
+			currentStage: "planning_architecture",
+			lastCompletedStage: "analyzing_requirements",
+			failureReason: "budget_exceeded",
+			failedPhase: "architecture",
+			errorMessage: "Daily AI token limit reached. Build stopped safely — resume after 24 hrs (completed phases and files are preserved).",
+			resumeAfterAt: resumeAfterMs,
+			expiresAt: extendedExpiresMs,
+			nowMs: t0 + 5_000,
+		});
+		await releaseGenerationLock(db, { projectId, runId: "run-daily-stop", fencingToken: lock.fencingToken });
+
+		const pausedRow = await getGenerationRun(db, projectId, "run-daily-stop");
+		expect(pausedRow).not.toBeNull();
+		const summaryBefore = toGenerationRunSummary(pausedRow!, t0 + 60_000);
+		expect(summaryBefore.status).toBe("paused");
+		expect(summaryBefore.resumable).toBe(true);
+		expect(summaryBefore.checkpointExpired).toBe(false);
+		expect(summaryBefore.resumeAfterAt).toBe(new Date(resumeAfterMs).toISOString());
+		expect(new Date(summaryBefore.expiresAt).getTime()).toBe(extendedExpiresMs);
+
+		// Even 25 hours later (after cooldown passes), checkpoint has NOT expired thanks to 48h extension.
+		const tAfterCooldown = resumeAfterMs + 60_000;
+		const summaryAfterCooldown = toGenerationRunSummary(pausedRow!, tAfterCooldown);
+		expect(summaryAfterCooldown.checkpointExpired).toBe(false);
+		expect(summaryAfterCooldown.resumable).toBe(true);
+
+		const resumedLock = await acquireGenerationLock(db, {
+			projectId,
+			runId: "run-daily-stop",
+			userId,
+			nowMs: tAfterCooldown,
+			ttlMs: 30_000,
+		});
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-daily-stop",
+			fencingToken: resumedLock.fencingToken,
+			status: "running",
+			resumed: true,
+			resumeAfterAt: null,
+			failureReason: null,
+			failedPhase: null,
+			errorMessage: null,
+			nowMs: tAfterCooldown,
+		});
+		const resumedRow = await getGenerationRun(db, projectId, "run-daily-stop");
+		expect(toGenerationRunSummary(resumedRow!, tAfterCooldown).resumeAfterAt).toBeNull();
+	});
 });

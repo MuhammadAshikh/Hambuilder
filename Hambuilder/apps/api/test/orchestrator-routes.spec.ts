@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
 import { createGenerationRun } from "../src/ai/checkpoint-store";
 import { startOrchestratedGeneration } from "../src/ai/orchestrator";
-import { generationPhase, generationRun, project, usageRecord } from "../src/db/schema";
+import { generationPhase, generationRun, project, projectGenerationLock, usageRecord } from "../src/db/schema";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -2698,5 +2698,340 @@ describe("orchestrated phased generation routes", () => {
 		const sseText = await resumeRes.text();
 		expect(sseText).toContain('"revisionNumber":1');
 		expect(sseText).toContain('"phaseStatus":"completed"');
+	});
+
+	it("stops cleanly on daily quota limit, shows resume after 24 hrs cooldown, blocks premature resume, and resumes after 24 hrs", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.useFakeTimers();
+		const startNow = new Date("2026-12-28T10:00:00.000Z");
+		vi.setSystemTime(startNow);
+
+		try {
+			const { cookie, orgId, projectId } = await createUserProject("Daily Limit Stop App");
+			const session = (await (
+				await SELF.fetch(`${API_ORIGIN}/api/auth/get-session`, { headers: { Cookie: cookie } })
+			).json()) as { user: { id: string } };
+			const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+			const db = drizzle(env.DB);
+			const usageRowId = `daily-usage-${crypto.randomUUID()}`;
+			let reqCalls = 0;
+
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+					const body = JSON.parse(String(init?.body)) as {
+						system: Array<{ text: string }>;
+						messages: Array<{ content: string }>;
+					};
+					const sys = body.system[0]?.text ?? "";
+					const user = body.messages[0]?.content ?? "";
+					if (sys.includes("requirements analyst")) {
+						reqCalls += 1;
+						// Simulate project hitting its 4M rolling 24h limit right after requirements extraction finishes,
+						// so the very next AI call (architecture planning) triggers a daily quota stop mid-build.
+						await db.insert(usageRecord).values({
+							id: usageRowId,
+							organizationId: orgId,
+							projectId,
+							userId: session.user.id,
+							kind: "ai_tokens",
+							quantity: 4_000_000,
+							metadataJson: null,
+							createdAt: new Date(Date.now()),
+						});
+						return aiJsonResponse({
+							appTitle: "Daily Limit Stop App",
+							groupSummary: "Dashboard landing application with interactive metrics cards and typography",
+							requirements: [
+								{
+									id: "REQ-01",
+									category: "functional",
+									text: "Display interactive metrics cards with clean typography",
+								},
+							],
+							userRoles: ["user"],
+							dataEntities: [],
+							authRequired: false,
+							storageRequired: false,
+							visualRequirements: ["Clean typography"],
+							crossGroupDependencies: [],
+							globalConstraints: [],
+						});
+					}
+					if (sys.includes("software architect")) {
+						return aiJsonResponse({
+							...sampleArchitecture(false),
+							moduleGroups: [
+								{
+									groupKey: "ui",
+									layer: "ui",
+									description: "Single UI group",
+									targetPaths: ["src/Home.tsx"],
+								},
+							],
+						});
+					}
+					if (sys.includes("frontend & shared-module planner") || sys.includes("file planner")) {
+						return aiJsonResponse({
+							files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+						});
+					}
+					if (user.includes("src/Home.tsx")) {
+						return aiJsonResponse("export function Home() { return <main>Daily Limit Resumed App</main>; }\n");
+					}
+					return aiJsonResponse({});
+				}),
+			);
+
+			const genRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Accept: "text/event-stream",
+						Cookie: cookie,
+					},
+					body: JSON.stringify({
+						prompt: "Build a dashboard landing application with interactive metrics cards and clean typography",
+						templateId: "react-vite-tailwind",
+					}),
+				},
+				aiEnv,
+			);
+			expect(genRes.status).toBe(200);
+			const genSse = await genRes.text();
+			expect(genSse).toContain('"phaseStatus":"paused"');
+			expect(genSse).toContain('"reason":"budget_exceeded"');
+			expect(genSse).toContain('"resumable":true');
+			expect(genSse).toContain('"resumeAfterAt":');
+			expect(genSse).toContain("resume after 24 hrs");
+			expect(genSse).toContain('"status":429');
+			expect(reqCalls).toBe(1);
+
+			// Verify persisted generation list exposes paused limit stop, resumeAfterAt (+24h), and extended expiresAt (+48h).
+			const listRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations`,
+				{ method: "GET", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
+				aiEnv,
+			);
+			expect(listRes.status).toBe(200);
+			const listJson = (await listRes.json()) as {
+				runs: Array<{
+					id: string;
+					status: string;
+					resumable: boolean;
+					failureReason: string | null;
+					errorMessage: string | null;
+					resumeAfterAt: string | null;
+					expiresAt: string;
+				}>;
+			};
+			expect(listJson.runs).toHaveLength(1);
+			const stoppedRun = listJson.runs[0]!;
+			expect(stoppedRun.status).toBe("paused");
+			expect(stoppedRun.resumable).toBe(true);
+			expect(stoppedRun.failureReason).toBe("budget_exceeded");
+			expect(stoppedRun.errorMessage).toContain("resume after 24 hrs");
+			expect(stoppedRun.resumeAfterAt).toBe(new Date(startNow.getTime() + 24 * 60 * 60 * 1000).toISOString());
+
+			// Premature resume 2 hours later must be blocked with 429 and cooldown timestamp, without calling AI.
+			vi.setSystemTime(new Date(startNow.getTime() + 2 * 60 * 60 * 1000));
+			const prematureRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations/${stoppedRun.id}/resume`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+				},
+				aiEnv,
+			);
+			expect(prematureRes.status).toBe(429);
+			const prematureBody = (await prematureRes.json()) as {
+				error: string;
+				reason: string;
+				resumable: boolean;
+				resumeAfterAt: string | null;
+			};
+			expect(prematureBody.reason).toBe("budget_exceeded");
+			expect(prematureBody.resumable).toBe(true);
+			expect(prematureBody.resumeAfterAt).toBe(stoppedRun.resumeAfterAt);
+			expect(prematureBody.error).toContain("24 hrs");
+			expect(reqCalls).toBe(1);
+
+			// Advance past the 24-hour cooldown window; rolling 24h usage window also naturally slides past usageRowId.
+			vi.setSystemTime(new Date(startNow.getTime() + 24 * 60 * 60 * 1000 + 60_000));
+			const resumeRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations/${stoppedRun.id}/resume`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Accept: "text/event-stream",
+						Cookie: cookie,
+					},
+				},
+				aiEnv,
+			);
+			expect(resumeRes.status).toBe(200);
+			const resumeSse = await resumeRes.text();
+			expect(resumeSse).toContain('"revisionNumber":1');
+			expect(resumeSse).toContain('"phaseStatus":"completed"');
+			// Requirements checkpoint was preserved and reused without repeating requirements AI extraction!
+			expect(reqCalls).toBe(1);
+
+			const afterListRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations`,
+				{ method: "GET", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
+				aiEnv,
+			);
+			const afterJson = (await afterListRes.json()) as {
+				runs: Array<{ id: string; status: string; resumeAfterAt: string | null }>;
+			};
+			expect(afterJson.runs[0]?.status).toBe("completed");
+			expect(afterJson.runs[0]?.resumeAfterAt).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("pauses cleanly when hitting the 15-minute execution time slice and resumes without repeating completed phases", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.useFakeTimers();
+		const startNow = new Date("2026-12-28T12:00:00.000Z");
+		vi.setSystemTime(startNow);
+
+		try {
+			const { cookie, projectId } = await createUserProject("Time Slice Pause App");
+			const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+			let reqCalls = 0;
+
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+					const body = JSON.parse(String(init?.body)) as {
+						system: Array<{ text: string }>;
+						messages: Array<{ content: string }>;
+					};
+					const sys = body.system[0]?.text ?? "";
+					const user = body.messages[0]?.content ?? "";
+					if (sys.includes("requirements analyst")) {
+						reqCalls += 1;
+						// Simulate periodic 30s lock lease renewals keeping the lock alive across a 16-minute build
+						// so requirements checkpoints cleanly and the next phase trips MAX_BUILD_WALL_MS (15m).
+						const db = drizzle(env.DB);
+						const jumpedMs = Date.now() + 16 * 60 * 1000;
+						await db
+							.update(projectGenerationLock)
+							.set({ lockedUntil: new Date(jumpedMs + 90_000) })
+							.where(eq(projectGenerationLock.projectId, projectId));
+						vi.setSystemTime(new Date(jumpedMs));
+						return aiJsonResponse({
+							appTitle: "Time Slice Pause App",
+							groupSummary: "Dashboard requirements",
+							requirements: [
+								{
+									id: "REQ-01",
+									category: "functional",
+									text: "Display interactive metrics cards with clean typography",
+								},
+							],
+							userRoles: ["user"],
+							dataEntities: [],
+							authRequired: false,
+							storageRequired: false,
+							visualRequirements: ["Clean typography"],
+							crossGroupDependencies: [],
+							globalConstraints: [],
+						});
+					}
+					if (sys.includes("software architect")) {
+						return aiJsonResponse({
+							...sampleArchitecture(false),
+							moduleGroups: [
+								{
+									groupKey: "ui",
+									layer: "ui",
+									description: "Single UI group",
+									targetPaths: ["src/Home.tsx"],
+								},
+							],
+						});
+					}
+					if (sys.includes("frontend & shared-module planner") || sys.includes("file planner")) {
+						return aiJsonResponse({
+							files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
+						});
+					}
+					if (user.includes("src/Home.tsx")) {
+						return aiJsonResponse("export function Home() { return <main>Resumed After 15m Slice</main>; }\n");
+					}
+					return aiJsonResponse({});
+				}),
+			);
+
+			const genRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Accept: "text/event-stream",
+						Cookie: cookie,
+					},
+					body: JSON.stringify({
+						prompt: "Build a dashboard landing application with interactive metrics cards and clean typography",
+						templateId: "react-vite-tailwind",
+					}),
+				},
+				aiEnv,
+			);
+			expect(genRes.status).toBe(200);
+			const genSse = await genRes.text();
+			expect(genSse).toContain('"phaseStatus":"paused"');
+			expect(genSse).toContain('"resumable":true');
+			expect(genSse).toContain("15-minute execution slice");
+			expect(reqCalls).toBe(1);
+
+			const listRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations`,
+				{ method: "GET", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
+				aiEnv,
+			);
+			const listJson = (await listRes.json()) as {
+				runs: Array<{ id: string; status: string; resumable: boolean; errorMessage: string | null }>;
+			};
+			expect(listJson.runs[0]?.status).toBe("paused");
+			expect(listJson.runs[0]?.resumable).toBe(true);
+			expect(listJson.runs[0]?.errorMessage).toContain("15-minute execution slice");
+
+			const resumeRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations/${listJson.runs[0]!.id}/resume`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Origin: APP_ORIGIN,
+						Accept: "text/event-stream",
+						Cookie: cookie,
+					},
+				},
+				aiEnv,
+			);
+			expect(resumeRes.status).toBe(200);
+			const resumeSse = await resumeRes.text();
+			expect(resumeSse).toContain('"revisionNumber":1');
+			expect(resumeSse).toContain('"phaseStatus":"completed"');
+			// Requirements checkpoint was reused without repeating the requirements call.
+			expect(reqCalls).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

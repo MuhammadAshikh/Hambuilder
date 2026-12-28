@@ -455,6 +455,7 @@ export function BuilderStudio({
 		reason: string | null;
 		failedPhase: string | null;
 		resumable: boolean;
+		resumeAfterAt?: string | null;
 	} | null>(null);
 	const [activeBuildPrompt, setActiveBuildPrompt] = useState("");
 
@@ -926,6 +927,7 @@ export function BuilderStudio({
 				reason: event.reason ?? null,
 				failedPhase: nextStage,
 				resumable: event.resumable ?? true,
+				resumeAfterAt: event.resumeAfterAt ?? null,
 			});
 			if (!cancelRequestedRef.current || event.phaseStatus !== "cancelled") {
 				setLiveStatus(event.phaseStatus);
@@ -1143,6 +1145,10 @@ export function BuilderStudio({
 						error instanceof GenerationRequestError
 							? (error.resumable ?? Boolean(activeRunIdRef.current))
 							: Boolean(prev?.resumable ?? activeRunIdRef.current),
+					resumeAfterAt:
+						error instanceof GenerationRequestError
+							? (error.resumeAfterAt ?? prev?.resumeAfterAt ?? null)
+							: (prev?.resumeAfterAt ?? null),
 				}));
 			}
 			await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
@@ -1787,7 +1793,7 @@ export function BuilderStudio({
 								<p className="text-[11px] text-zinc-500">
 									{isPreviewCloud
 										? "Preview runs in this browser: database, auth, storage and secrets. Nothing is sent to the server."
-										: "Production runs on Cloudflare after you deploy. Tables, SQL, auth and storage are available in Preview."}
+										: "Production runs in the cloud after you deploy. Tables, SQL, auth and storage are available in Preview."}
 								</p>
 
 								<div role="tablist" aria-label="Database sections" className="flex flex-wrap gap-1 border-b border-zinc-800">
@@ -2185,6 +2191,11 @@ export function BuilderStudio({
 											failureReason={panelFailureReason}
 											failedPhase={panelFailedPhase}
 											resumable={panelResumable}
+											resumeAfterAt={
+												liveStatus !== "idle"
+													? (generationErrorDetail?.resumeAfterAt ?? null)
+													: (restoredRun?.resumeAfterAt ?? null)
+											}
 											resuming={resumingRunId !== null || (generate.isPending && liveStatus === "running")}
 											checkpointExpired={liveStatus === "idle" ? restoredRun?.checkpointExpired : false}
 											baseVersionCompatible={liveStatus === "idle" ? restoredRun?.baseVersionCompatible : true}
