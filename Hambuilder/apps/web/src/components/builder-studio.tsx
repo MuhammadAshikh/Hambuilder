@@ -24,6 +24,8 @@ import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, t
 import { PromptLengthHint, promptLengthOver } from "./prompt-length-hint";
 import {
 	customDomainSchema,
+	importSpecifiersOf,
+	isSourceFilePath,
 	type GenerationProgressEvent,
 	type GenerationStage,
 	type ProjectDatabaseAskResult,
@@ -1540,10 +1542,27 @@ export function BuilderStudio({
 		if (dependencyRepairKeys.current.has(key)) return;
 		dependencyRepairKeys.current.add(key);
 		try {
-			const result = await syncProjectDependencies(
-				projectId,
-				Object.entries(files).map(([path, content]) => ({ path, content })),
+			const relevant = Object.entries(files).filter(
+				([path]) => path === "package.json" || isSourceFilePath(path),
 			);
+			const totalChars = relevant.reduce((sum, [, content]) => sum + content.length, 0);
+			const syncFiles =
+				totalChars <= 300_000
+					? relevant.map(([path, content]) => ({ path, content }))
+					: relevant.map(([path, content]) => ({
+							path,
+							content:
+								path === "package.json"
+									? content
+									: importSpecifiersOf(content)
+											.map(({ specifier, typeOnly }) =>
+												typeOnly
+													? `import type {} from ${JSON.stringify(specifier)};`
+													: `import ${JSON.stringify(specifier)};`,
+											)
+											.join("\n"),
+						}));
+			const result = await syncProjectDependencies(projectId, syncFiles);
 			const manifest = result.upsertFiles.find((file) => file.path === "package.json");
 			if (!result.changed || !manifest) return;
 			setDraftFiles((current) => ({ ...current, [manifest.path]: manifest.content }));

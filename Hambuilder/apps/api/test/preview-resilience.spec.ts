@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { DependencyError, pinnedVersionOf, resolveDependencyVersions } from "@hambuilder/shared-types";
+import { DependencyError, importSpecifiersOf, pinnedVersionOf, resolveDependencyVersions } from "@hambuilder/shared-types";
 import { splitSqlStatements } from "@hambuilder/sql-tools";
+import { syncDependencies } from "../src/build/dependency-sync";
 import { buildMultiFilePreviewHtml, resolvePreviewTableName } from "../../web/src/lib/preview";
 import { previewRuntime } from "../../web/src/lib/preview-runtime";
 
@@ -108,5 +109,19 @@ INSERT INTO ledger_journals (id, status) VALUES ('j1', 'posted');
 		expect(html).toContain("pushState");
 		expect(html).toContain("SecurityError");
 		expect(html).toContain("window.location.hash");
+	});
+
+	it("syncDependencies preserves catalog and runtime-only imports when large source files are compacted to import stubs", async () => {
+		const bigSource = `import { Hono } from "hono";\nimport type { D1Database } from "@cloudflare/workers-types";\nexport const x = ${JSON.stringify("a".repeat(2000))};`;
+		const compacted = importSpecifiersOf(bigSource)
+			.map(({ specifier, typeOnly }) =>
+				typeOnly ? `import type {} from ${JSON.stringify(specifier)};` : `import ${JSON.stringify(specifier)};`,
+			)
+			.join("\n");
+		const res = await syncDependencies([
+			{ path: "package.json", content: JSON.stringify({ dependencies: { react: "19.3.1" } }) },
+			{ path: "src/worker.ts", content: compacted },
+		]);
+		expect(res.added.map((d) => d.name)).toEqual(["hono"]);
 	});
 });
