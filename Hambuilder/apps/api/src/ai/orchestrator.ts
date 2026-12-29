@@ -150,11 +150,13 @@ function mergeRequirementsIntoStack(
 	const needsDb = base.database !== "none" || req.dataEntities.length > 0 || needsAuth;
 	const needsStorage = base.storage === "r2" || req.storageRequired;
 	const templateId: StarterTemplateId =
-		base.templateId === "hono-api" && !req.visualRequirements.length && !req.features.length
-			? "hono-api"
-			: needsAuth || needsDb || needsStorage
-				? "fullstack-cloudflare"
-				: base.templateId;
+		base.templateId === "fullstack-cloudflare"
+			? "fullstack-cloudflare"
+			: base.templateId === "hono-api" && !req.visualRequirements.length && !req.features.length
+				? "hono-api"
+				: needsAuth || needsDb || needsStorage
+					? "fullstack-cloudflare"
+					: base.templateId;
 	return {
 		...base,
 		templateId,
@@ -164,6 +166,50 @@ function mergeRequirementsIntoStack(
 		auth: templateId === "fullstack-cloudflare" ? needsAuth : base.auth,
 		storage: needsStorage ? "r2" : "none",
 	};
+}
+
+/**
+ * Preserves an existing fullstack or API-only project's template across narrow follow-up prompts
+ * that do not repeat auth/database keywords.
+ */
+export function preserveExistingProjectStack(
+	prompt: string,
+	requestedTemplate: StarterTemplateId | "auto",
+	existingPaths: string[] | null,
+): StackSelection {
+	const base = selectStackForPrompt(prompt, requestedTemplate);
+	if (requestedTemplate !== "auto" || !existingPaths || existingPaths.length === 0) {
+		return base;
+	}
+	const isExistingFullstack =
+		existingPaths.includes("src/worker.ts") ||
+		existingPaths.includes("src/auth/AuthGate.tsx") ||
+		existingPaths.some((p) => p.startsWith("src/server/") || p.startsWith("migrations/"));
+	if (isExistingFullstack) {
+		return {
+			...base,
+			templateId: "fullstack-cloudflare",
+			frontend: true,
+			backend: true,
+			database: base.database !== "none" ? base.database : "d1",
+			auth:
+				base.auth ||
+				existingPaths.includes("src/server/auth.ts") ||
+				existingPaths.includes("src/auth/AuthGate.tsx"),
+			storage: base.storage !== "none" ? base.storage : "r2",
+		};
+	}
+	const isExistingApiOnly = existingPaths.includes("src/index.ts") && !existingPaths.includes("index.html");
+	if (isExistingApiOnly) {
+		return {
+			...base,
+			templateId: "hono-api",
+			frontend: false,
+			backend: true,
+			database: base.database !== "none" ? base.database : "d1",
+		};
+	}
+	return base;
 }
 
 function buildAuthNote(stack: StackSelection): string {
@@ -201,13 +247,14 @@ export async function startOrchestratedGeneration(
 	const combinedPrompt = input.approvedPlan
 		? `${input.prompt}\n\nApproved plan (follow it closely):\n${input.approvedPlan}`
 		: input.prompt;
-	const stack = selectStackForPrompt(combinedPrompt, input.requestedTemplate);
-	const template = STARTER_TEMPLATES[stack.templateId];
 	const head = await getCurrentHead(db, input.projectId);
 	const baseVersionId = head?.currentVersionId ?? null;
-	const existingPaths = baseVersionId
+	const basePaths = baseVersionId
 		? (await getVersionFiles(db, input.projectId, baseVersionId)).map((f) => f.path)
-		: template.files.map((f) => f.path);
+		: null;
+	const stack = preserveExistingProjectStack(combinedPrompt, input.requestedTemplate, basePaths);
+	const template = STARTER_TEMPLATES[stack.templateId];
+	const existingPaths = basePaths ?? template.files.map((f) => f.path);
 
 	const mode: GenerationMode = stack.templateId === "react-vite-tailwind" ? "frontend" : "fullstack";
 	const complexity = classifyPromptComplexity({
@@ -622,6 +669,7 @@ async function executeGenerationRun(
 				stack,
 				template: initialTemplate,
 				existingPaths,
+				previousPaths: basePaths,
 				switchingTemplate,
 				protectedPaths,
 				summary: simpleChanges.summary,
@@ -707,6 +755,7 @@ async function executeGenerationRun(
 				stack,
 				ordered,
 				existingPaths,
+				previousPaths: basePaths,
 				switchingTemplate,
 				protectedPaths,
 				genInput,
@@ -840,6 +889,21 @@ async function executeGenerationRun(
 
 		stack = mergeRequirementsIntoStack(stack, requirements, request.requestedTemplate);
 		const template = STARTER_TEMPLATES[stack.templateId];
+		const effectiveSwitchingTemplate =
+			run.baseVersionId !== null && templateShellPaths(stack.templateId).some((path) => !basePaths.includes(path));
+		const effectiveExistingPaths = effectiveSwitchingTemplate
+			? [...new Set([...basePaths, ...template.files.map((f) => f.path)])]
+			: basePaths;
+		const effectiveReadExisting = async (path: string): Promise<string | null> => {
+			if (!run.baseVersionId || (effectiveSwitchingTemplate && template.files.some((file) => file.path === path))) {
+				return template.files.find((file) => file.path === path)?.content ?? null;
+			}
+			try {
+				return (await getFileContent(db, bucket, run.projectId, run.baseVersionId, path)).content;
+			} catch {
+				return null;
+			}
+		};
 		const mode: GenerationMode = stack.templateId === "react-vite-tailwind" ? "frontend" : "fullstack";
 		const protectedPaths =
 			stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
@@ -849,6 +913,7 @@ async function executeGenerationRun(
 			prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
 			templateId: stack.templateId,
 			templateName: template.name,
+			existingPaths: effectiveExistingPaths,
 			mode,
 			protectedPaths,
 		};
@@ -1118,13 +1183,13 @@ async function executeGenerationRun(
 		const genInput: GenerationInput = {
 			prompt: plannerCtx.prompt,
 			templateName: template.name,
-			existingPaths,
+			existingPaths: effectiveExistingPaths,
 			protectedPaths,
 			mode,
 			designDirection: designBrief || undefined,
 			images: request.images,
 			lookupPackage: input.lookupPackage,
-			readExisting,
+			readExisting: effectiveReadExisting,
 			signal: lease.signal,
 			onFile: (path, action) => {
 				build.file(path, action);
@@ -1144,8 +1209,9 @@ async function executeGenerationRun(
 			fencingToken,
 			stack,
 			ordered,
-			existingPaths,
-			switchingTemplate,
+			existingPaths: effectiveExistingPaths,
+			previousPaths: basePaths,
+			switchingTemplate: effectiveSwitchingTemplate,
 			protectedPaths,
 			genInput,
 			build,
@@ -1323,6 +1389,7 @@ async function runWavesAndCommit(
 		stack: StackSelection;
 		ordered: OrderedPlanArtifact;
 		existingPaths: string[];
+		previousPaths?: string[];
 		switchingTemplate: boolean;
 		protectedPaths: string[];
 		genInput: GenerationInput;
@@ -1482,6 +1549,7 @@ async function runWavesAndCommit(
 		stack: input.stack,
 		template: STARTER_TEMPLATES[input.stack.templateId],
 		existingPaths: input.existingPaths,
+		previousPaths: input.previousPaths,
 		switchingTemplate: input.switchingTemplate,
 		protectedPaths: input.protectedPaths,
 		summary: ordered.summary,
@@ -1513,6 +1581,7 @@ async function finalizeAndCommit(
 		stack: StackSelection;
 		template: (typeof STARTER_TEMPLATES)[StarterTemplateId];
 		existingPaths: string[];
+		previousPaths?: string[];
 		switchingTemplate: boolean;
 		protectedPaths: string[];
 		summary: string;
@@ -1906,15 +1975,12 @@ async function finalizeAndCommit(
 			? Object.keys(FULLSTACK_AUTH_CONTRACTS)
 			: [];
 	const filteredDeletePaths = safeDeletePaths.filter((p) => !contractPaths.includes(p));
-	const baseFiles = input.switchingTemplate
-		? input.template.files
-		: run.baseVersionId !== null
-			? input.template.files.filter(
-					(f) =>
-						input.protectedPaths.includes(f.path) ||
-						(input.protectedPaths.length > 0 && !input.existingPaths.includes(f.path)),
-				)
-			: input.template.files.filter((f) => !filteredDeletePaths.includes(f.path));
+	const priorPaths = input.previousPaths ?? input.existingPaths;
+	const baseFiles = run.baseVersionId !== null
+		? input.template.files.filter(
+				(f) => input.protectedPaths.includes(f.path) || !priorPaths.includes(f.path),
+			)
+		: input.template.files.filter((f) => !filteredDeletePaths.includes(f.path));
 
 	const upsertFiles = [...new Map([...baseFiles, ...workingFiles].map((f) => [f.path, f])).values()];
 	const checkedUpsertFiles =
