@@ -810,7 +810,37 @@ describe("100-table architecture reconciliation and D1/SQLite migration validati
 		expect(errors.some((e) => e.includes('backend route module "src/server/g0_wallet.ts"'))).toBe(true);
 		expect(errors.some((e) => e.includes("src/index.ts registers /api/* routes"))).toBe(true);
 		expect(errors.some((e) => e.includes('calls "/api/security/state"'))).toBe(true);
+		expect(errors.some((e) => e.includes('Available backend routes: GET /api/items'))).toBe(true);
 		expect(errors.some((e) => e.includes('calls "/api/wallet"'))).toBe(false);
+
+		const sqlMismatchFiles = [
+			{
+				path: "migrations/0004_topups.sql",
+				content:
+					"CREATE TABLE top_ups (id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, amount_minor INTEGER NOT NULL, status TEXT NOT NULL, idempotency_key TEXT NOT NULL, created_at INTEGER NOT NULL);",
+			},
+			{
+				path: "src/worker.ts",
+				content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);',
+			},
+			{
+				path: "src/server/routes.ts",
+				content: `
+export function registerAppRoutes(app: any) {
+  app.get("/api/wallet/top-ups", async (c: any) => {
+    return c.env.DB.prepare(\`SELECT id, user_id, amount_minor, status, reason, created_at FROM top_ups WHERE user_id = ?\`).bind("u1").all();
+  });
+  app.post("/api/wallet/top-ups", async (c: any) => {
+    return c.env.DB.prepare("INSERT INTO top_ups (id, user_id, amount_minor, status, reason, idempotency_hash) VALUES (?, ?, ?, ?, ?, ?)").run();
+  });
+}
+`,
+			},
+		];
+		const sqlErrors = findBackendIntegrationProblems(sqlMismatchFiles);
+		expect(sqlErrors.some((e) => e.includes('unknown column "reason" on table "top_ups"'))).toBe(true);
+		expect(sqlErrors.some((e) => e.includes('unknown column "idempotency_hash" on table "top_ups"'))).toBe(true);
+		expect(sqlErrors.some((e) => e.includes("actual columns: id, user_id, amount_minor, status, idempotency_key, created_at"))).toBe(true);
 
 		const fixedFiles = [
 			{

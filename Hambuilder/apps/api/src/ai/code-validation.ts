@@ -437,31 +437,47 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 		}
 	}
 
-	// 3. Collect declared backend /api/* routes across src/worker.ts + src/server/*.ts + migration table fallbacks.
+	// 3. Collect declared backend /api/* routes across src/worker.ts + src/server/*.ts + migration table schemas.
 	const declaredRoutes: string[] = [];
+	const declaredSignatureSet = new Set<string>();
 	const mountedPrefixes: string[] = [];
 	for (const file of files) {
 		if (file.path !== "src/worker.ts" && !file.path.startsWith("src/server/")) continue;
 		for (const match of file.content.matchAll(HTTP_ROUTE_DECL_RE)) {
+			const routeMethod = match[1].toUpperCase();
 			const routePath = match[2];
-			if (routePath.startsWith("/api/")) declaredRoutes.push(routePath);
+			if (routePath.startsWith("/api/")) {
+				declaredRoutes.push(routePath);
+				declaredSignatureSet.add(`${routeMethod} ${routePath}`);
+			}
 		}
 		for (const match of file.content.matchAll(SUBROUTER_MOUNT_RE)) {
 			const prefix = match[1];
-			if (prefix.startsWith("/api/")) mountedPrefixes.push(prefix.replace(/\/+$/, ""));
+			if (prefix.startsWith("/api/")) {
+				mountedPrefixes.push(prefix.replace(/\/+$/, ""));
+				declaredSignatureSet.add(`ROUTE ${prefix}`);
+			}
+		}
+	}
+	const availableRoutesHint =
+		declaredSignatureSet.size > 0
+			? ` Available backend routes: ${[...declaredSignatureSet].slice(0, 40).join(", ")}.`
+			: "";
+
+	const tableColumns = extractMigrationTableColumns(files);
+	const tableNames = new Set(
+		[...tableColumns.keys()].filter((name) => !RESERVED_TABLE_NAMES.includes(name as never)),
+	);
+
+	// 4. Verify explicit server SQL queries do not reference nonexistent columns on migration tables.
+	if (tableColumns.size > 0) {
+		for (const file of files) {
+			if (file.path !== "src/worker.ts" && !file.path.startsWith("src/server/")) continue;
+			errors.push(...findServerSqlColumnProblems(file, tableColumns));
 		}
 	}
 
-	const tableNames = new Set<string>();
-	for (const file of files) {
-		if (!file.path.startsWith("migrations/") || !file.path.endsWith(".sql")) continue;
-		for (const m of file.content.matchAll(/CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/gi)) {
-			const name = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim().toLowerCase();
-			if (name && !RESERVED_TABLE_NAMES.includes(name as never)) tableNames.add(name);
-		}
-	}
-
-	// If explicit backend routes are declared, verify static frontend /api/... calls target an existing route or table.
+	// 5. If explicit backend routes are declared, verify static frontend /api/... calls target an existing route or table.
 	if (declaredRoutes.length > 0 || mountedPrefixes.length > 0) {
 		for (const file of files) {
 			if (
@@ -482,11 +498,185 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 				const seg = rawPath.slice("/api/".length).split("/")[0]?.toLowerCase() ?? "";
 				if (seg && tableNames.has(seg)) continue;
 				errors.push(
-					`${file.path}: calls "${rawPath}" which does not match any backend route declared in src/worker.ts or src/server/*.ts. Align the endpoint path or add the route in src/server/routes.ts.`,
+					`${file.path}: calls "${rawPath}" which does not match any backend route declared in src/worker.ts or src/server/*.ts. Align the endpoint path or add the route in src/server/routes.ts.${availableRoutesHint}`,
 				);
 			}
 		}
 	}
 
+	return errors;
+}
+
+const CONSTRAINT_CLAUSE_RE = /^(?:PRIMARY|UNIQUE|CHECK|FOREIGN|CONSTRAINT)\b/i;
+
+function unquoteSqlIdent(raw: string): string {
+	return raw.trim().replace(/^[`"\[]|[`"\]]$/g, "").trim();
+}
+
+function extractMigrationTableColumns(files: { path: string; content: string }[]): Map<string, Set<string>> {
+	const tableColumns = new Map<string, Set<string>>();
+	const migrations = files
+		.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
+		.sort((a, b) => a.path.localeCompare(b.path));
+
+	for (const file of migrations) {
+		for (const rawStmt of splitSqlStatements(file.content)) {
+			const scrubbed = scrubSqlCommentsAndStrings(rawStmt).trim();
+			if (!scrubbed) continue;
+			const createMatch =
+				/^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(/i.exec(
+					scrubbed,
+				);
+			if (createMatch) {
+				const tableName = (createMatch[1] ?? createMatch[2] ?? createMatch[3] ?? createMatch[4] ?? "").trim().toLowerCase();
+				if (!tableName) continue;
+				const openIdx = scrubbed.indexOf("(");
+				const closeIdx = scrubbed.lastIndexOf(")");
+				if (openIdx === -1 || closeIdx <= openIdx) continue;
+				const cols = tableColumns.get(tableName) ?? new Set<string>();
+				for (const clause of splitTopLevelSqlClauses(scrubbed.slice(openIdx + 1, closeIdx))) {
+					const trimmed = clause.trim();
+					if (!trimmed || CONSTRAINT_CLAUSE_RE.test(trimmed)) continue;
+					const colMatch = /^(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b/.exec(trimmed);
+					const colName = (colMatch?.[1] ?? colMatch?.[2] ?? colMatch?.[3] ?? colMatch?.[4] ?? "").trim().toLowerCase();
+					if (colName) cols.add(colName);
+				}
+				tableColumns.set(tableName, cols);
+				continue;
+			}
+			const alterAddMatch =
+				/^\s*ALTER\s+TABLE\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+ADD\s+(?:COLUMN\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/i.exec(
+					scrubbed,
+				);
+			if (alterAddMatch) {
+				const tableName = (alterAddMatch[1] ?? alterAddMatch[2] ?? alterAddMatch[3] ?? alterAddMatch[4] ?? "").trim().toLowerCase();
+				const colName = (alterAddMatch[5] ?? alterAddMatch[6] ?? alterAddMatch[7] ?? alterAddMatch[8] ?? "").trim().toLowerCase();
+				if (tableName && colName) {
+					const cols = tableColumns.get(tableName) ?? new Set<string>();
+					cols.add(colName);
+					tableColumns.set(tableName, cols);
+				}
+			}
+		}
+	}
+	return tableColumns;
+}
+
+function findServerSqlColumnProblems(
+	file: { path: string; content: string },
+	tableColumns: Map<string, Set<string>>,
+): string[] {
+	const plugins = syntaxPluginsFor(file.path);
+	if (!plugins) return [];
+	let ast: ReturnType<typeof parse>;
+	try {
+		ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
+	} catch {
+		return [];
+	}
+
+	const sqlLiterals: string[] = [];
+	const visit = (node: unknown) => {
+		if (!node || typeof node !== "object") return;
+		if (Array.isArray(node)) {
+			for (const child of node) visit(child);
+			return;
+		}
+		const rec = node as Record<string, unknown>;
+		if (rec.type === "StringLiteral" && typeof rec.value === "string") {
+			if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(rec.value)) sqlLiterals.push(rec.value);
+			return;
+		}
+		if (rec.type === "TemplateLiteral" && Array.isArray(rec.quasis)) {
+			const joined = (rec.quasis as Array<{ value?: { raw?: string; cooked?: string } }>)
+				.map((q) => q.value?.cooked ?? q.value?.raw ?? "")
+				.join(" ? ");
+			if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(joined)) sqlLiterals.push(joined);
+		}
+		for (const [k, v] of Object.entries(rec)) {
+			if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+			visit(v);
+		}
+	};
+	visit(ast.program);
+
+	const errors: string[] = [];
+	const seenErrors = new Set<string>();
+	const report = (tableName: string, badCol: string, validCols: Set<string>) => {
+		const key = `${tableName}:${badCol}`;
+		if (seenErrors.has(key)) return;
+		seenErrors.add(key);
+		errors.push(
+			`${file.path}: SQL query references unknown column "${badCol}" on table "${tableName}" (actual columns: ${[...validCols].join(", ")}).`,
+		);
+	};
+
+	for (const rawSql of sqlLiterals) {
+		for (const stmt of splitSqlStatements(rawSql)) {
+			const normalized = stmt.replace(/--[^\n]*/g, " ").replace(/\s+/g, " ").trim();
+
+			// 1. INSERT INTO <table> (<col1>, <col2>, ...)
+			const insertMatch =
+				/^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(([^)]+)\)/i.exec(
+					normalized,
+				);
+			if (insertMatch) {
+				const tableName = (insertMatch[1] ?? insertMatch[2] ?? insertMatch[3] ?? insertMatch[4] ?? "").toLowerCase();
+				const cols = tableColumns.get(tableName);
+				if (cols) {
+					for (const item of splitTopLevelSqlClauses(insertMatch[5])) {
+						const col = unquoteSqlIdent(item).toLowerCase();
+						if (/^[a-z_][a-z0-9_]*$/.test(col) && !cols.has(col)) {
+							report(tableName, col, cols);
+						}
+					}
+				}
+				continue;
+			}
+
+			// 2. UPDATE <table> SET col1 = ..., col2 = ...
+			const updateMatch =
+				/^\s*UPDATE\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+SET\s+([\s\S]+?)(?:\s+WHERE\b|\s+RETURNING\b|$)/i.exec(
+					normalized,
+				);
+			if (updateMatch) {
+				const tableName = (updateMatch[1] ?? updateMatch[2] ?? updateMatch[3] ?? updateMatch[4] ?? "").toLowerCase();
+				const cols = tableColumns.get(tableName);
+				if (cols) {
+					for (const item of splitTopLevelSqlClauses(updateMatch[5])) {
+						const lhs = item.split("=")[0]?.trim() ?? "";
+						const col = unquoteSqlIdent(lhs).toLowerCase();
+						if (/^[a-z_][a-z0-9_]*$/.test(col) && !cols.has(col)) {
+							report(tableName, col, cols);
+						}
+					}
+				}
+				continue;
+			}
+
+			// 3. Single-table SELECT <col1>, <col2> FROM <table> (no JOIN or subqueries in projection)
+			if (!/\bJOIN\b/i.test(normalized)) {
+				const selectMatch =
+					/^\s*SELECT\s+(?:DISTINCT\s+)?([\s\S]+?)\s+FROM\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:WHERE|ORDER|GROUP|LIMIT)\b|$)/i.exec(
+						normalized,
+					);
+				if (selectMatch) {
+					const selectColsRaw = selectMatch[1].trim();
+					const tableName = (selectMatch[2] ?? selectMatch[3] ?? selectMatch[4] ?? selectMatch[5] ?? "").toLowerCase();
+					const cols = tableColumns.get(tableName);
+					if (cols && selectColsRaw !== "*" && !/\(\s*SELECT\b/i.test(selectColsRaw)) {
+						for (const item of splitTopLevelSqlClauses(selectColsRaw)) {
+							const withoutAlias = item.replace(/\s+AS\s+(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*$/i, "").trim();
+							if (!withoutAlias || withoutAlias === "*" || /[()]/.test(withoutAlias) || withoutAlias.includes(".")) continue;
+							const col = unquoteSqlIdent(withoutAlias).toLowerCase();
+							if (/^[a-z_][a-z0-9_]*$/.test(col) && col !== "rowid" && !cols.has(col)) {
+								report(tableName, col, cols);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	return errors;
 }
