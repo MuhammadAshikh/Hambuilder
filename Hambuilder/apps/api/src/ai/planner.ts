@@ -2058,6 +2058,38 @@ const ARCH_DOMAIN_SCHEMA_DESC =
 const ARCH_BLUEPRINT_SCHEMA_DESC =
 	'{"summary": string, "designTokens": string, "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "integrationRules": string[], "unsupportedCapabilities": [{"capability": string, "reason": string, "workaround": string}], "domains": [{"domainKey": string, "title": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "requirementIds": string[], "dependsOn": string[], "targetPaths": string[]}]}';
 
+const RESERVED_TABLE_SET = new Set(RESERVED_TABLE_NAMES.map((t) => t.toLowerCase()));
+
+function findReservedTablesInDataModel(dataModel: Array<{ table: string }>): string[] {
+	return [
+		...new Set(
+			dataModel
+				.map((t) => t.table.trim())
+				.filter((name) => RESERVED_TABLE_SET.has(name.toLowerCase())),
+		),
+	];
+}
+
+function assertNoReservedTablesInDataModel(dataModel: Array<{ table: string }>, stageKey: string): void {
+	const reserved = findReservedTablesInDataModel(dataModel);
+	if (reserved.length === 0) return;
+	const issues = [
+		{
+			path: "dataModel",
+			code: "reserved_table",
+			message: `Reserved table(s) cannot be defined in dataModel: ${reserved.join(", ")}. Reference user IDs via user_id TEXT foreign keys or create a separate app table such as user_profiles.`,
+		},
+	];
+	logStructuredInvalidOutput(stageKey, "schema_mismatch", issues);
+	throw new StructuredOutputValidationError(
+		`Architecture data model cannot redefine reserved table "${reserved[0]}".`,
+		"schema_mismatch",
+		issues,
+		false,
+		stageKey,
+	);
+}
+
 async function planArchitectureDomainOnce(
 	apiKey: string,
 	ctx: PlannerCallContext,
@@ -2082,6 +2114,7 @@ async function planArchitectureDomainOnce(
 			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
 			: "",
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Flag unsupported runtime capabilities explicitly instead of inventing fake implementations.",
+		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
 		...generationRules(ctx.mode),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	]
@@ -2141,8 +2174,8 @@ async function planArchitectureDomainOnce(
 					}),
 			});
 		},
-		parse: (text) =>
-			parseStructuredJsonObject({
+		parse: (text) => {
+			const parsed = parseStructuredJsonObject({
 				text,
 				stageKey,
 				displayLabel: `architecture domain (${domain.domainKey})`,
@@ -2151,7 +2184,10 @@ async function planArchitectureDomainOnce(
 					(Array.isArray(raw.dataModel) && raw.dataModel.length > 25) ||
 					(Array.isArray(raw.apiContracts) && raw.apiContracts.length > 40) ||
 					(Array.isArray(raw.moduleGroups) && raw.moduleGroups.length > 10),
-			}),
+			});
+			assertNoReservedTablesInDataModel(parsed.dataModel, stageKey);
+			return parsed;
+		},
 		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",
@@ -2205,6 +2241,7 @@ function parseBlueprintOrDirectPlan(
 	if (allowDirectFullPlan || "moduleGroups" in rawRecord) {
 		const full = architecturePlanSchema.safeParse(raw);
 		if (full.success) {
+			assertNoReservedTablesInDataModel(full.data.dataModel, stageKey);
 			return { fullPlan: full.data };
 		}
 		const issues = formatZodIssues(full.error.issues, 6);
@@ -2247,6 +2284,7 @@ async function generateArchitectureBlueprint(
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
+						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so downstream file planning never truncates.`,
 						...generationRules(ctx.mode, ctx.prompt),
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
@@ -2255,6 +2293,7 @@ async function generateArchitectureBlueprint(
 						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (3-6 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
+						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
@@ -2613,7 +2652,7 @@ export async function planArchitecture(
 			if (detailByKey.has(domain.domainKey)) continue;
 			const phaseKey = `arch_${domain.domainKey}`;
 			const saved = await options.loadPhase?.<ArchitectureDomainDetail>(phaseKey);
-			if (saved) {
+			if (saved && findReservedTablesInDataModel(saved.dataModel).length === 0) {
 				detailByKey.set(domain.domainKey, saved);
 				ctx.onActivity?.({
 					kind: "checkpoint",

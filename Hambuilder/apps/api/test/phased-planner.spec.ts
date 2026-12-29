@@ -2196,4 +2196,63 @@ describe("phased planner", () => {
 		expect(observedEfforts.length).toBeGreaterThan(0);
 		expect(observedEfforts.every((effort) => effort === "low")).toBe(true);
 	});
+
+	it("recovers via structured correction when architecture model emits a reserved table such as users", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const reqs: RequirementsRecord = {
+			appTitle: "GreenChat",
+			summary: "Realtime messaging app",
+			mustPreserveRequirements: ["Support conversations and user profiles"],
+			userRoles: ["member"],
+			features: ["Conversations"],
+			dataEntities: ["conversations", "messages"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: ["Green and black theme"],
+			constraints: [],
+		};
+
+		let attempts = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				attempts++;
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				if (attempts === 1) {
+					return modelJson({
+						summary: "Realtime messaging",
+						designTokens: "Green on black",
+						dataModel: [
+							{ table: "users", columns: ["id TEXT PRIMARY KEY"], relations: [] },
+							{ table: "conversations", columns: ["id TEXT PRIMARY KEY"], relations: [] },
+						],
+						apiContracts: [],
+						authAndSecurity: { authRequired: true, rules: ["Require user"], secretNames: [] },
+						sharedTypes: [{ path: "src/lib/types.ts", exports: ["Conversation"], description: "Types" }],
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "Chat UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				expect(body.messages[0]?.content).toContain("Reserved table(s) cannot be defined in dataModel: users");
+				return modelJson({
+					summary: "Realtime messaging",
+					designTokens: "Green on black",
+					dataModel: [
+						{ table: "user_profiles", columns: ["user_id TEXT PRIMARY KEY"], relations: [] },
+						{ table: "conversations", columns: ["id TEXT PRIMARY KEY"], relations: [] },
+					],
+					apiContracts: [],
+					authAndSecurity: { authRequired: true, rules: ["Require user"], secretNames: [] },
+					sharedTypes: [{ path: "src/lib/types.ts", exports: ["Conversation"], description: "Types" }],
+					moduleGroups: [{ groupKey: "ui", layer: "ui", description: "Chat UI", targetPaths: ["src/Home.tsx"] }],
+				});
+			}),
+		);
+
+		const plan = await planArchitecture(API_KEY, makeCtx({ prompt: "create messaging app" }), reqs, {
+			complexity: "standard",
+		});
+		expect(attempts).toBe(2);
+		expect(plan.dataModel.map((t) => t.table)).toEqual(["user_profiles", "conversations"]);
+	});
 });

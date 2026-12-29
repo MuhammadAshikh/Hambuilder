@@ -37,7 +37,7 @@ import {
 	type LiveBuildStatus,
 	type StageTiming,
 } from "./live-build-panel";
-import { selectRestoredGenerationRun } from "./live-build-state";
+import { computeActiveElapsedMs, selectRestoredGenerationRun } from "./live-build-state";
 import {
 	ApiError,
 	cancelProjectGeneration,
@@ -534,7 +534,15 @@ export function BuilderStudio({
 		if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
 		const text = describeActivity(activity);
 		const id = ++activityCounterRef.current;
-		const timestamp = activity.timestamp ?? Date.now();
+		const now = Date.now();
+		const timestamp = activity.timestamp ?? now;
+		const elapsedMs = computeActiveElapsedMs({
+			isActive: true,
+			baseActiveMs: activeBaseMsRef.current,
+			segmentClientStartedAt: segmentClientStartedAtRef.current,
+			frozenActiveMs: null,
+			nowMs: now,
+		});
 		setActivityLog((items) => [
 			...items.slice(-199),
 			{
@@ -543,6 +551,7 @@ export function BuilderStudio({
 				path: activity.path,
 				text,
 				timestamp,
+				elapsedMs,
 			},
 		]);
 	}

@@ -70,6 +70,7 @@ export type LiveActivityEntry = {
 	path?: string;
 	text: string;
 	timestamp: number;
+	elapsedMs?: number;
 };
 
 export type StageTiming = {
@@ -516,7 +517,9 @@ export function LiveBuildPanel(props: {
 					<ul className="space-y-0.5 font-mono text-[10px]" style={{ color: "var(--hb-build-muted)" }}>
 						{recentActivities.map((entry) => (
 							<li key={entry.id} className="flex items-center gap-1.5 truncate">
-								<span className="shrink-0 tabular-nums opacity-70">{formatActivityTime(entry.timestamp)}</span>
+								<span className="shrink-0 tabular-nums opacity-70">
+									{entry.elapsedMs !== undefined ? formatDuration(entry.elapsedMs) : formatActivityTime(entry.timestamp)}
+								</span>
 								<span className="truncate">{entry.text}</span>
 							</li>
 						))}
@@ -536,7 +539,9 @@ export function LiveBuildPanel(props: {
 							>
 								{props.activities.map((entry) => (
 									<li key={entry.id} className="flex gap-1.5">
-										<span className="shrink-0 tabular-nums opacity-70">{formatActivityTime(entry.timestamp)}</span>
+										<span className="shrink-0 tabular-nums opacity-70">
+											{entry.elapsedMs !== undefined ? formatDuration(entry.elapsedMs) : formatActivityTime(entry.timestamp)}
+										</span>
 										<span className="break-all">{entry.text}</span>
 									</li>
 								))}
