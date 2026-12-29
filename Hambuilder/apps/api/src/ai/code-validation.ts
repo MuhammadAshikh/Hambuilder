@@ -513,6 +513,23 @@ function unquoteSqlIdent(raw: string): string {
 	return raw.trim().replace(/^[`"\[]|[`"\]]$/g, "").trim();
 }
 
+/** Formats migration table schemas as a compact column reference for backend code generation and repair. */
+export function formatMigrationSchemasSummary(files: { path: string; content: string }[]): string {
+	const tableColumns = extractMigrationTableColumns(files);
+	if (tableColumns.size === 0) return "";
+	const lines: string[] = [
+		"Database tables and exact column names from migrations/*.sql (use ONLY these exact column names in SQL queries):",
+	];
+	let chars = lines[0].length;
+	for (const [table, cols] of [...tableColumns.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+		const line = `- ${table}(${[...cols].join(", ")})`;
+		if (chars + line.length + 1 > 3600) break;
+		lines.push(line);
+		chars += line.length + 1;
+	}
+	return lines.join("\n");
+}
+
 function extractMigrationTableColumns(files: { path: string; content: string }[]): Map<string, Set<string>> {
 	const tableColumns = new Map<string, Set<string>>();
 	const migrations = files

@@ -60,6 +60,7 @@ import {
 	findImportProblems,
 	findSqlMigrationProblems,
 	findSyntaxErrors,
+	formatMigrationSchemasSummary,
 } from "./code-validation";
 import {
 	classifyFailure,
@@ -1351,6 +1352,21 @@ async function runWavesAndCommit(
 	}
 
 	const completedMap = await loadCompletedCheckpointFiles(db, bucket, run.id);
+	const migrationFileContents = new Map<string, string>();
+	for (const mPath of input.existingPaths.filter((p) => p.startsWith("migrations/") && p.endsWith(".sql"))) {
+		const content = await input.genInput.readExisting(mPath);
+		if (content !== null) migrationFileContents.set(mPath, content);
+	}
+	for (const [cPath, cContent] of completedMap) {
+		if (cPath.startsWith("migrations/") && cPath.endsWith(".sql")) {
+			migrationFileContents.set(cPath, cContent);
+		}
+	}
+	const buildSchemaContext = () =>
+		formatMigrationSchemasSummary(
+			Array.from(migrationFileContents, ([path, content]) => ({ path, content })),
+		);
+
 	const totalPlanned = writeFiles.length;
 	const activeFileSet = new Set<string>();
 	await emitStage("generating_files", {
@@ -1395,14 +1411,22 @@ async function runWavesAndCommit(
 						try {
 							const scopedPlan = scopedPlanForFile(ordered.files, planned, ordered.summary);
 							const includeImages = planned.wave >= 2;
+							const isServerTarget =
+								planned.path.startsWith("src/server/") ||
+								planned.path === "src/worker.ts" ||
+								planned.path === "src/index.ts";
+							const extraContext = isServerTarget ? buildSchemaContext() || undefined : undefined;
 							const generated = await generateFile(
 								input.apiKey,
 								genInput,
 								scopedPlan,
 								{ ...planned, action },
 								waveController.signal,
-								{ scopedPlan, includeImages },
+								{ scopedPlan, includeImages, extraContext },
 							);
+							if (generated.path.startsWith("migrations/") && generated.path.endsWith(".sql")) {
+								migrationFileContents.set(generated.path, generated.content);
+							}
 							await saveFileCheckpoint(db, bucket, {
 								orgId: run.organizationId,
 								projectId: run.projectId,
@@ -1574,10 +1598,9 @@ async function finalizeAndCommit(
 			}),
 		);
 		for (const f of files) projectMap.set(f.path, f.content);
-		const backendErrors = findBackendIntegrationProblems(
-			Array.from(projectMap, ([path, content]) => ({ path, content })),
-		);
-		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors };
+		const projectFiles = Array.from(projectMap, ([path, content]) => ({ path, content }));
+		const backendErrors = findBackendIntegrationProblems(projectFiles);
+		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, projectFiles };
 	};
 
 	let check = await findAllIntegrationProblems(workingFiles);
@@ -1768,13 +1791,26 @@ async function finalizeAndCommit(
 			}
 
 			// 4. Wire orphaned server route modules into src/server/routes.ts and align unmatched frontend /api/* paths.
-			const remainingBackend = (await findAllIntegrationProblems(workingFiles)).backendErrors;
+			const backendCheck = await findAllIntegrationProblems(workingFiles);
+			const remainingBackend = backendCheck.backendErrors;
 			if (remainingBackend.length > 0) {
-				const backendTargets = [...new Set(remainingBackend.map((msg) => msg.split(":")[0]).filter(Boolean))];
+				const schemaContext = formatMigrationSchemasSummary(backendCheck.projectFiles);
+				const touchedPaths = new Set(workingFiles.map((f) => f.path));
+				const backendTargets = [...new Set(remainingBackend.map((msg) => msg.split(":")[0]).filter(Boolean))].sort(
+					(a, b) => (touchedPaths.has(a) === touchedPaths.has(b) ? 0 : touchedPaths.has(a) ? -1 : 1),
+				);
 				for (let idx = 0; idx < backendTargets.length; idx++) {
 					const path = backendTargets[idx];
 					if (input.protectedPaths.includes(path)) continue;
 					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
+					const latestRunSnapshot = await getGenerationRun(db, run.projectId, run.id);
+					if ((latestRunSnapshot?.repairCount ?? 0) >= MAX_REPAIR_PASSES_PER_BUILD) {
+						emitActivity({
+							kind: "validate",
+							message: "Repair pass budget reached; saving generated changes and verified fixes.",
+						});
+						break;
+					}
 					const currentContent =
 						workingFiles.find((f) => f.path === path)?.content ?? (await input.readExisting(path));
 					if (currentContent === null) continue;
@@ -1808,6 +1844,9 @@ async function finalizeAndCommit(
 						purpose: "Wire backend routes and align API endpoint paths",
 						interface: "",
 					};
+					const isServerRepairTarget =
+						path.startsWith("src/server/") || path === "src/worker.ts" || path === "src/index.ts";
+					const repairSchemaContext = isServerRepairTarget ? schemaContext || undefined : undefined;
 					const fixedContent = await writeFile(
 						input.apiKey,
 						input.genInput,
@@ -1816,6 +1855,7 @@ async function finalizeAndCommit(
 						currentContent,
 						controller.signal,
 						remainingBackend.filter((m) => m.startsWith(`${path}:`)).join("\n"),
+						repairSchemaContext ? { extraContext: repairSchemaContext } : undefined,
 					);
 					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
 					await saveFileCheckpoint(db, bucket, {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findBackendIntegrationProblems, findSqlMigrationProblems } from "../src/ai/code-validation";
+import { findBackendIntegrationProblems, findSqlMigrationProblems, formatMigrationSchemasSummary } from "../src/ai/code-validation";
 import { type RequirementsRecord, validateArchitecturePlanConsistency } from "../src/ai/planner";
 
 type TableFixture = {
@@ -841,6 +841,9 @@ export function registerAppRoutes(app: any) {
 		expect(sqlErrors.some((e) => e.includes('unknown column "reason" on table "top_ups"'))).toBe(true);
 		expect(sqlErrors.some((e) => e.includes('unknown column "idempotency_hash" on table "top_ups"'))).toBe(true);
 		expect(sqlErrors.some((e) => e.includes("actual columns: id, user_id, amount_minor, status, idempotency_key, created_at"))).toBe(true);
+
+		const schemaSummary = formatMigrationSchemasSummary(sqlMismatchFiles);
+		expect(schemaSummary).toContain("- top_ups(id, user_id, amount_minor, status, idempotency_key, created_at)");
 
 		const fixedFiles = [
 			{
