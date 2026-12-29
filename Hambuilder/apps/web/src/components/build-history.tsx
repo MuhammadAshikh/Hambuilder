@@ -96,10 +96,11 @@ export function BuildHistory(props: {
 	if (props.versions.length === 0) {
 		return ;
 	}
+	const orderedVersions = [...props.versions].sort((a, b) => a.revisionNumber - b.revisionNumber);
 	return (
 		<ol className="space-y-3">
 			{/* The API returns newest first; show the oldest revision at the top and the latest at the bottom. */}
-				{props.versions.map((version) => {
+			{orderedVersions.map((version) => {
 				const isCurrent = version.id === props.currentVersionId;
 				const build = version.build ?? null;
 				return (

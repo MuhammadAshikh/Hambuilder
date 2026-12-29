@@ -560,6 +560,7 @@ export function BuilderStudio({
 	const [activeRunId, setActiveRunId] = useState<string | null>(null);
 	const [visitedStages, setVisitedStages] = useState<Set<GenerationStage>>(() => new Set(["analyzing_requirements"]));
 	const buildAbortControllerRef = useRef<AbortController | null>(null);
+	const buildFeedScrollRef = useRef<HTMLDivElement | null>(null);
 	const activeBuildPromptRef = useRef("");
 
 	const versionsQuery = useQuery({
@@ -720,6 +721,13 @@ export function BuilderStudio({
 						restoredRun.resumable,
 				);
 	const resumeTargetRunId = activeRunId ?? restoredRun?.id ?? null;
+
+	useEffect(() => {
+		if (leftTab !== "build" || !panelStatus) return;
+		const el = buildFeedScrollRef.current;
+		if (!el) return;
+		el.scrollTop = el.scrollHeight;
+	}, [leftTab, panelStatus, generationStage, liveStatus, versionsQuery.data?.versions?.length]);
 
 	const databaseQuery = useQuery({
 		queryKey: ["project-database", projectId, currentVersionId],
@@ -1840,7 +1848,7 @@ export function BuilderStudio({
 						</button>
 					</div>
 
-					<div className="min-h-0 flex-1 overflow-y-auto p-4">
+					<div ref={buildFeedScrollRef} className="min-h-0 flex-1 overflow-y-auto p-4">
 						{leftTab === "database" ? (
 							<div className="space-y-3">
 								{databaseError && (
@@ -2246,6 +2254,12 @@ export function BuilderStudio({
 							</div>
 						) : (
 							<div className="space-y-4">
+								<BuildHistory
+									versions={versionsQuery.data?.versions ?? []}
+									currentVersionId={currentVersionId}
+									restorePending={restore.isPending}
+									onRestore={(versionId) => restore.mutate(versionId)}
+								/>
 								{panelStatus && (
 									<div className="space-y-2">
 										{activeBuildPrompt && liveStatus !== "idle" && (
@@ -2293,12 +2307,6 @@ export function BuilderStudio({
 										/>
 									</div>
 								)}
-								<BuildHistory
-									versions={versionsQuery.data?.versions ?? []}
-									currentVersionId={currentVersionId}
-									restorePending={restore.isPending}
-									onRestore={(versionId) => restore.mutate(versionId)}
-								/>
 
 								{deployedUrl && (
 									<div className="rounded-xl border border-indigo-500/30 bg-indigo-950/30 p-3 text-xs text-indigo-200">
