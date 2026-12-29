@@ -48,7 +48,7 @@ import {
 	toGenerationRunSummary,
 	updateGenerationRunState,
 } from "./checkpoint-store";
-import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
+import { declaredPackageNames, findImportProblems, findSqlMigrationProblems, findSyntaxErrors } from "./code-validation";
 import {
 	classifyFailure,
 	findUnrenderedComponents,
@@ -1541,7 +1541,7 @@ async function finalizeAndCommit(
 		]);
 		const pkgContent = files.find((f) => f.path === "package.json")?.content ?? (await input.readExisting("package.json"));
 		const declared = declaredPackageNames(pkgContent);
-		const syntaxErrors = findSyntaxErrors(files);
+		const syntaxErrors = [...findSyntaxErrors(files), ...files.flatMap((f) => findSqlMigrationProblems(f))];
 		const placeholderErrs = files.flatMap((f) => placeholderProblems(f.path, f.content));
 		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
 		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, filesByPath));

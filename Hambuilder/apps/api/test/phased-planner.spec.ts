@@ -664,23 +664,34 @@ describe("phased planner", () => {
 		);
 		expect(mergedCompatiblePk.dataModel[0].columns).toContain("id TEXT PRIMARY KEY NOT NULL");
 
-		expect(() =>
-			validateArchitecturePlanConsistency(
-				{
-					summary: "True PK type conflict",
-					designTokens: "",
-					dataModel: [
-						{ table: "conversations", columns: ["id TEXT PRIMARY KEY"], relations: [] },
-						{ table: "conversations", columns: ["id INTEGER PRIMARY KEY"], relations: [] },
-					],
-					apiContracts: [],
-					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
-					sharedTypes: [],
-					moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
-				},
-				reqs,
-			),
-		).toThrow(/conflicting primary key schemas/i);
+		const reconciledCrossDomainPk = validateArchitecturePlanConsistency(
+			{
+				summary: "Cross-domain PK reconciliation",
+				designTokens: "",
+				dataModel: [
+					{ table: "conversations", columns: ["id TEXT PRIMARY KEY", "title TEXT"], relations: [] },
+					{
+						table: "`conversations`",
+						columns: [
+							"id INTEGER PRIMARY KEY AUTOINCREMENT",
+							"conversation_id TEXT PRIMARY KEY",
+							"updated_at TEXT",
+						],
+						relations: [],
+					},
+				],
+				apiContracts: [],
+				authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+				sharedTypes: [],
+				moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+			},
+			reqs,
+		);
+		expect(reconciledCrossDomainPk.dataModel).toHaveLength(1);
+		const convCols = reconciledCrossDomainPk.dataModel[0].columns;
+		expect(convCols.filter((c) => /\bPRIMARY\s+KEY\b/i.test(c))).toHaveLength(1);
+		expect(convCols.some((c) => /^id\s+TEXT\s+PRIMARY\s+KEY/i.test(c))).toBe(true);
+		expect(convCols.some((c) => /^conversation_id\b/i.test(c) && !/\bPRIMARY\s+KEY\b/i.test(c))).toBe(true);
 
 		expect(() =>
 			validateAndOrderPlan({

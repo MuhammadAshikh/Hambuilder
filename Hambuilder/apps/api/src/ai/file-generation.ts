@@ -458,6 +458,9 @@ export async function writeFile(
 		current !== null
 			? `Current content of ${file.path} (edit it and keep unrelated parts unchanged):\n<current>\n${current}\n</current>`
 			: "This is a new file.",
+		file.path.endsWith(".sql")
+			? "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations)."
+			: "",
 		repairErrors
 			? `Your previous output has these problems. Fix them and return the complete corrected file:\n${repairErrors}`
 			: "",

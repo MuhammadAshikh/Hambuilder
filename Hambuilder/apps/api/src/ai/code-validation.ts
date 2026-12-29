@@ -1,5 +1,7 @@
 import { parse, type ParserPlugin } from "@babel/parser";
 import { importSpecifiersOf, isSourceFilePath, packageNameOfSpecifier } from "@hambuilder/shared-types";
+import { splitSqlStatements } from "@hambuilder/sql-tools";
+import { RESERVED_TABLE_NAMES } from "../templates/registry";
 
 // Parses generated source files so syntax errors are caught before a revision is saved.
 export function findSyntaxErrors(files: { path: string; content: string }[]): string[] {
@@ -138,7 +140,7 @@ export function findImportProblems(
 			problems.push(`${file.path}: "${name}" is imported but not listed in package.json dependencies.`);
 		}
 	}
-	if (filesByPath && filesByPath.size > 0) {
+		if (filesByPath && filesByPath.size > 0) {
 		for (const specifier of defaultImportedSpecifiers(file)) {
 			const resolved = resolveLocalModulePath(file.path, specifier, knownPaths);
 			if (!resolved || !isSourceFilePath(resolved) || resolved.endsWith(".d.ts")) continue;
@@ -152,4 +154,214 @@ export function findImportProblems(
 		}
 	}
 	return problems;
+}
+
+const SQL_RESERVED_TABLE_KEYWORDS = new Set([
+	"order",
+	"group",
+	"user",
+	"check",
+	"index",
+	"select",
+	"table",
+	"transaction",
+	"key",
+	"default",
+	"primary",
+	"foreign",
+	"references",
+	"values",
+	"where",
+]);
+
+const RESERVED_PLATFORM_TABLES = new Set(RESERVED_TABLE_NAMES.map((t) => t.toLowerCase()));
+const INTERNAL_SQLITE_TABLES = new Set([
+	"sqlite_sequence",
+	"sqlite_master",
+	"sqlite_schema",
+	"sqlite_temp_master",
+	"sqlite_temp_schema",
+	"d1_migrations",
+	"hb_schema_migrations",
+]);
+
+function scrubSqlCommentsAndStrings(statement: string): string {
+	return statement
+		.replace(/--[^\n]*/g, " ")
+		.replace(/\/\*[\s\S]*?\*\//g, " ")
+		.replace(/'(?:[^']|'')*'/g, "''");
+}
+
+function hasBalancedParentheses(statement: string): boolean {
+	let depth = 0;
+	let quote: string | null = null;
+	for (let i = 0; i < statement.length; i++) {
+		const ch = statement[i];
+		if (quote) {
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "-" && statement[i + 1] === "-") {
+			const nl = statement.indexOf("\n", i);
+			if (nl === -1) break;
+			i = nl;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")") {
+			depth--;
+			if (depth < 0) return false;
+		}
+	}
+	return depth === 0;
+}
+
+function splitTopLevelSqlClauses(body: string): string[] {
+	const clauses: string[] = [];
+	let current = "";
+	let depth = 0;
+	let quote: string | null = null;
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i];
+		if (quote) {
+			current += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "(") depth++;
+		else if (ch === ")" && depth > 0) depth--;
+		else if (ch === "," && depth === 0) {
+			clauses.push(current.trim());
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	if (current.trim()) clauses.push(current.trim());
+	return clauses;
+}
+
+// Validates SQLite/D1 DDL migrations so incompatible types, multiple primary keys, bad AUTOINCREMENT usage,
+// unsafe reserved/internal table mutations, and missing ALTER DEFAULTs are caught and repaired before saving.
+export function findSqlMigrationProblems(
+	file: { path: string; content: string },
+	options?: { allowReservedTables?: boolean },
+): string[] {
+	if (!file.path.startsWith("migrations/") || !file.path.endsWith(".sql")) return [];
+	const errors: string[] = [];
+	if (!hasBalancedParentheses(file.content)) {
+		errors.push(`${file.path}: unbalanced parentheses in SQL statement.`);
+	}
+	const statements = splitSqlStatements(file.content);
+
+	for (const rawStmt of statements) {
+		const scrubbed = scrubSqlCommentsAndStrings(rawStmt).trim();
+		if (!scrubbed) continue;
+
+		// Disallow Postgres / MySQL DDL constructs that fail on Cloudflare D1 / SQLite.
+		if (/\bAUTO_INCREMENT\b/i.test(scrubbed)) {
+			errors.push(`${file.path}: use SQLite "INTEGER PRIMARY KEY AUTOINCREMENT" instead of MySQL "AUTO_INCREMENT".`);
+		}
+		if (/\b(?:BIG|SMALL)?SERIAL\b/i.test(scrubbed)) {
+			errors.push(`${file.path}: use "INTEGER PRIMARY KEY AUTOINCREMENT" instead of Postgres SERIAL.`);
+		}
+		if (/\bENUM\s*\(/i.test(scrubbed)) {
+			errors.push(`${file.path}: SQLite does not support ENUM(...); use TEXT with CHECK (col IN (...)).`);
+		}
+		if (/\bALTER\s+TABLE\b[\s\S]*\bMODIFY\s+COLUMN\b/i.test(scrubbed)) {
+			errors.push(`${file.path}: SQLite does not support ALTER TABLE ... MODIFY COLUMN.`);
+		}
+		if (/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b/i.test(scrubbed) || /\bENGINE\s*=\s*\w+/i.test(scrubbed) || /\bCREATE\s+EXTENSION\b/i.test(scrubbed)) {
+			errors.push(`${file.path}: unsupported non-SQLite DDL clause detected.`);
+		}
+
+		// Check CREATE TABLE structure.
+		const createMatch =
+			/^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*)))\s*\(/i.exec(
+				scrubbed,
+			);
+		if (createMatch) {
+			const quoted = createMatch[1] ?? createMatch[2] ?? createMatch[3];
+			const bare = createMatch[4];
+			const tableName = (quoted ?? bare ?? "").trim();
+			const normTable = tableName.toLowerCase();
+
+			if (bare && SQL_RESERVED_TABLE_KEYWORDS.has(normTable)) {
+				errors.push(
+					`${file.path}: "${tableName}" is an unquoted SQL keyword; rename it (e.g. "${tableName}s") or quote "${tableName}".`,
+				);
+			}
+			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
+				errors.push(`${file.path}: migration cannot create or modify internal SQLite/D1 table "${tableName}".`);
+			} else if (!options?.allowReservedTables && RESERVED_PLATFORM_TABLES.has(normTable)) {
+				errors.push(
+					`${file.path}: migration cannot redefine reserved platform table "${tableName}". Use a custom table such as user_profiles or ALTER TABLE if needed.`,
+				);
+			}
+
+			const openIdx = scrubbed.indexOf("(");
+			const closeIdx = scrubbed.lastIndexOf(")");
+			if (openIdx !== -1 && closeIdx > openIdx) {
+				const inner = scrubbed.slice(openIdx + 1, closeIdx);
+				const clauses = splitTopLevelSqlClauses(inner);
+				let pkCount = 0;
+				for (const clause of clauses) {
+					const hasPk = /\bPRIMARY\s+KEY\b/i.test(clause);
+					if (hasPk) pkCount++;
+					if (/\bAUTOINCREMENT\b/i.test(clause) && !/\bINTEGER\s+PRIMARY\s+KEY\b/i.test(clause)) {
+						errors.push(
+							`${file.path}: table "${tableName}" uses AUTOINCREMENT without "INTEGER PRIMARY KEY" (not allowed in SQLite).`,
+						);
+					}
+				}
+				if (pkCount > 1) {
+					errors.push(
+						`${file.path}: table "${tableName}" defines more than one PRIMARY KEY. Use a single column PRIMARY KEY or one composite PRIMARY KEY (...).`,
+					);
+				}
+			}
+			continue;
+		}
+
+		// Check DROP / ALTER targeting forbidden tables and unsafe ALTER TABLE ADD COLUMN NOT NULL.
+		const alterOrDropMatch =
+			/^\s*(?:DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?|ALTER\s+TABLE\s+)(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/i.exec(
+				scrubbed,
+			);
+		if (alterOrDropMatch) {
+			const tableName = (
+				alterOrDropMatch[1] ??
+				alterOrDropMatch[2] ??
+				alterOrDropMatch[3] ??
+				alterOrDropMatch[4] ??
+				""
+			).trim();
+			const normTable = tableName.toLowerCase();
+			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
+				errors.push(`${file.path}: migration cannot alter or drop internal table "${tableName}".`);
+			} else if (!options?.allowReservedTables && /^\s*DROP\s+TABLE\b/i.test(scrubbed) && RESERVED_PLATFORM_TABLES.has(normTable)) {
+				errors.push(`${file.path}: migration cannot drop reserved platform table "${tableName}".`);
+			}
+			if (
+				/^\s*ALTER\s+TABLE\b[\s\S]*\bADD\s+(?:COLUMN\s+)?/i.test(scrubbed) &&
+				/\bNOT\s+NULL\b/i.test(scrubbed) &&
+				!/\bDEFAULT\b|\bGENERATED\s+ALWAYS\b/i.test(scrubbed)
+			) {
+				errors.push(
+					`${file.path}: ALTER TABLE "${tableName}" ADD COLUMN with NOT NULL requires a DEFAULT value in SQLite.`,
+				);
+			}
+		}
+	}
+
+	return errors;
 }

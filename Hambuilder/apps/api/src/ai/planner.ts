@@ -1716,108 +1716,262 @@ export function detectCycleInGraph(edges: Map<string, string[]>): string[] | nul
 	return null;
 }
 
+const INTERNAL_SYSTEM_TABLE_NAMES = new Set([
+	"sqlite_sequence",
+	"sqlite_master",
+	"sqlite_schema",
+	"sqlite_temp_master",
+	"sqlite_temp_schema",
+	"d1_migrations",
+	"hb_schema_migrations",
+]);
+
+function normalizeTableIdentifier(raw: string): string {
+	return raw.trim().replace(/^[`"\[]|[`"\]]$/g, "").trim();
+}
+
+function isInternalSystemTableName(normLower: string): boolean {
+	return (
+		normLower.startsWith("sqlite_") ||
+		normLower.startsWith("_cf_") ||
+		INTERNAL_SYSTEM_TABLE_NAMES.has(normLower)
+	);
+}
+
+type ParsedArchColumn = {
+	raw: string;
+	name: string;
+	baseType: "text" | "integer" | "real" | "boolean" | "blob" | "";
+	isPk: boolean;
+	isTableConstraint: boolean;
+	tableConstraintKind: "primary_key" | "unique" | "foreign_key" | "check" | "other";
+	tableConstraintCols: string[];
+	hasNotNull: boolean;
+	hasDefault: boolean;
+	hasReferences: boolean;
+	hasAutoIncrement: boolean;
+	score: number;
+};
+
+function parseArchColumnSpec(col: string): ParsedArchColumn {
+	const raw = col.trim();
+	const isTableConstraint = /^(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|CONSTRAINT)\b/i.test(raw);
+	let tableConstraintKind: ParsedArchColumn["tableConstraintKind"] = "other";
+	let tableConstraintCols: string[] = [];
+	if (isTableConstraint) {
+		if (/\bPRIMARY\s+KEY\b/i.test(raw)) tableConstraintKind = "primary_key";
+		else if (/\bUNIQUE\b/i.test(raw)) tableConstraintKind = "unique";
+		else if (/\bFOREIGN\s+KEY\b/i.test(raw)) tableConstraintKind = "foreign_key";
+		else if (/\bCHECK\b/i.test(raw)) tableConstraintKind = "check";
+		const parenMatch = /\b(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY)\s*\(([^)]+)\)/i.exec(raw);
+		if (parenMatch) {
+			tableConstraintCols = parenMatch[1]
+				.split(",")
+				.map((s) => normalizeTableIdentifier(s).toLowerCase())
+				.filter(Boolean);
+		}
+		return {
+			raw,
+			name: raw.toLowerCase(),
+			baseType: "",
+			isPk: tableConstraintKind === "primary_key",
+			isTableConstraint: true,
+			tableConstraintKind,
+			tableConstraintCols,
+			hasNotNull: false,
+			hasDefault: false,
+			hasReferences: tableConstraintKind === "foreign_key",
+			hasAutoIncrement: false,
+			score: raw.length,
+		};
+	}
+
+	const tokens = raw.replace(/[:,]/g, " ").trim().split(/\s+/).filter(Boolean);
+	const cleanName = normalizeTableIdentifier(tokens[0] ?? raw);
+	const name = cleanName.toLowerCase();
+	const rawType = (tokens[1] ?? "").toLowerCase().replace(/\(.*\)$/, "").replace(/[`"']/g, "");
+	const baseType: ParsedArchColumn["baseType"] =
+		/^(text|varchar|char|uuid|cuid|ulid|string|clob|json|jsonb|date|datetime|timestamp|timestamptz|email|url)$/.test(
+			rawType,
+		)
+			? "text"
+			: /^(integer|int|smallint|bigint|tinyint|serial|bigserial|number|int64|int32)$/.test(rawType)
+				? "integer"
+				: /^(real|float|double|numeric|decimal)$/.test(rawType)
+					? "real"
+					: /^(boolean|bool)$/.test(rawType)
+						? "boolean"
+						: /^(blob|bytea|binary)$/.test(rawType)
+							? "blob"
+							: "";
+	const isPk = /\bPRIMARY\s+KEY\b|\(PK\)|\bPK\b/i.test(raw);
+	const hasNotNull = /\bNOT\s+NULL\b/i.test(raw);
+	const hasDefault = /\bDEFAULT\b/i.test(raw);
+	const hasReferences = /\bREFERENCES\b/i.test(raw);
+	const hasAutoIncrement = /\bAUTO_?INCREMENT\b|\bSERIAL\b/i.test(raw);
+	const score =
+		(isPk ? 100 : 0) +
+		(hasNotNull ? 20 : 0) +
+		(hasDefault ? 15 : 0) +
+		(hasReferences ? 15 : 0) +
+		(baseType ? 10 : 0) +
+		Math.min(raw.length, 60) / 100;
+	return {
+		raw,
+		name,
+		baseType,
+		isPk,
+		isTableConstraint: false,
+		tableConstraintKind: "other",
+		tableConstraintCols: [],
+		hasNotNull,
+		hasDefault,
+		hasReferences,
+		hasAutoIncrement,
+		score,
+	};
+}
+
+function stripInlinePrimaryKey(colSpec: string): string {
+	const cleaned = colSpec
+		.replace(/\s*\(PK\)\s*/gi, " ")
+		.replace(/\bPRIMARY\s+KEY\b(?:\s+AUTOINCREMENT)?/gi, " ")
+		.replace(/\s{2,}/g, " ")
+		.trim();
+	return /\bNOT\s+NULL\b/i.test(cleaned) ? cleaned : `${cleaned} NOT NULL`.trim();
+}
+
 export function validateArchitecturePlanConsistency(
 	plan: ArchitecturePlan,
 	requirements: RequirementsRecord,
 ): ArchitecturePlan {
 	const reservedLower = new Set(RESERVED_TABLE_NAMES.map((t) => t.toLowerCase()));
-	const tableColumns = new Map<string, Set<string>>();
-	const tableRelations = new Map<string, Set<string>>();
-	const mergedTables: ArchitecturePlan["dataModel"] = [];
+	type AccumTable = {
+		table: string;
+		columnsByName: Map<string, ParsedArchColumn>;
+		constraints: Map<string, ParsedArchColumn>;
+		relations: Map<string, string>;
+	};
+	const tableMap = new Map<string, AccumTable>();
 
 	for (const tableSpec of plan.dataModel) {
-		const normName = tableSpec.table.trim().toLowerCase();
-		if (reservedLower.has(normName)) {
+		const cleanTable = normalizeTableIdentifier(tableSpec.table);
+		const normName = cleanTable.toLowerCase();
+		if (!cleanTable || /[;'"`\s]/.test(cleanTable)) {
 			throw new AiGenerationError(
-				`Architecture data model cannot redefine reserved table "${tableSpec.table}".`,
+				`Architecture data model contains an invalid table identifier "${tableSpec.table}".`,
 				"validation_failed",
 			);
 		}
-		const existingCols = tableColumns.get(normName);
-		if (!existingCols) {
-			tableColumns.set(normName, new Set(tableSpec.columns.map((c) => c.trim())));
-			tableRelations.set(normName, new Set(tableSpec.relations.map((r) => r.trim())));
-			mergedTables.push({
-				table: tableSpec.table.trim(),
-				columns: [...new Set(tableSpec.columns.map((c) => c.trim()))],
-				relations: [...new Set(tableSpec.relations.map((r) => r.trim()))],
-			});
-		} else {
-			const parseColumn = (col: string) => {
-				const trimmed = col.trim();
-				const tokens = trimmed.replace(/[:,]/g, " ").trim().split(/\s+/).filter(Boolean);
-				const name = (tokens[0] ?? trimmed).toLowerCase();
-				const rawType = (tokens[1] ?? "").toLowerCase().replace(/\(.*\)$/, "");
-				const baseType = /^(text|varchar|char|uuid|string|clob)$/.test(rawType)
-					? "text"
-					: /^(integer|int|smallint|bigint|number)$/.test(rawType)
-						? "integer"
-						: /^(real|float|double|numeric|decimal)$/.test(rawType)
-							? "real"
-							: /^(boolean|bool)$/.test(rawType)
-								? "boolean"
-								: /^(blob)$/.test(rawType)
-									? "blob"
-									: "";
-				const isPk = /\bprimary\s+key\b|\(pk\)/i.test(trimmed);
-				return { trimmed, name, baseType, isPk };
+		if (reservedLower.has(normName)) {
+			throw new AiGenerationError(
+				`Architecture data model cannot redefine reserved table "${cleanTable}".`,
+				"validation_failed",
+			);
+		}
+		if (isInternalSystemTableName(normName)) {
+			throw new AiGenerationError(
+				`Architecture data model cannot define internal system table "${cleanTable}".`,
+				"validation_failed",
+			);
+		}
+
+		let acc = tableMap.get(normName);
+		if (!acc) {
+			acc = {
+				table: cleanTable,
+				columnsByName: new Map(),
+				constraints: new Map(),
+				relations: new Map(),
 			};
-			const target = mergedTables.find((t) => t.table.toLowerCase() === normName)!;
-			for (const col of tableSpec.columns) {
-				const incoming = parseColumn(col);
-				if (!incoming.trimmed) continue;
-				const parsedExisting = [...existingCols].map((e) => parseColumn(e));
-				if (incoming.isPk && incoming.name !== "primary") {
-					const differentPk = parsedExisting.find(
-						(e) => e.isPk && e.name !== "primary" && e.name !== incoming.name,
-					);
-					if (differentPk) {
-						throw new AiGenerationError(
-							`Architecture defines conflicting primary key schemas for table "${tableSpec.table}".`,
-							"validation_failed",
-						);
-					}
+			tableMap.set(normName, acc);
+		}
+
+		for (const rawCol of tableSpec.columns) {
+			const parsed = parseArchColumnSpec(rawCol);
+			if (!parsed.raw) continue;
+			if (parsed.isTableConstraint) {
+				const constraintKey = `${parsed.tableConstraintKind}:${parsed.tableConstraintCols.join(",") || parsed.raw.toLowerCase()}`;
+				const prev = acc.constraints.get(constraintKey);
+				if (!prev || parsed.raw.length > prev.raw.length) {
+					acc.constraints.set(constraintKey, parsed);
 				}
-				const sameName = parsedExisting.find((e) => e.name === incoming.name);
-				if (sameName) {
-					if (
-						(sameName.isPk || incoming.isPk) &&
-						sameName.baseType &&
-						incoming.baseType &&
-						sameName.baseType !== incoming.baseType
-					) {
-						throw new AiGenerationError(
-							`Architecture defines conflicting primary key schemas for table "${tableSpec.table}".`,
-							"validation_failed",
-						);
-					}
-					// Harmless formatting differences (e.g. "id TEXT PRIMARY KEY" vs "id TEXT PRIMARY KEY NOT NULL" or "id TEXT"):
-					// keep one canonical column definition, preferring PRIMARY KEY and fuller constraints.
-					const shouldReplace =
-						(incoming.isPk && !sameName.isPk) ||
-						(incoming.isPk === sameName.isPk && incoming.trimmed.length > sameName.trimmed.length);
-					if (shouldReplace && incoming.trimmed !== sameName.trimmed) {
-						existingCols.delete(sameName.trimmed);
-						existingCols.add(incoming.trimmed);
-						const tIdx = target.columns.indexOf(sameName.trimmed);
-						if (tIdx !== -1) target.columns[tIdx] = incoming.trimmed;
-					}
-					continue;
-				}
-				if (!existingCols.has(incoming.trimmed)) {
-					existingCols.add(incoming.trimmed);
-					target.columns.push(incoming.trimmed);
+				continue;
+			}
+			const existing = acc.columnsByName.get(parsed.name);
+			if (!existing) {
+				acc.columnsByName.set(parsed.name, parsed);
+				continue;
+			}
+			// Cross-domain reconciliation on same column name:
+			// Never crash when parallel domains choose e.g. TEXT vs INTEGER for the same column, or omit/add PK modifiers.
+			let winner = existing;
+			if (parsed.isPk && !existing.isPk) {
+				winner = parsed;
+			} else if (parsed.isPk === existing.isPk) {
+				if (parsed.isPk && existing.baseType && parsed.baseType && existing.baseType !== parsed.baseType) {
+					// When both specify incompatible PK types across domains, prefer TEXT if UUID/randomblob is present or FK string hints appear, else keep existing canonical domain choice.
+					const parsedTextPreferred =
+						parsed.baseType === "text" && !existing.hasAutoIncrement && /uuid|randomblob|cuid|ulid/i.test(parsed.raw);
+					const existingTextPreferred =
+						existing.baseType === "text" && !parsed.hasAutoIncrement && /uuid|randomblob|cuid|ulid/i.test(existing.raw);
+					if (parsedTextPreferred && !existingTextPreferred) winner = parsed;
+				} else if (parsed.score > existing.score) {
+					winner = parsed;
 				}
 			}
-			const relSet = tableRelations.get(normName)!;
-			for (const rel of tableSpec.relations) {
-				const rTrim = rel.trim();
-				if (!relSet.has(rTrim)) {
-					relSet.add(rTrim);
-					target.relations.push(rTrim);
-				}
+			// Preserve NOT NULL / REFERENCES from losing side if missing on winner and type matches cleanly.
+			if (winner === existing && parsed.hasNotNull && !existing.hasNotNull && existing.baseType === parsed.baseType) {
+				winner = parseArchColumnSpec(`${existing.raw} NOT NULL`);
+			}
+			acc.columnsByName.set(parsed.name, winner);
+		}
+
+		for (const rawRel of tableSpec.relations) {
+			const cleanRel = rawRel.trim();
+			if (!cleanRel) continue;
+			const relKey = cleanRel.toLowerCase();
+			if (!acc.relations.has(relKey)) {
+				acc.relations.set(relKey, cleanRel);
 			}
 		}
+	}
+
+	const mergedTables: ArchitecturePlan["dataModel"] = [];
+	for (const acc of tableMap.values()) {
+		const cols = Array.from(acc.columnsByName.values());
+		const pkCols = cols.filter((c) => c.isPk);
+		const compositePkConstraint = Array.from(acc.constraints.values()).find(
+			(c) => c.tableConstraintKind === "primary_key",
+		);
+
+		if (pkCols.length > 1) {
+			// Surrogate "id" wins as the sole single-column PK; secondary PK columns become non-null/unique.
+			const preferredPk = pkCols.find((c) => c.name === "id") ?? pkCols[0];
+			for (const c of pkCols) {
+				if (c === preferredPk) continue;
+				const downgraded = stripInlinePrimaryKey(c.raw);
+				acc.columnsByName.set(c.name, parseArchColumnSpec(/\bUNIQUE\b/i.test(downgraded) ? downgraded : `${downgraded} UNIQUE`));
+			}
+		}
+
+		const finalCols = Array.from(acc.columnsByName.values());
+		const finalPkCols = finalCols.filter((c) => c.isPk);
+		const finalConstraints: string[] = [];
+		for (const c of acc.constraints.values()) {
+			if (c.tableConstraintKind === "primary_key" && finalPkCols.length > 0 && compositePkConstraint) {
+				// Avoid emitting both inline column PRIMARY KEY and table-level PRIMARY KEY (...).
+				finalConstraints.push(c.raw.replace(/\bPRIMARY\s+KEY\b/i, "UNIQUE"));
+			} else {
+				finalConstraints.push(c.raw);
+			}
+		}
+
+		mergedTables.push({
+			table: acc.table,
+			columns: [...finalCols.map((c) => c.raw), ...finalConstraints],
+			relations: Array.from(acc.relations.values()),
+		});
 	}
 
 	const routeMap = new Map<string, ArchitecturePlan["apiContracts"][number]>();
@@ -2064,8 +2218,11 @@ function findReservedTablesInDataModel(dataModel: Array<{ table: string }>): str
 	return [
 		...new Set(
 			dataModel
-				.map((t) => t.table.trim())
-				.filter((name) => RESERVED_TABLE_SET.has(name.toLowerCase())),
+				.map((t) => normalizeTableIdentifier(t.table))
+				.filter((name) => {
+					const norm = name.toLowerCase();
+					return RESERVED_TABLE_SET.has(norm) || isInternalSystemTableName(norm);
+				}),
 		),
 	];
 }
@@ -2114,7 +2271,8 @@ async function planArchitectureDomainOnce(
 			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
 			: "",
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Flag unsupported runtime capabilities explicitly instead of inventing fake implementations.",
-		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
+		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
+		"Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
 		...generationRules(ctx.mode),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	]
@@ -2284,7 +2442,8 @@ async function generateArchitectureBlueprint(
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
-						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so downstream file planning never truncates.`,
 						...generationRules(ctx.mode, ctx.prompt),
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
@@ -2293,7 +2452,8 @@ async function generateArchitectureBlueprint(
 						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (3-6 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
-						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
@@ -2973,7 +3133,7 @@ async function planBackendGroupOnce(
 
 	const roleRule =
 		group.kind === "migrations"
-			? `Plan 1-2 cohesive SQL migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Include indexes, foreign keys, and realistic seed rows.`
+			? `Plan 1-2 cohesive SQLite/D1 migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and realistic seed rows.`
 			: group.kind === "routes"
 				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters.`
 				: group.kind === "entry"
