@@ -137,15 +137,9 @@ export function BuildHistory(props: {
 								<div className="mt-2">
 									<BuildSteps steps={build.steps} />
 								</div>
-								<div className="mt-2 rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-2.5">
-									<div className="text-[10px] font-semibold uppercase tracking-wider text-green-700">Askanz</div>
-									<p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-green-950">
-										{sanitizeUserFacingText(build.summary)}
-									</p>
-									<p className="mt-1 text-[11px] text-zinc-500">
-										{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB
-									</p>
-								</div>
+								<p className="mt-2 text-[11px] text-zinc-500">
+									{version.fileCount} files · {Math.round(version.totalBytes / 1024)} KB
+								</p>
 							</>
 						) : (
 							<p className="mt-1.5 text-xs text-zinc-400">{sanitizeUserFacingText(version.message)}</p>
