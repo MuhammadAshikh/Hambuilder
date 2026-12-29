@@ -725,6 +725,42 @@ describe("generation checkpoint store and locking", () => {
 			planning_architecture: 30_000,
 		});
 
+		// Renewed lock timestamp must prevent reconciled active time from snapping backwards.
+		const tStale = tResume + 200_000;
+		await createGenerationRun(db, env.STORAGE, {
+			runId: "run-renewed-stale",
+			orgId,
+			projectId,
+			userId,
+			baseVersionId: null,
+			mode: "fullstack",
+			complexity: "complex",
+			templateId: "fullstack-cloudflare",
+			config: {},
+			request: { prompt: "Renewed before disconnect", requestedTemplate: "auto" },
+			nowMs: tStale,
+		});
+		const lockStale = await acquireGenerationLock(db, { projectId, runId: "run-renewed-stale", userId, nowMs: tStale, ttlMs: 30_000 });
+		await updateGenerationRunState(db, {
+			projectId,
+			runId: "run-renewed-stale",
+			fencingToken: lockStale.fencingToken,
+			currentStage: "analyzing_requirements",
+			nowMs: tStale + 5_000,
+		});
+		await renewGenerationLock(db, {
+			projectId,
+			runId: "run-renewed-stale",
+			userId,
+			fencingToken: lockStale.fencingToken,
+			nowMs: tStale + 25_000,
+			ttlMs: 30_000,
+		});
+		const reconciledRenewed = await listReconciledGenerationSummaries(db, projectId, tStale + 60_000);
+		const staleSummary = reconciledRenewed.find((s) => s.id === "run-renewed-stale")!;
+		expect(staleSummary.status).toBe("paused");
+		expect(staleSummary.activeElapsedMs).toBe(25_000);
+
 		// Verify expired checkpoint flags and frontend selection/timer helpers across multiple generation records.
 		await createGenerationRun(db, env.STORAGE, {
 			runId: "run-expired",

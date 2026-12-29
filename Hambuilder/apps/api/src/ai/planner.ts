@@ -1382,102 +1382,122 @@ export async function extractRequirementsRecord(
 		);
 
 	const outline = extractPromptOutline(ctx.prompt);
-	const completed: Array<{ spec: RequirementChunkSpec; data: RequirementsGroupArtifact }> = [];
+	const completedByKey = new Map<string, RequirementsGroupArtifact>();
 	const priorHints: string[] = [];
 
-	let idx = 0;
-	while (idx < manifest.groups.length) {
+	const REQ_WAVE_CONCURRENCY = 3;
+	let reqGuard = 0;
+	while (reqGuard++ < 40) {
 		if (ctx.signal?.aborted) {
 			throw new AiGenerationError("Build cancelled.", "cancelled");
 		}
-		const group = manifest.groups[idx];
-		const phaseKey = `req_${group.groupKey}`;
-		const saved = await options.loadPhase?.<RequirementsGroupArtifact>(phaseKey);
-		if (saved) {
-			completed.push({ spec: group, data: saved });
-			if (saved.globalConstraints.length || saved.dataEntities.length) {
-				priorHints.push(...saved.globalConstraints.slice(0, 3), ...saved.dataEntities.slice(0, 3));
+		const pending: Array<{ group: RequirementChunkSpec; index: number }> = [];
+		for (let i = 0; i < manifest.groups.length; i++) {
+			const group = manifest.groups[i];
+			if (completedByKey.has(group.groupKey)) continue;
+			const phaseKey = `req_${group.groupKey}`;
+			const saved = await options.loadPhase?.<RequirementsGroupArtifact>(phaseKey);
+			if (saved) {
+				completedByKey.set(group.groupKey, saved);
+				if (saved.globalConstraints.length || saved.dataEntities.length) {
+					priorHints.push(...saved.globalConstraints.slice(0, 3), ...saved.dataEntities.slice(0, 3));
+				}
+				ctx.onActivity?.({
+					kind: "checkpoint",
+					message: `Reused requirements checkpoint: ${group.title} (${completedByKey.size}/${manifest.groups.length})`,
+				});
+				await options.onProgress?.({
+					currentItem: group.title,
+					requestLabel: `Reusing requirements checkpoint (${completedByKey.size}/${manifest.groups.length}): ${group.title}`,
+					completedSteps: completedByKey.size,
+					totalSteps: manifest.groups.length,
+				});
+				continue;
 			}
-			ctx.onActivity?.({
-				kind: "checkpoint",
-				message: `Reused requirements checkpoint: ${group.title} (${idx + 1}/${manifest.groups.length})`,
-			});
-			await options.onProgress?.({
-				currentItem: group.title,
-				requestLabel: `Reusing requirements checkpoint (${idx + 1}/${manifest.groups.length}): ${group.title}`,
-				completedSteps: idx + 1,
-				totalSteps: manifest.groups.length,
-			});
-			idx++;
-			continue;
+			pending.push({ group, index: i });
+			// Always run the first uncached group (g0) alone first to seed globalHints and deterministic early splits,
+			// then batch subsequent independent chunks in bounded waves of 3.
+			const waveCap = completedByKey.size === 0 ? 1 : REQ_WAVE_CONCURRENCY;
+			if (pending.length >= waveCap) break;
 		}
+		if (pending.length === 0) break;
 
+		const globalHint = dedupeStrings(priorHints, 12).join("; ").slice(0, 600);
 		await options.onProgress?.({
-			currentItem: group.title,
+			currentItem: pending.map((p) => p.group.title).join(", "),
 			requestLabel:
-				manifest.groups.length > 1
-					? `Extracting requirements group ${idx + 1}/${manifest.groups.length}: ${group.title}`
-					: "Analyzing user requirements and constraints",
-			completedSteps: idx,
+				pending.length > 1
+					? `Extracting ${pending.length} requirements groups in parallel (${completedByKey.size}/${manifest.groups.length})`
+					: manifest.groups.length > 1
+						? `Extracting requirements group ${pending[0].index + 1}/${manifest.groups.length}: ${pending[0].group.title}`
+						: "Analyzing user requirements and constraints",
+			completedSteps: completedByKey.size,
 			totalSteps: manifest.groups.length,
 		});
 
-		const globalHint = dedupeStrings(priorHints, 12).join("; ").slice(0, 600);
-		try {
-			const groupArtifact = await extractRequirementsGroupOnce(
-				apiKey,
-				ctx,
-				group,
-				idx,
-				manifest.groups.length,
-				outline,
-				globalHint,
-				coordinator,
-			);
-			await options.savePhase?.({
-				phaseKey,
-				phaseOrder: 1,
-				status: "completed",
-				artifact: groupArtifact,
-			});
-			completed.push({ spec: group, data: groupArtifact });
-			if (groupArtifact.globalConstraints.length || groupArtifact.dataEntities.length) {
-				priorHints.push(...groupArtifact.globalConstraints.slice(0, 3), ...groupArtifact.dataEntities.slice(0, 3));
-			}
-			await options.onProgress?.({
-				currentItem: group.title,
-				requestLabel:
-					manifest.groups.length > 1
-						? `Completed requirements group ${idx + 1}/${manifest.groups.length}: ${group.title}`
-						: "Analyzed user requirements",
-				completedSteps: idx + 1,
-				totalSteps: manifest.groups.length,
-			});
-			if (manifest.groups.length > 1) {
-				ctx.onActivity?.({
-					kind: "checkpoint",
-					message: `Checkpoint saved: requirements group ${idx + 1}/${manifest.groups.length} (${groupArtifact.requirements.length} items)`,
+		const results = await Promise.allSettled(
+			pending.map(async ({ group }) => {
+				const phaseKey = `req_${group.groupKey}`;
+				const groupArtifact = await extractRequirementsGroupOnce(
+					apiKey,
+					ctx,
+					group,
+					manifest.groups.findIndex((g) => g.groupKey === group.groupKey),
+					manifest.groups.length,
+					outline,
+					globalHint,
+					coordinator,
+				);
+				await options.savePhase?.({
+					phaseKey,
+					phaseOrder: 1,
+					status: "completed",
+					artifact: groupArtifact,
 				});
-			}
-			idx++;
-		} catch (error) {
+				completedByKey.set(group.groupKey, groupArtifact);
+				if (groupArtifact.globalConstraints.length || groupArtifact.dataEntities.length) {
+					priorHints.push(...groupArtifact.globalConstraints.slice(0, 3), ...groupArtifact.dataEntities.slice(0, 3));
+				}
+				await options.onProgress?.({
+					currentItem: group.title,
+					requestLabel:
+						manifest.groups.length > 1
+							? `Completed requirements group ${completedByKey.size}/${manifest.groups.length}: ${group.title}`
+							: "Analyzed user requirements",
+					completedSteps: completedByKey.size,
+					totalSteps: manifest.groups.length,
+				});
+				if (manifest.groups.length > 1) {
+					ctx.onActivity?.({
+						kind: "checkpoint",
+						message: `Checkpoint saved: requirements group ${completedByKey.size}/${manifest.groups.length} (${groupArtifact.requirements.length} items)`,
+					});
+				}
+				return groupArtifact;
+			}),
+		);
+
+		let manifestUpdated = false;
+		let fatalError: unknown = null;
+		for (let r = 0; r < results.length; r++) {
+			const res = results[r];
+			if (res.status !== "rejected") continue;
+			const error = res.reason;
+			const group = pending[r].group;
+			const phaseKey = `req_${group.groupKey}`;
 			const splittableOversized =
 				error instanceof StructuredOutputValidationError && error.oversized && !ctx.signal?.aborted;
-			if ((error instanceof AiGenerationError && error.reason === "truncated") || splittableOversized) {
+			if (((error instanceof AiGenerationError && error.reason === "truncated") || splittableOversized) && !ctx.signal?.aborted) {
 				const pair = splitRequirementChunk(ctx.prompt, group);
-				if (pair) {
+				const targetIdx = manifest.groups.findIndex((g) => g.groupKey === group.groupKey);
+				if (pair && targetIdx !== -1) {
 					await options.onSplit?.(group.groupKey, [pair[0].groupKey, pair[1].groupKey]);
-					manifest.groups.splice(idx, 1, pair[0], pair[1]);
+					manifest.groups.splice(targetIdx, 1, pair[0], pair[1]);
+					manifestUpdated = true;
 					await options.savePhase?.({
 						phaseKey,
 						phaseOrder: 1,
 						status: "split",
-					});
-					await options.savePhase?.({
-						phaseKey: "req_manifest",
-						phaseOrder: 0,
-						status: "completed",
-						artifact: manifest,
 					});
 					ctx.onActivity?.({
 						kind: "plan",
@@ -1486,9 +1506,28 @@ export async function extractRequirementsRecord(
 					continue;
 				}
 			}
-			throw error;
+			if (!fatalError) fatalError = error;
+		}
+		if (manifestUpdated) {
+			await options.savePhase?.({
+				phaseKey: "req_manifest",
+				phaseOrder: 0,
+				status: "completed",
+				artifact: manifest,
+			});
+		}
+		if (fatalError) {
+			throw fatalError;
 		}
 	}
+
+	const completed = manifest.groups.map((spec) => {
+		const data = completedByKey.get(spec.groupKey);
+		if (!data) {
+			throw new AiGenerationError(`Missing requirements group (${spec.groupKey}). Try again.`, "invalid_output");
+		}
+		return { spec, data };
+	});
 
 	const merged = mergeAndVerifyRequirements(ctx.prompt, completed);
 	await options.onProgress?.({

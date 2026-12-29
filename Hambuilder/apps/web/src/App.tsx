@@ -83,11 +83,28 @@ function App() {
 	const [heroPrompt, setHeroPrompt] = useState("");
 	const [authRequired, setAuthRequired] = useState(false);
 	const buildAfterAuth = useRef(false);
-	const [studioProjectId, setStudioProjectId] = useState<string | null>(null);
+	const [studioProjectId, setStudioProjectId] = useState<string | null>(() => {
+		if (typeof window === "undefined") return null;
+		return new URLSearchParams(window.location.search).get("project");
+	});
 	const [studioInitialPrompt, setStudioInitialPrompt] = useState<string | undefined>(undefined);
 	const [studioAutoRun, setStudioAutoRun] = useState(false);
 	const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
 	const [renameDraft, setRenameDraft] = useState("");
+
+	useEffect(() => {
+		if (typeof window === "undefined") return;
+		const url = new URL(window.location.href);
+		if (studioProjectId) {
+			if (url.searchParams.get("project") !== studioProjectId) {
+				url.searchParams.set("project", studioProjectId);
+				window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+			}
+		} else if (url.searchParams.has("project")) {
+			url.searchParams.delete("project");
+			window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+		}
+	}, [studioProjectId]);
 
 	const session = useQuery({ queryKey: ["session"], queryFn: getSession, retry: false });
 	const signedIn = Boolean(session.data);
@@ -240,25 +257,29 @@ function App() {
 	if (studioProjectId) {
 		const validId = projectList.some((p) => p.id === studioProjectId)
 			? studioProjectId
-			: (projectList[0]?.id ?? studioProjectId);
-		return (
-			<BuilderStudio
-				key={validId}
-				projects={projectList}
-				projectId={validId}
-				initialPrompt={studioInitialPrompt}
-				autoRun={studioAutoRun}
-				onSelectProject={(id) => {
-					setStudioInitialPrompt(undefined);
-					setStudioAutoRun(false);
-					setStudioProjectId(id);
-				}}
-				onBack={() => {
-					setStudioAutoRun(false);
-					setStudioProjectId(null);
-				}}
-			/>
-		);
+			: projects.isSuccess
+				? (projectList[0]?.id ?? null)
+				: studioProjectId;
+		if (validId) {
+			return (
+				<BuilderStudio
+					key={validId}
+					projects={projectList}
+					projectId={validId}
+					initialPrompt={studioInitialPrompt}
+					autoRun={studioAutoRun}
+					onSelectProject={(id) => {
+						setStudioInitialPrompt(undefined);
+						setStudioAutoRun(false);
+						setStudioProjectId(id);
+					}}
+					onBack={() => {
+						setStudioAutoRun(false);
+						setStudioProjectId(null);
+					}}
+				/>
+			);
+		}
 	}
 
 	return (

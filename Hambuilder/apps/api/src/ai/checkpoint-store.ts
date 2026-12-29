@@ -456,6 +456,16 @@ export async function renewGenerationLock(
 		}
 		throw new StaleGenerationExecutionError();
 	}
+	await db
+		.update(generationRun)
+		.set({ updatedAt: new Date(nowMs) })
+		.where(
+			and(
+				eq(generationRun.id, input.runId),
+				eq(generationRun.projectId, input.projectId),
+				eq(generationRun.status, "running"),
+			),
+		);
 }
 
 export type GenerationLockLease = {
@@ -1638,6 +1648,7 @@ export async function listReconciledGenerationSummaries(
 			.select({
 				runId: projectGenerationLock.runId,
 				lockedUntil: projectGenerationLock.lockedUntil,
+				updatedAt: projectGenerationLock.updatedAt,
 			})
 			.from(projectGenerationLock)
 			.where(eq(projectGenerationLock.projectId, projectId))
@@ -1662,7 +1673,8 @@ export async function listReconciledGenerationSummaries(
 			const parsed = parseRunConfig(row.configJson);
 			const timing = getGenerationRunTiming(row, nowMs);
 			const segStart = timing.activeSegmentStartedAt ?? row.updatedAt.getTime();
-			const freezeAt = Math.min(nowMs, Math.max(row.updatedAt.getTime(), segStart));
+			const matchingLockUpdatedMs = lock && lock.runId === row.id ? lock.updatedAt.getTime() : 0;
+			const freezeAt = Math.min(nowMs, Math.max(row.updatedAt.getTime(), matchingLockUpdatedMs, segStart));
 			const frozenTiming = freezeActiveTiming(timing, freezeAt, "paused");
 			const nextConfigJson = JSON.stringify({ ...parsed, timing: frozenTiming });
 			const errorMessage =
