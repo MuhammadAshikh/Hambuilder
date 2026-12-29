@@ -222,6 +222,20 @@ const PREVIEW_BRIDGE_SCRIPT = `
       Object.defineProperty(window, name, { value: createMemoryStorage(), configurable: true });
     }
   });
+  ["pushState", "replaceState"].forEach(function (methodName) {
+    var orig = window.history && window.history[methodName];
+    if (typeof orig !== "function") return;
+    window.history[methodName] = function (data, unused, url) {
+      try {
+        return arguments.length >= 3 ? orig.call(this, data, unused, url) : orig.call(this, data, unused);
+      } catch (err) {
+        if (err && err.name === "SecurityError") {
+          return orig.call(this, data, unused);
+        }
+        throw err;
+      }
+    };
+  });
   var nativeFetch = window.fetch.bind(window);
   var nextId = 0;
   var pending = {};

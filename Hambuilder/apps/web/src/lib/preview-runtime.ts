@@ -408,14 +408,56 @@ function __hbLoadWorker() {
       const envState = await hostCall("hambuilder-preview-env", {});
       const previewEnv = { ...(envState?.secrets || {}), DB, STORAGE, APP_ENV: "preview" };
       const reqHeaders = new Headers(rawHeaders || {});
-      if (envState?.sessionToken && !reqHeaders.has("cookie")) {
-        reqHeaders.set("cookie", "session=" + envState.sessionToken);
-      }
+      const sessionCookie = envState?.sessionToken ? "session=" + envState.sessionToken : null;
+      const wrapReq = (baseReq) => {
+        if (!sessionCookie) return baseReq;
+        // Browsers silently strip the forbidden "cookie" header on Request/Headers; expose it in-memory to Hono.
+        const hdrs = new Proxy(baseReq.headers, {
+          get(target, prop) {
+            if (prop === "get") {
+              return (name) => (String(name).toLowerCase() === "cookie" ? sessionCookie : target.get(name));
+            }
+            if (prop === "has") {
+              return (name) => (String(name).toLowerCase() === "cookie" ? true : target.has(name));
+            }
+            if (prop === "entries" || prop === Symbol.iterator) {
+              return function* () {
+                let seen = false;
+                for (const pair of target.entries()) {
+                  if (pair[0].toLowerCase() === "cookie") seen = true;
+                  yield pair;
+                }
+                if (!seen) yield ["cookie", sessionCookie];
+              };
+            }
+            if (prop === "forEach") {
+              return (cb, thisArg) => {
+                let seen = false;
+                target.forEach((v, k) => {
+                  if (k.toLowerCase() === "cookie") seen = true;
+                  cb.call(thisArg, v, k, hdrs);
+                });
+                if (!seen) cb.call(thisArg, sessionCookie, "cookie", hdrs);
+              };
+            }
+            const val = Reflect.get(target, prop);
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        });
+        return new Proxy(baseReq, {
+          get(target, prop) {
+            if (prop === "headers") return hdrs;
+            if (prop === "clone") return () => wrapReq(target.clone());
+            const val = Reflect.get(target, prop);
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        });
+      };
       const reqInit = { method, headers: reqHeaders };
       if (method !== "GET" && method !== "HEAD" && body !== null && body !== undefined) {
         reqInit.body = body;
       }
-      const req = new Request("https://preview.local" + pathname + (search || ""), reqInit);
+      const req = wrapReq(new Request("https://preview.local" + pathname + (search || ""), reqInit));
       const res = await workerApp.fetch(req, previewEnv);
       if (res.status === 404) {
         const clone = res.clone();
