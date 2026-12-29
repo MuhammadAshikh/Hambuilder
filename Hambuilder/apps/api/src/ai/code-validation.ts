@@ -365,3 +365,128 @@ export function findSqlMigrationProblems(
 
 	return errors;
 }
+
+const HTTP_ROUTE_DECL_RE = /\b(?:app|router|routes)\s*\.\s*(get|post|put|patch|delete|all)\s*\(\s*["']([^"']+)["']/g;
+const SUBROUTER_MOUNT_RE = /\b(?:app|router|routes)\s*\.\s*route\s*\(\s*["']([^"']+)["']/g;
+const EXPORTED_REGISTER_RE = /\bexport\s+(?:async\s+)?function\s+register\w+/;
+const FRONTEND_API_CALL_RE = /\b(?:fetch|call|apiCall)\s*(?:<[^>()\n]*>)?\(\s*["'](\/api\/[^"'?#]+)["']/g;
+const BUILTIN_API_EXACT = new Set(["/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/signup", "/api/auth/logout"]);
+
+function routePatternMatches(pattern: string, requestPath: string): boolean {
+	const cleanPattern = pattern.replace(/\/+$/, "") || "/";
+	const cleanPath = requestPath.replace(/\/+$/, "") || "/";
+	if (cleanPattern === cleanPath) return true;
+	const pSegs = cleanPattern.split("/");
+	const rSegs = cleanPath.split("/");
+	if (pSegs.length !== rSegs.length) return false;
+	return pSegs.every((seg, i) => seg.startsWith(":") || seg === "*" || seg === rSegs[i]);
+}
+
+/**
+ * Checks fullstack backend route wiring (no orphaned route modules in src/server/* or src/index.ts
+ * left unmounted by src/server/routes.ts) and verifies static frontend /api/* calls match backend routes.
+ */
+export function findBackendIntegrationProblems(files: { path: string; content: string }[]): string[] {
+	const byPath = new Map(files.map((f) => [f.path, f.content]));
+	if (!byPath.has("src/worker.ts")) return [];
+
+	const errors: string[] = [];
+	const knownPaths = new Set(byPath.keys());
+
+	// 1. Follow local imports starting from src/worker.ts and src/server/routes.ts.
+	const reachable = new Set<string>();
+	const queue: string[] = [];
+	for (const entry of ["src/worker.ts", "src/server/routes.ts"]) {
+		if (byPath.has(entry)) {
+			reachable.add(entry);
+			queue.push(entry);
+		}
+	}
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		const content = byPath.get(current);
+		if (!content) continue;
+		for (const { specifier } of importSpecifiersOf(content)) {
+			const resolved = resolveLocalModulePath(current, specifier, knownPaths);
+			if (resolved && !reachable.has(resolved)) {
+				reachable.add(resolved);
+				queue.push(resolved);
+			}
+		}
+	}
+
+	// 2. Detect orphaned backend route files (and orphaned src/index.ts route registries).
+	for (const file of files) {
+		if (file.path === "src/worker.ts" || file.path === "src/server/auth.ts" || file.path === "src/server/routes.ts") {
+			continue;
+		}
+		const hasHttpRoutes =
+			new RegExp(HTTP_ROUTE_DECL_RE.source).test(file.content) ||
+			new RegExp(SUBROUTER_MOUNT_RE.source).test(file.content) ||
+			EXPORTED_REGISTER_RE.test(file.content);
+		if (!hasHttpRoutes) continue;
+
+		if (file.path.startsWith("src/server/") && !reachable.has(file.path)) {
+			errors.push(
+				`src/server/routes.ts: backend route module "${file.path}" defines routes or register functions but is not imported or mounted in registerAppRoutes(app).`,
+			);
+		} else if (file.path === "src/index.ts" && !reachable.has("src/index.ts") && /["']\/api\//.test(file.content)) {
+			errors.push(
+				`src/server/routes.ts: src/index.ts registers /api/* routes separately from src/worker.ts; import and mount all route modules inside registerAppRoutes(app) in src/server/routes.ts.`,
+			);
+		}
+	}
+
+	// 3. Collect declared backend /api/* routes across src/worker.ts + src/server/*.ts + migration table fallbacks.
+	const declaredRoutes: string[] = [];
+	const mountedPrefixes: string[] = [];
+	for (const file of files) {
+		if (file.path !== "src/worker.ts" && !file.path.startsWith("src/server/")) continue;
+		for (const match of file.content.matchAll(HTTP_ROUTE_DECL_RE)) {
+			const routePath = match[2];
+			if (routePath.startsWith("/api/")) declaredRoutes.push(routePath);
+		}
+		for (const match of file.content.matchAll(SUBROUTER_MOUNT_RE)) {
+			const prefix = match[1];
+			if (prefix.startsWith("/api/")) mountedPrefixes.push(prefix.replace(/\/+$/, ""));
+		}
+	}
+
+	const tableNames = new Set<string>();
+	for (const file of files) {
+		if (!file.path.startsWith("migrations/") || !file.path.endsWith(".sql")) continue;
+		for (const m of file.content.matchAll(/CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/gi)) {
+			const name = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim().toLowerCase();
+			if (name && !RESERVED_TABLE_NAMES.includes(name as never)) tableNames.add(name);
+		}
+	}
+
+	// If explicit backend routes are declared, verify static frontend /api/... calls target an existing route or table.
+	if (declaredRoutes.length > 0 || mountedPrefixes.length > 0) {
+		for (const file of files) {
+			if (
+				!isSourceFilePath(file.path) ||
+				file.path === "src/worker.ts" ||
+				file.path === "src/index.ts" ||
+				file.path.startsWith("src/server/") ||
+				file.path === "src/lib/api.ts"
+			) {
+				continue;
+			}
+			for (const match of file.content.matchAll(FRONTEND_API_CALL_RE)) {
+				const rawPath = match[1].replace(/\/+$/, "") || "/";
+				if (BUILTIN_API_EXACT.has(rawPath) || rawPath === "/api/files" || rawPath.startsWith("/api/files/")) continue;
+				if (rawPath.startsWith("/api/realtime/")) continue;
+				if (declaredRoutes.some((pattern) => routePatternMatches(pattern, rawPath))) continue;
+				if (mountedPrefixes.some((prefix) => rawPath === prefix || rawPath.startsWith(`${prefix}/`))) continue;
+				const seg = rawPath.slice("/api/".length).split("/")[0]?.toLowerCase() ?? "";
+				if (seg && tableNames.has(seg)) continue;
+				errors.push(
+					`${file.path}: calls "${rawPath}" which does not match any backend route declared in src/worker.ts or src/server/*.ts. Align the endpoint path or add the route in src/server/routes.ts.`,
+				);
+			}
+		}
+	}
+
+	return errors;
+}

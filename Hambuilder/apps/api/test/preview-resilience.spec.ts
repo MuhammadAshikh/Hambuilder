@@ -91,4 +91,19 @@ INSERT INTO ledger_journals (id, status) VALUES ('j1', 'posted');
 		expect(statements[2]).toContain("END");
 		expect(statements[3]).toContain("INSERT INTO ledger_journals");
 	});
+
+	it("wires workerEntry and in-browser D1/Hono worker bridge when src/worker.ts and hono are present", () => {
+		const html = buildMultiFilePreviewHtml({
+			"package.json": JSON.stringify({
+				dependencies: { react: "19.3.1", "react-dom": "19.3.1", hono: "4.13.23" },
+			}),
+			"src/App.tsx": "export default function App() { return <div>Wallet</div>; }",
+			"src/worker.ts": 'import { Hono } from "hono"; const app = new Hono(); export default app;',
+		});
+		expect(html).not.toBeNull();
+		expect(html).toContain('"workerEntry":"src/worker.ts"');
+		expect(html).toContain("__hbWorkerFetch");
+		expect(html).toContain("__hbHostCall");
+		expect(html).toContain("hambuilder-preview-d1");
+	});
 });

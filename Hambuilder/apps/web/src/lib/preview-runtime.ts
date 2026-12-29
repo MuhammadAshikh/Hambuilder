@@ -17,6 +17,8 @@ export type PreviewRuntimeConfig = {
 	entries: string[];
 	// Path of a component module to render into #root when the project has no main entry.
 	mountApp: string | null;
+	// Optional Hono Worker entry (src/worker.ts) executed in-browser against the local D1/R2 bridge.
+	workerEntry?: string | null;
 };
 
 export function previewRuntime(config: PreviewRuntimeConfig) {
@@ -24,6 +26,14 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 		Babel?: { transform: (code: string, options: unknown) => { code: string } };
 		__hbShowError?: (message: string) => void;
 		__hbStyle?: (path: string) => void;
+		__hbHostCall?: (type: string, payload?: unknown) => Promise<any>;
+		__hbWorkerFetch?: (
+			method: string,
+			pathname: string,
+			search: string,
+			headers: Record<string, string>,
+			body: string | null,
+		) => Promise<Response | null>;
 	};
 	const showError = (message: string) => {
 		if (win.__hbShowError) win.__hbShowError(message);
@@ -305,12 +315,132 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 		return;
 	}
 
+	let workerReadyEntry: string | null = null;
+	if (config.workerEntry) {
+		try {
+			const workerQueue = [config.workerEntry];
+			while (workerQueue.length > 0) {
+				const path = workerQueue.shift()!;
+				if (compiled.has(path)) continue;
+				compiled.add(path);
+				const pending: string[] = [];
+				const code = SCRIPT_RE.test(path) ? compileScript(path, pending) : compileAsset(path);
+				imports[LOCAL_PREFIX + path] = blobUrl(`${code}\n//# sourceURL=${path}`);
+				workerQueue.push(...pending);
+			}
+			workerReadyEntry = config.workerEntry;
+		} catch (workerCompileError) {
+			console.warn("Preview backend worker compile skipped; falling back to preview CRUD bridge:", workerCompileError);
+		}
+	}
+
 	const importMap = document.createElement("script");
 	importMap.type = "importmap";
 	importMap.textContent = JSON.stringify({ imports });
 	document.head.appendChild(importMap);
 
-	let boot = config.entries.map((entry) => `await import(${JSON.stringify(LOCAL_PREFIX + entry)});`).join("\n");
+	let boot = "";
+	if (workerReadyEntry) {
+		boot += `
+let __hbWorkerPromise = null;
+function __hbLoadWorker() {
+  if (__hbWorkerPromise) return __hbWorkerPromise;
+  __hbWorkerPromise = (async () => {
+    const mod = await import(${JSON.stringify(LOCAL_PREFIX + workerReadyEntry)});
+    const workerApp = mod.default;
+    if (!workerApp || typeof workerApp.fetch !== "function") return null;
+    const hostCall = window.__hbHostCall;
+    const makeStmt = (sql, params) => ({
+      sql,
+      params,
+      bind: (...args) => makeStmt(sql, args),
+      first: async (colName) => {
+        const row = await hostCall("hambuilder-preview-d1", { op: "first", sql, params });
+        if (!row || typeof row !== "object") return null;
+        return colName ? (row[colName] ?? null) : row;
+      },
+      all: () => hostCall("hambuilder-preview-d1", { op: "all", sql, params }),
+      run: () => hostCall("hambuilder-preview-d1", { op: "run", sql, params }),
+      raw: () => hostCall("hambuilder-preview-d1", { op: "raw", sql, params }),
+    });
+    const DB = {
+      prepare: (sql) => makeStmt(sql, []),
+      batch: (stmts) => hostCall("hambuilder-preview-d1", {
+        op: "batch",
+        items: (stmts || []).map((s) => ({ sql: s.sql, params: s.params || [], mode: "all" })),
+      }),
+      exec: (sql) => hostCall("hambuilder-preview-d1", { op: "exec", sql }),
+    };
+    const STORAGE = {
+      get: async (key) => {
+        const obj = await hostCall("hambuilder-preview-storage", { op: "get", key });
+        if (!obj) return null;
+        const u8 = Uint8Array.from(atob(obj.base64), (c) => c.charCodeAt(0));
+        return {
+          key: obj.key,
+          size: u8.byteLength,
+          httpMetadata: obj.contentType ? { contentType: obj.contentType } : {},
+          body: new Blob([u8], { type: obj.contentType || "application/octet-stream" }).stream(),
+          arrayBuffer: async () => u8.buffer,
+          text: async () => new TextDecoder().decode(u8),
+          json: async () => JSON.parse(new TextDecoder().decode(u8)),
+        };
+      },
+      put: async (key, value, opts) => {
+        let u8;
+        if (value instanceof Uint8Array) u8 = value;
+        else if (value instanceof ArrayBuffer) u8 = new Uint8Array(value);
+        else if (typeof value === "string") u8 = new TextEncoder().encode(value);
+        else u8 = new Uint8Array(await new Response(value).arrayBuffer());
+        let bin = "";
+        for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+        return hostCall("hambuilder-preview-storage", {
+          op: "put",
+          key,
+          base64: btoa(bin),
+          contentType: opts?.httpMetadata?.contentType,
+        });
+      },
+      delete: (key) => hostCall("hambuilder-preview-storage", { op: "delete", key }),
+      list: (opts) => hostCall("hambuilder-preview-storage", { op: "list", prefix: opts?.prefix || "" }),
+    };
+    return async (method, pathname, search, rawHeaders, body) => {
+      const envState = await hostCall("hambuilder-preview-env", {});
+      const previewEnv = { ...(envState?.secrets || {}), DB, STORAGE, APP_ENV: "preview" };
+      const reqHeaders = new Headers(rawHeaders || {});
+      if (envState?.sessionToken && !reqHeaders.has("cookie")) {
+        reqHeaders.set("cookie", "session=" + envState.sessionToken);
+      }
+      const reqInit = { method, headers: reqHeaders };
+      if (method !== "GET" && method !== "HEAD" && body !== null && body !== undefined) {
+        reqInit.body = body;
+      }
+      const req = new Request("https://preview.local" + pathname + (search || ""), reqInit);
+      const res = await workerApp.fetch(req, previewEnv);
+      if (res.status === 404) {
+        const clone = res.clone();
+        const text = await clone.text().catch(() => "");
+        const ct = clone.headers.get("content-type") || "";
+        if (!ct.includes("application/json") && text.trim() === "404 Not Found") {
+          return null;
+        }
+      }
+      return res;
+    };
+  })().catch((err) => {
+    console.warn("Preview backend worker failed to load:", err);
+    return null;
+  });
+  return __hbWorkerPromise;
+}
+window.__hbWorkerFetch = async (method, pathname, search, headers, body) => {
+  const handler = await __hbLoadWorker();
+  if (!handler) return null;
+  return handler(method, pathname, search, headers, body);
+};
+`;
+	}
+	boot += config.entries.map((entry) => `await import(${JSON.stringify(LOCAL_PREFIX + entry)});`).join("\n");
 	if (config.mountApp) {
 		boot += `
 const mod = await import(${JSON.stringify(LOCAL_PREFIX + config.mountApp)});

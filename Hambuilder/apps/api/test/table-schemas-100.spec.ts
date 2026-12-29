@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findSqlMigrationProblems } from "../src/ai/code-validation";
+import { findBackendIntegrationProblems, findSqlMigrationProblems } from "../src/ai/code-validation";
 import { type RequirementsRecord, validateArchitecturePlanConsistency } from "../src/ai/planner";
 
 type TableFixture = {
@@ -781,5 +781,55 @@ describe("100-table architecture reconciliation and D1/SQLite migration validati
 				BASE_REQUIREMENTS,
 			),
 		).toThrow(/Conflicting authorization rules defined for POST \/api\/transfers/);
+	});
+
+	it("catches orphaned backend route modules, orphaned src/index.ts, and unmatched frontend /api/* endpoints", () => {
+		const brokenFiles = [
+			{
+				path: "src/worker.ts",
+				content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);',
+			},
+			{
+				path: "src/server/routes.ts",
+				content: 'export function registerAppRoutes(app: any) { app.get("/api/items", () => {}); }',
+			},
+			{
+				path: "src/server/g0_wallet.ts",
+				content: 'export function registerWalletRoutes(app: any) { app.get("/api/wallet", () => {}); }',
+			},
+			{
+				path: "src/index.ts",
+				content: 'import { Hono } from "hono"; const app = new Hono(); app.get("/api/legacy", () => {});',
+			},
+			{
+				path: "src/pages/App.tsx",
+				content: 'const a = call("/api/wallet"); const b = call("/api/security/state");',
+			},
+		];
+		const errors = findBackendIntegrationProblems(brokenFiles);
+		expect(errors.some((e) => e.includes('backend route module "src/server/g0_wallet.ts"'))).toBe(true);
+		expect(errors.some((e) => e.includes("src/index.ts registers /api/* routes"))).toBe(true);
+		expect(errors.some((e) => e.includes('calls "/api/security/state"'))).toBe(true);
+		expect(errors.some((e) => e.includes('calls "/api/wallet"'))).toBe(false);
+
+		const fixedFiles = [
+			{
+				path: "src/worker.ts",
+				content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);',
+			},
+			{
+				path: "src/server/routes.ts",
+				content: 'import { registerWalletRoutes } from "./g0_wallet"; export function registerAppRoutes(app: any) { registerWalletRoutes(app); }',
+			},
+			{
+				path: "src/server/g0_wallet.ts",
+				content: 'export function registerWalletRoutes(app: any) { app.get("/api/wallet", () => {}); app.get("/api/security/roles", () => {}); }',
+			},
+			{
+				path: "src/pages/App.tsx",
+				content: 'const a = call("/api/wallet"); const b = call("/api/security/roles");',
+			},
+		];
+		expect(findBackendIntegrationProblems(fixedFiles)).toEqual([]);
 	});
 });

@@ -1,7 +1,20 @@
 // Preview database operations. Every preview table, row, SQL run, migration and backup is served from the
 // browser's own database (see local-db/). The server is only asked to plan and write answers for questions.
 import type { DatabaseBackup, ProjectDatabase, ProjectDatabaseTable } from "@hambuilder/shared-types";
-import { prepareMigrations, applyPreparedMigrations, listTables, readRow, readTable, insertRow, updateRow, deleteRow, runSql, runReadOnlySelect } from "./local-db/operations";
+import { splitSqlStatements, toSqlValue, type TableRowsOptions } from "@hambuilder/sql-tools";
+import {
+	prepareMigrations,
+	applyPreparedMigrations,
+	listTables,
+	queryRows,
+	readRow,
+	readTable,
+	insertRow,
+	updateRow,
+	deleteRow,
+	runSql,
+	runReadOnlySelect,
+} from "./local-db/operations";
 import { localDatabase } from "./local-db/engine";
 import { LocalApiError } from "./local-db/errors";
 import { listKeys, readValue, writeValue, deleteValue } from "./local-db/store";
@@ -11,11 +24,12 @@ import {
 	listVirtualFiles,
 	listVirtualSecrets,
 	readVirtualFile,
+	readVirtualSecretsMap,
 	saveVirtualFile,
 	saveVirtualSecret,
 	virtualUploadError,
 } from "./local-db/cloud";
-import type { TableRowsOptions } from "@hambuilder/sql-tools";
+import type { Database } from "sql.js";
 
 const BACKUP_LIMIT = 20;
 const LOCAL_BACKUP_PREFIX = "local:";
@@ -172,5 +186,141 @@ export async function restorePreviewBackup(projectId: string, backupKey: string)
 	if (!record) throw new LocalApiError(404, "That backup no longer exists in this browser.");
 	const database = await localDatabase(projectId);
 	await database.replace(record.bytes);
+}
+
+export type PreviewD1Mode = "first" | "all" | "run" | "raw";
+
+function isSqlWriteQuery(sql: string): boolean {
+	const cleaned = sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+	if (/^(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX)\b/i.test(cleaned)) return true;
+	return /^(WITH)\b[\s\S]*\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(cleaned);
+}
+
+function execD1Statement(db: Database, sql: string, params: unknown[], mode: PreviewD1Mode) {
+	const stmt = db.prepare(sql);
+	try {
+		stmt.bind(params.map(toSqlValue) as never);
+		if (mode === "raw") {
+			const rows: unknown[][] = [];
+			while (stmt.step()) rows.push(stmt.get());
+			return rows;
+		}
+		const rows: Record<string, unknown>[] = [];
+		while (stmt.step()) rows.push(stmt.getAsObject());
+		if (mode === "first") {
+			return rows[0] ?? null;
+		}
+		const changes = db.getRowsModified();
+		const [lastRow] = queryRows(db, "SELECT last_insert_rowid() AS id");
+		return {
+			results: rows,
+			success: true,
+			meta: {
+				duration: 0,
+				changes,
+				last_row_id: Number(lastRow?.id ?? 0),
+				rows_read: rows.length,
+				rows_written: changes,
+			},
+		};
+	} finally {
+		stmt.free();
+	}
+}
+
+export async function runPreviewD1Statement(
+	projectId: string,
+	sql: string,
+	params: unknown[],
+	mode: PreviewD1Mode,
+): Promise<{ result: unknown; isWrite: boolean }> {
+	const database = await localDatabase(projectId);
+	const write = isSqlWriteQuery(sql);
+	const result = await database.run((db) => execD1Statement(db, sql, params, mode), { write });
+	return { result, isWrite: write };
+}
+
+export async function runPreviewD1Batch(
+	projectId: string,
+	items: { sql: string; params: unknown[]; mode: PreviewD1Mode }[],
+): Promise<{ results: unknown[]; isWrite: boolean }> {
+	const database = await localDatabase(projectId);
+	const isWrite = items.some((item) => isSqlWriteQuery(item.sql));
+	const results = await database.run(
+		(db) => {
+			db.exec("BEGIN");
+			try {
+				const out = items.map((item) => execD1Statement(db, item.sql, item.params, item.mode));
+				db.exec("COMMIT");
+				return out;
+			} catch (error) {
+				try {
+					db.exec("ROLLBACK");
+				} catch {
+					// Preserve original error
+				}
+				throw error;
+			}
+		},
+		{ write: isWrite },
+	);
+	return { results, isWrite };
+}
+
+export async function runPreviewD1Exec(projectId: string, sql: string): Promise<{ count: number; duration: number }> {
+	const database = await localDatabase(projectId);
+	const statements = splitSqlStatements(sql);
+	await database.run(
+		(db) => {
+			for (const statement of statements) db.exec(statement);
+		},
+		{ write: true },
+	);
+	return { count: statements.length, duration: 0 };
+}
+
+export async function readPreviewSecretsForWorker(projectId: string): Promise<Record<string, string>> {
+	return readVirtualSecretsMap(projectId);
+}
+
+type R2PreviewObject = { bytes: Uint8Array; contentType?: string; key: string; uploaded: string };
+
+export async function putPreviewR2Object(
+	projectId: string,
+	key: string,
+	bytes: Uint8Array,
+	contentType?: string,
+): Promise<{ key: string; size: number }> {
+	const record: R2PreviewObject = {
+		key,
+		bytes,
+		contentType,
+		uploaded: new Date().toISOString(),
+	};
+	await writeValue("files", `r2:${projectId}/${key}`, record);
+	return { key, size: bytes.byteLength };
+}
+
+export async function getPreviewR2Object(
+	projectId: string,
+	key: string,
+): Promise<{ key: string; bytes: Uint8Array; contentType?: string } | null> {
+	const record = await readValue<R2PreviewObject>("files", `r2:${projectId}/${key}`);
+	return record ? { key: record.key, bytes: record.bytes, contentType: record.contentType } : null;
+}
+
+export async function deletePreviewR2Object(projectId: string, key: string): Promise<void> {
+	await deleteValue("files", `r2:${projectId}/${key}`);
+}
+
+export async function listPreviewR2Objects(
+	projectId: string,
+	prefix = "",
+): Promise<{ key: string; size: number; uploaded: string }[]> {
+	const keys = await listKeys("files", `r2:${projectId}/${prefix}`);
+	const records = await Promise.all(keys.map((k) => readValue<R2PreviewObject>("files", k)));
+	return records
+		.filter((r): r is R2PreviewObject => Boolean(r))
+		.map((r) => ({ key: r.key, size: r.bytes.byteLength, uploaded: r.uploaded }));
 }
 

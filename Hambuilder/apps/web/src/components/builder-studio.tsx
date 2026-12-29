@@ -78,11 +78,20 @@ import { VirtualStoragePanel } from "./virtual-storage-panel";
 import { requiredSecretNames, usesAuthRoutes } from "../lib/cloud-requirements";
 import {
 	deletePreviewSecret,
+	deletePreviewR2Object,
+	getPreviewR2Object,
 	insertPreviewRow,
 	listPreviewFiles,
+	listPreviewR2Objects,
+	putPreviewR2Object,
+	readPreviewSecretsForWorker,
+	runPreviewD1Batch,
+	runPreviewD1Exec,
+	runPreviewD1Statement,
 	runPreviewQuestion,
 	listPreviewSecrets,
 	savePreviewSecret,
+	type PreviewD1Mode,
 } from "../lib/preview-database";
 import { answerPreviewFilesRequest } from "../lib/preview-files";
 import { getProjectEnvironments } from "../lib/api";
@@ -1561,13 +1570,148 @@ export function BuilderStudio({
 	useEffect(() => {
 		async function handlePreviewApiRequest(event: MessageEvent) {
 			const frame = previewFrameRef.current;
-			const data = event.data as PreviewApiRequest | null;
-			if (!frame || event.source !== frame.contentWindow || data?.type !== "hambuilder-preview-api") return;
+			const data = event.data as
+				| PreviewApiRequest
+				| {
+						type?: string;
+						id?: number;
+						payload?: Record<string, unknown>;
+				  }
+				| null;
+			if (!frame || event.source !== frame.contentWindow || !data) return;
+
+			if (data.type === "hambuilder-preview-d1" && typeof data.id === "number") {
+				const payload = ("payload" in data ? data.payload : undefined) ?? {};
+				const replyD1 = (result: unknown, error?: string) =>
+					frame.contentWindow?.postMessage(
+						{ type: "hambuilder-preview-d1-result", id: data.id, result, error },
+						"*",
+					);
+				try {
+					await ensurePreviewDatabaseReady(projectId);
+					const op = String(payload.op ?? "");
+					if (op === "batch") {
+						const rawItems = Array.isArray(payload.items) ? payload.items : [];
+						const items = rawItems.map((it) => {
+							const item = it as { sql?: unknown; params?: unknown; mode?: unknown };
+							return {
+								sql: String(item.sql ?? ""),
+								params: Array.isArray(item.params) ? item.params : [],
+								mode: (item.mode as PreviewD1Mode) || "all",
+							};
+						});
+						const { results, isWrite } = await runPreviewD1Batch(projectId, items);
+						if (isWrite) {
+							void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+							void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
+						}
+						replyD1(results);
+					} else if (op === "exec") {
+						const res = await runPreviewD1Exec(projectId, String(payload.sql ?? ""));
+						void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+						void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
+						replyD1(res);
+					} else {
+						const mode = (op as PreviewD1Mode) || "all";
+						const { result, isWrite } = await runPreviewD1Statement(
+							projectId,
+							String(payload.sql ?? ""),
+							Array.isArray(payload.params) ? payload.params : [],
+							mode,
+						);
+						if (isWrite) {
+							void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+							void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
+						}
+						replyD1(result);
+					}
+				} catch (error) {
+					replyD1(null, error instanceof Error ? error.message : "Preview D1 query failed.");
+				}
+				return;
+			}
+
+			if (data.type === "hambuilder-preview-storage" && typeof data.id === "number") {
+				const payload = ("payload" in data ? data.payload : undefined) ?? {};
+				const replyStorage = (result: unknown, error?: string) =>
+					frame.contentWindow?.postMessage(
+						{ type: "hambuilder-preview-storage-result", id: data.id, result, error },
+						"*",
+					);
+				try {
+					const op = String(payload.op ?? "");
+					const key = String(payload.key ?? "");
+					if (op === "get") {
+						const obj = await getPreviewR2Object(projectId, key);
+						if (!obj) {
+							replyStorage(null);
+						} else {
+							let bin = "";
+							for (let i = 0; i < obj.bytes.length; i += 0x8000) {
+								bin += String.fromCharCode(...obj.bytes.subarray(i, i + 0x8000));
+							}
+							replyStorage({ key: obj.key, contentType: obj.contentType, base64: btoa(bin) });
+						}
+					} else if (op === "put") {
+						const raw = atob(String(payload.base64 ?? ""));
+						const u8 = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+						const res = await putPreviewR2Object(
+							projectId,
+							key,
+							u8,
+							typeof payload.contentType === "string" ? payload.contentType : undefined,
+						);
+						replyStorage(res);
+					} else if (op === "delete") {
+						await deletePreviewR2Object(projectId, key);
+						replyStorage({ ok: true });
+					} else if (op === "list") {
+						const objects = await listPreviewR2Objects(projectId, String(payload.prefix ?? ""));
+						replyStorage({ objects, truncated: false });
+					} else {
+						replyStorage(null);
+					}
+				} catch (error) {
+					replyStorage(null, error instanceof Error ? error.message : "Preview storage operation failed.");
+				}
+				return;
+			}
+
+			if (data.type === "hambuilder-preview-env" && typeof data.id === "number") {
+				try {
+					const secrets = await readPreviewSecretsForWorker(projectId);
+					frame.contentWindow?.postMessage(
+						{
+							type: "hambuilder-preview-env-result",
+							id: data.id,
+							result: { secrets, sessionToken: previewAuthTokens.get(projectId) ?? null },
+						},
+						"*",
+					);
+				} catch {
+					frame.contentWindow?.postMessage(
+						{
+							type: "hambuilder-preview-env-result",
+							id: data.id,
+							result: { secrets: {}, sessionToken: previewAuthTokens.get(projectId) ?? null },
+						},
+						"*",
+					);
+				}
+				return;
+			}
+
+			if (data.type !== "hambuilder-preview-api") return;
+			const reqData = data as PreviewApiRequest;
 
 			const reply = (status: number, body: unknown) =>
-				frame.contentWindow?.postMessage({ type: "hambuilder-preview-api-result", id: data.id, status, body }, "*");
+				frame.contentWindow?.postMessage({ type: "hambuilder-preview-api-result", id: reqData.id, status, body }, "*");
 			try {
-				const result = await answerPreviewApiRequest(projectId, data.method, data.pathname, data.search, data.body);
+				const result = await answerPreviewApiRequest(projectId, reqData.method, reqData.pathname, reqData.search, reqData.body);
+				if (reqData.method !== "GET") {
+					void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+					void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
+				}
 				reply(result.status, result.body);
 			} catch (error) {
 				reply(400, { error: error instanceof Error ? error.message : "Preview database request failed." });
@@ -1575,7 +1719,7 @@ export function BuilderStudio({
 		}
 		window.addEventListener("message", handlePreviewApiRequest);
 		return () => window.removeEventListener("message", handlePreviewApiRequest);
-	}, [projectId]);
+	}, [projectId, queryClient]);
 
 	async function attachImages(files: File[]) {
 		setImageNotice("");

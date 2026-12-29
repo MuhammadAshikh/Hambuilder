@@ -6,6 +6,7 @@ import {
 	type GenerationStage,
 	type ProjectVersion,
 	type StackSelection,
+	isSourceFilePath,
 	sanitizeUserFacingText,
 } from "@hambuilder/shared-types";
 import {
@@ -53,7 +54,13 @@ import {
 	toGenerationRunSummary,
 	updateGenerationRunState,
 } from "./checkpoint-store";
-import { declaredPackageNames, findImportProblems, findSqlMigrationProblems, findSyntaxErrors } from "./code-validation";
+import {
+	declaredPackageNames,
+	findBackendIntegrationProblems,
+	findImportProblems,
+	findSqlMigrationProblems,
+	findSyntaxErrors,
+} from "./code-validation";
 import {
 	classifyFailure,
 	findUnrenderedComponents,
@@ -1556,7 +1563,21 @@ async function finalizeAndCommit(
 		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
 		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, filesByPath));
 		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
-		return { syntaxErrors, placeholderErrs, importErrs, unrendered };
+		const projectMap = new Map<string, string>();
+		const existingToLoad = input.existingPaths.filter(
+			(p) => !safeDeletePaths.includes(p) && !filesByPath.has(p) && (p.endsWith(".sql") || isSourceFilePath(p)),
+		);
+		await Promise.all(
+			existingToLoad.map(async (p) => {
+				const content = await input.readExisting(p);
+				if (content !== null) projectMap.set(p, content);
+			}),
+		);
+		for (const f of files) projectMap.set(f.path, f.content);
+		const backendErrors = findBackendIntegrationProblems(
+			Array.from(projectMap, ([path, content]) => ({ path, content })),
+		);
+		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors };
 	};
 
 	let check = await findAllIntegrationProblems(workingFiles);
@@ -1567,11 +1588,16 @@ async function finalizeAndCommit(
 		(check.syntaxErrors.length > 0 ||
 			check.placeholderErrs.length > 0 ||
 			check.importErrs.length > 0 ||
-			check.unrendered.length > 0)
+			check.unrendered.length > 0 ||
+			check.backendErrors.length > 0)
 	) {
 		input.setActivePhaseKey?.("repairing_errors");
 		const totalInitialIssues =
-			check.syntaxErrors.length + check.placeholderErrs.length + check.importErrs.length + check.unrendered.length;
+			check.syntaxErrors.length +
+			check.placeholderErrs.length +
+			check.importErrs.length +
+			check.unrendered.length +
+			check.backendErrors.length;
 		await emitStage("repairing_errors", {
 			waitingOnModel: true,
 			activeFiles: [],
@@ -1737,6 +1763,71 @@ async function finalizeAndCommit(
 							content: updated.content,
 						});
 					}
+				}
+				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+			}
+
+			// 4. Wire orphaned server route modules into src/server/routes.ts and align unmatched frontend /api/* paths.
+			const remainingBackend = (await findAllIntegrationProblems(workingFiles)).backendErrors;
+			if (remainingBackend.length > 0) {
+				const backendTargets = [...new Set(remainingBackend.map((msg) => msg.split(":")[0]).filter(Boolean))];
+				for (let idx = 0; idx < backendTargets.length; idx++) {
+					const path = backendTargets[idx];
+					if (input.protectedPaths.includes(path)) continue;
+					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
+					const currentContent =
+						workingFiles.find((f) => f.path === path)?.content ?? (await input.readExisting(path));
+					if (currentContent === null) continue;
+					await emitStage("repairing_errors", {
+						waitingOnModel: true,
+						currentItem: path,
+						activeFiles: [path],
+						completedSteps: idx,
+						totalSteps: backendTargets.length,
+						stepUnit: "files",
+						requestLabel: `Wiring backend routes and endpoint contracts in ${path}`,
+					});
+					emitActivity({ kind: "repair", path, message: `Wiring routes and API endpoints in ${path}` });
+					await input.renewIfNeeded?.();
+					await assertCumulativeAiBudgets(db, {
+						organizationId: run.organizationId,
+						projectId: run.projectId,
+						runId: run.id,
+						runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
+					});
+					await updateGenerationRunState(db, {
+						projectId: run.projectId,
+						runId: run.id,
+						fencingToken,
+						repairCountDelta: 1,
+					});
+					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
+					const planned = fullPlan.files.find((p) => p.path === path) ?? {
+						path,
+						action: "edit" as const,
+						purpose: "Wire backend routes and align API endpoint paths",
+						interface: "",
+					};
+					const fixedContent = await writeFile(
+						input.apiKey,
+						input.genInput,
+						fullPlan,
+						planned,
+						currentContent,
+						controller.signal,
+						remainingBackend.filter((m) => m.startsWith(`${path}:`)).join("\n"),
+					);
+					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
+					await saveFileCheckpoint(db, bucket, {
+						orgId: run.organizationId,
+						projectId: run.projectId,
+						runId: run.id,
+						fencingToken,
+						path,
+						wave: 9,
+						action: existingSet.has(path) ? "edit" : "create",
+						content: fixedContent,
+					});
 				}
 				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
 			}

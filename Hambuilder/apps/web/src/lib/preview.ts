@@ -225,12 +225,47 @@ const PREVIEW_BRIDGE_SCRIPT = `
   var nativeFetch = window.fetch.bind(window);
   var nextId = 0;
   var pending = {};
+  var pendingHost = {};
   window.addEventListener("message", function (event) {
     var data = event.data;
-    if (!data || data.type !== "hambuilder-preview-api-result" || !pending[data.id]) return;
-    pending[data.id](data);
-    delete pending[data.id];
+    if (!data) return;
+    if (data.type === "hambuilder-preview-api-result" && pending[data.id]) {
+      pending[data.id](data);
+      delete pending[data.id];
+      return;
+    }
+    if ((data.type === "hambuilder-preview-d1-result" || data.type === "hambuilder-preview-storage-result" || data.type === "hambuilder-preview-env-result") && pendingHost[data.id]) {
+      var cb = pendingHost[data.id];
+      delete pendingHost[data.id];
+      cb(data);
+    }
   });
+  window.__hbHostCall = function (type, payload) {
+    var id = ++nextId;
+    return new Promise(function (resolve, reject) {
+      pendingHost[id] = function (reply) {
+        if (reply.error) reject(new Error(reply.error));
+        else resolve(reply.result);
+      };
+      window.parent.postMessage({ type: type, id: id, payload: payload }, "*");
+    });
+  };
+  function headersToObject(rawHeaders, input) {
+    var out = {};
+    function merge(src) {
+      if (!src) return;
+      if (typeof Headers !== "undefined" && src instanceof Headers) {
+        src.forEach(function (v, k) { out[k.toLowerCase()] = v; });
+      } else if (Array.isArray(src)) {
+        src.forEach(function (pair) { if (pair && pair.length >= 2) out[String(pair[0]).toLowerCase()] = String(pair[1]); });
+      } else if (typeof src === "object") {
+        Object.keys(src).forEach(function (k) { out[k.toLowerCase()] = String(src[k]); });
+      }
+    }
+    if (input && typeof input === "object" && input.headers) merge(input.headers);
+    merge(rawHeaders);
+    return out;
+  }
   function bytesToBase64(buffer) {
     var bytes = new Uint8Array(buffer);
     var binary = "";
@@ -283,37 +318,57 @@ const PREVIEW_BRIDGE_SCRIPT = `
       return Promise.reject(error);
     }
     if (pathname.indexOf("/api/") !== 0) return nativeFetch.apply(window, arguments);
-    var id = ++nextId;
+    var headerObj = headersToObject(init && init.headers, input);
+    var isPlatformDirect =
+      pathname === "/api/health" ||
+      pathname === "/api/auth" ||
+      pathname.indexOf("/api/auth/") === 0 ||
+      pathname === "/api/files" ||
+      pathname.indexOf("/api/files/") === 0;
     return encodeBody(init && init.body, input).then(function (body) {
-      return new Promise(function (resolve) {
-        pending[id] = function (reply) {
-          if (reply.body && reply.body.__binary) {
-            var bytes = base64ToBytes(reply.body.base64);
-            resolve(new Response(bytes, {
+      function fallbackParent() {
+        var id = ++nextId;
+        return new Promise(function (resolve) {
+          pending[id] = function (reply) {
+            if (reply.body && reply.body.__binary) {
+              var bytes = base64ToBytes(reply.body.base64);
+              resolve(new Response(bytes, {
+                status: reply.status,
+                headers: {
+                  "Content-Type": reply.body.mimeType,
+                  "Content-Disposition": 'attachment; filename="' + reply.body.name + '"',
+                  "Cache-Control": "private, no-store",
+                  "X-Content-Type-Options": "nosniff"
+                }
+              }));
+              return;
+            }
+            resolve(new Response(JSON.stringify(reply.body), {
               status: reply.status,
-              headers: {
-                "Content-Type": reply.body.mimeType,
-                "Content-Disposition": 'attachment; filename="' + reply.body.name + '"',
-                "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff"
-              }
+              headers: { "Content-Type": "application/json" }
             }));
-            return;
-          }
-          resolve(new Response(JSON.stringify(reply.body), {
-            status: reply.status,
-            headers: { "Content-Type": "application/json" }
-          }));
-        };
-        window.parent.postMessage({
-          type: "hambuilder-preview-api",
-          id: id,
-          method: method,
-          pathname: pathname,
-          search: search,
-          body: body
-        }, "*");
-      });
+          };
+          window.parent.postMessage({
+            type: "hambuilder-preview-api",
+            id: id,
+            method: method,
+            pathname: pathname,
+            search: search,
+            body: body
+          }, "*");
+        });
+      }
+      if (!isPlatformDirect && typeof window.__hbWorkerFetch === "function") {
+        return window.__hbWorkerFetch(method, pathname, search, headerObj, body)
+          .then(function (workerResponse) {
+            if (workerResponse) return workerResponse;
+            return fallbackParent();
+          })
+          .catch(function () {
+            return fallbackParent();
+          });
+      }
+      return fallbackParent();
     });
   };
 })();`;
@@ -384,11 +439,18 @@ export function buildMultiFilePreviewHtml(files: Record<string, string>): string
 		throw error;
 	}
 
+	const workerEntry =
+		Object.prototype.hasOwnProperty.call(files, "src/worker.ts") &&
+		Object.prototype.hasOwnProperty.call(pinned, "hono")
+			? "src/worker.ts"
+			: null;
+
 	const config: PreviewRuntimeConfig = {
 		files,
 		pinned,
 		entries: entryIsValid && entry ? [entry] : [],
 		mountApp: entryIsValid ? null : appComponent,
+		workerEntry,
 	};
 	const hasTailwind = Object.values(files).some((content) => /\bclassName=|\bclass=/.test(content));
 	const styleLoader = `window.__hbLoadedStyles = {};

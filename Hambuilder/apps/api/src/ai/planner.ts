@@ -3184,14 +3184,21 @@ async function planBackendGroupOnce(
 			? Math.min(8, MAX_FILES_PER_PLAN_PHASE)
 			: Math.max(2, Math.min(4, Math.floor(26 / routeGroupCount)));
 
+	const isFullstackWorker =
+		ctx.mode !== "frontend" &&
+		(ctx.protectedPaths.includes("src/worker.ts") || ctx.existingPaths.includes("src/server/routes.ts"));
 	const roleRule =
 		group.kind === "migrations"
 			? `Plan 1-2 cohesive SQLite/D1 migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and realistic seed rows.`
 			: group.kind === "routes"
 				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, owner scoping, and D1 .bind() parameters.`
 				: group.kind === "entry"
-					? `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
-					: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only). Keep imports strictly acyclic.";
+					? isFullstackWorker
+						? `Plan ONLY ONE entry file: src/server/routes.ts exporting registerAppRoutes(app). Do NOT create src/index.ts (src/worker.ts already imports ./server/routes). Do NOT repeat any sub-router files listed in routeModules (import and mount every module from routeModules inside registerAppRoutes(app) via imports[]). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
+						: `Plan ONLY ONE entry file (src/server/routes.ts or src/index.ts for API-only). Do NOT repeat any sub-router files listed in routeModules (import them in imports[] instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
+					: isFullstackWorker
+						? "Plan ONLY backend files (new migrations/NNNN_*.sql and src/server/*). Do NOT create src/index.ts. Keep imports strictly acyclic."
+						: "Plan ONLY backend files (new migrations/NNNN_*.sql, src/server/*, or src/index.ts for API-only). Keep imports strictly acyclic.";
 
 	const system = [
 		"You are Hambuilder's backend architect.",

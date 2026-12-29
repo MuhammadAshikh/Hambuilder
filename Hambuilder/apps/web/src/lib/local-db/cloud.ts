@@ -43,6 +43,17 @@ export async function listVirtualSecrets(projectId: string): Promise<ProjectSecr
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** Reads preview virtual secret values solely for in-browser Worker preview bindings. */
+export async function readVirtualSecretsMap(projectId: string): Promise<Record<string, string>> {
+	const keys = await listKeys("secrets", `${projectId}/`);
+	const records = await Promise.all(keys.map(async (key) => ({ key, record: await readValue<SecretRecord>("secrets", key) })));
+	const out: Record<string, string> = {};
+	for (const { key, record } of records) {
+		if (record) out[key.slice(projectId.length + 1)] = record.value;
+	}
+	return out;
+}
+
 export async function saveVirtualSecret(projectId: string, name: string, value: string): Promise<ProjectSecret> {
 	const updatedAt = new Date().toISOString();
 	await writeValue("secrets", `${projectId}/${name}`, { value, updatedAt } satisfies SecretRecord);
