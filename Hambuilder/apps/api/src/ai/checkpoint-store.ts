@@ -42,6 +42,7 @@ export type PersistedGenerationRequest = {
 	prompt: string;
 	approvedPlan?: string;
 	images?: ImageInput[];
+	imagePreviews?: ImageInput[];
 	requestedTemplate: StarterTemplateId | "auto";
 };
 

@@ -1,10 +1,44 @@
-import { type BuildRecord, type BuildStep, sanitizeUserFacingText } from "@hambuilder/shared-types";
+import {
+	type BuildRecord,
+	type BuildStep,
+	MAX_BUILD_RECORD_IMAGES_BASE64_CHARS,
+	sanitizeUserFacingText,
+} from "@hambuilder/shared-types";
 import type { GenerationActivity } from "./file-generation";
 
 // Collects what one build did, so the Build tab can show each step and the final output later.
 const MAX_STEPS = 500;
 
-export function createBuildRecorder(prompt: string) {
+/**
+ * Selects bounded build-record images for persistence without overflowing D1 row limits.
+ * Prefers full attachments when small enough, falling back to compact client thumbnails.
+ */
+export function selectStoredBuildImages(
+	images?: BuildRecord["images"],
+	imagePreviews?: BuildRecord["images"],
+): BuildRecord["images"] | undefined {
+	const withinBudget = (candidates?: BuildRecord["images"]): BuildRecord["images"] | undefined => {
+		if (!candidates || candidates.length === 0) return undefined;
+		const kept: NonNullable<BuildRecord["images"]> = [];
+		let totalChars = 0;
+		for (const item of candidates.slice(0, 4)) {
+			if (!item.data || totalChars + item.data.length > MAX_BUILD_RECORD_IMAGES_BASE64_CHARS) continue;
+			kept.push({ mediaType: item.mediaType, data: item.data });
+			totalChars += item.data.length;
+		}
+		return kept.length > 0 ? kept : undefined;
+	};
+
+	if (images?.length) {
+		const totalFullChars = images.slice(0, 4).reduce((sum, img) => sum + img.data.length, 0);
+		if (totalFullChars <= MAX_BUILD_RECORD_IMAGES_BASE64_CHARS) {
+			return withinBudget(images);
+		}
+	}
+	return withinBudget(imagePreviews) ?? withinBudget(images);
+}
+
+export function createBuildRecorder(prompt: string, images?: BuildRecord["images"]) {
 	const steps: BuildStep[] = [];
 
 	function push(step: BuildStep) {
@@ -22,7 +56,12 @@ export function createBuildRecorder(prompt: string) {
 		finish(summary: string, deletedPaths: string[]): BuildRecord {
 			for (const path of deletedPaths) push({ action: "deleted", path });
 			// The prompt is stored whole: it was validated against the prompt limit before the build started.
-			return { prompt, summary: sanitizeUserFacingText(summary).slice(0, 4000), steps };
+			return {
+				prompt,
+				summary: sanitizeUserFacingText(summary).slice(0, 4000),
+				steps,
+				...(images?.length ? { images } : {}),
+			};
 		},
 	};
 }

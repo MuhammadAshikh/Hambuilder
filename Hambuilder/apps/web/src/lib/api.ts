@@ -331,7 +331,9 @@ export async function generateProjectApp(
 	signal?: AbortSignal,
 	onActivity?: (activity: GenerationActivity) => void,
 	images?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[],
-	extra?: Pick<GenerationStreamCallbacks, "onRun" | "onStage">,
+	extra?: Pick<GenerationStreamCallbacks, "onRun" | "onStage"> & {
+		imagePreviews?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[];
+	},
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
 		method: "POST",
@@ -341,6 +343,7 @@ export async function generateProjectApp(
 			templateId,
 			...(plan ? { plan } : {}),
 			...(images?.length ? { images } : {}),
+			...(extra?.imagePreviews?.length ? { imagePreviews: extra.imagePreviews } : {}),
 		}),
 		signal,
 	});

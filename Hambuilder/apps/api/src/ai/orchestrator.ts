@@ -16,7 +16,12 @@ import {
 	type GenerationMode,
 	type ImageInput,
 } from "./anthropic";
-import { buildCompletedSummary, createBuildRecorder, revisionMessage } from "./build-record";
+import {
+	buildCompletedSummary,
+	createBuildRecorder,
+	revisionMessage,
+	selectStoredBuildImages,
+} from "./build-record";
 import {
 	acquireGenerationLock,
 	assertCumulativeAiBudgets,
@@ -172,6 +177,7 @@ export async function startOrchestratedGeneration(
 		approvedPlan?: string;
 		requestedTemplate: StarterTemplateId | "auto";
 		images?: ImageInput[];
+		imagePreviews?: ImageInput[];
 		phasedGenerationEnabled?: string;
 		lookupPackage?: MetadataLookup;
 		ipAddress?: string;
@@ -209,6 +215,7 @@ export async function startOrchestratedGeneration(
 		prompt: input.prompt,
 		approvedPlan: input.approvedPlan,
 		images: input.images,
+		imagePreviews: input.imagePreviews,
 		requestedTemplate: input.requestedTemplate,
 	};
 
@@ -406,7 +413,10 @@ async function executeGenerationRun(
 		? `${request.prompt}\n\nApproved plan (follow it closely):\n${request.approvedPlan}`
 		: request.prompt;
 	let stack = parsedConfig.stack ?? selectStackForPrompt(combinedPrompt, request.requestedTemplate);
-	const build = createBuildRecorder(request.prompt);
+	const build = createBuildRecorder(
+		request.prompt,
+		selectStoredBuildImages(request.images, request.imagePreviews),
+	);
 
 	const emitStage = async (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => {
 		const nowMs = Date.now();

@@ -245,6 +245,7 @@ export async function handleGenerateProject(
 			approvedPlan: body.plan,
 			requestedTemplate: body.templateId,
 			images: body.images,
+			imagePreviews: body.imagePreviews,
 			phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
 			lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
 			ipAddress: context.req.header("cf-connecting-ip"),

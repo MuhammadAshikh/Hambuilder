@@ -1,5 +1,6 @@
-import { type BuildStep, type ProjectVersion, sanitizeUserFacingText } from "@hambuilder/shared-types";
-import { ChevronDown, RotateCcw } from "lucide-react";
+import { type BuildRecord, type BuildStep, type ProjectVersion, sanitizeUserFacingText } from "@hambuilder/shared-types";
+import { ChevronDown, RotateCcw, X } from "lucide-react";
+import { useState } from "react";
 import type { GenerationActivity } from "../lib/api";
 
 const STEP_GROUPS: { action: BuildStep["action"]; label: string }[] = [
@@ -37,11 +38,68 @@ function formatWhen(iso: string) {
 	return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-function UserRequest(props: { prompt: string }) {
+export function UserRequest(props: {
+	prompt: string;
+	images?: BuildRecord["images"];
+	className?: string;
+}) {
+	const [expandedIndex, setExpandedIndex] = useState<number | null>(null);
+	const images = props.images ?? [];
+	const expandedImage = expandedIndex !== null ? images[expandedIndex] : undefined;
+
 	return (
-		<div className="mt-2 rounded-lg bg-zinc-800/70 px-3 py-2">
+		<div className={`rounded-lg bg-zinc-800/70 px-3 py-2 ${props.className ?? "mt-2"}`}>
 			<div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">You</div>
-			<p className="max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-5 text-zinc-100">{props.prompt}</p>
+			{images.length > 0 && (
+				<div className="mb-2 flex flex-wrap gap-2">
+					{images.map((image, index) => (
+						<button
+							key={index}
+							type="button"
+							aria-label={`View attached image ${index + 1}`}
+							onClick={() => setExpandedIndex(index)}
+							className="overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950/60 transition hover:border-indigo-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+						>
+							<img
+								src={`data:${image.mediaType};base64,${image.data}`}
+								alt={`Attached screenshot ${index + 1}`}
+								className="max-h-36 w-auto max-w-full object-contain"
+							/>
+						</button>
+					))}
+				</div>
+			)}
+			{props.prompt && (
+				<p className="max-h-40 overflow-y-auto whitespace-pre-wrap text-xs leading-5 text-zinc-100">{props.prompt}</p>
+			)}
+			{expandedImage && (
+				<div
+					role="dialog"
+					aria-modal="true"
+					aria-label="Attached image preview"
+					onClick={() => setExpandedIndex(null)}
+					className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/80 p-4 backdrop-blur-sm"
+				>
+					<div
+						onClick={(event) => event.stopPropagation()}
+						className="relative max-h-[90vh] max-w-4xl rounded-xl border border-zinc-700 bg-zinc-900 p-3 shadow-2xl"
+					>
+						<button
+							type="button"
+							aria-label="Close image preview"
+							onClick={() => setExpandedIndex(null)}
+							className="absolute right-2 top-2 inline-flex size-7 items-center justify-center rounded-full border border-zinc-700 bg-zinc-950 text-zinc-200 hover:bg-zinc-800"
+						>
+							<X size={14} aria-hidden="true" />
+						</button>
+						<img
+							src={`data:${expandedImage.mediaType};base64,${expandedImage.data}`}
+							alt="Attached screenshot preview"
+							className="max-h-[82vh] w-auto max-w-full rounded-lg object-contain"
+						/>
+					</div>
+				</div>
+			)}
 		</div>
 	);
 }
@@ -75,11 +133,11 @@ export function BuildSteps(props: { steps: BuildStep[] }) {
 	);
 }
 
-export function LiveBuild(props: { prompt: string; steps: BuildStep[] }) {
+export function LiveBuild(props: { prompt: string; images?: BuildRecord["images"]; steps: BuildStep[] }) {
 	return (
 		<section className="rounded-xl border border-indigo-500/40 bg-indigo-950/20 p-3">
 			<div className="text-[10px] font-semibold uppercase tracking-wider text-green-700">Building now</div>
-			<UserRequest prompt={props.prompt} />
+			<UserRequest prompt={props.prompt} images={props.images} />
 			<div className="mt-2">
 				<BuildSteps steps={props.steps} />
 			</div>
@@ -133,7 +191,7 @@ export function BuildHistory(props: {
 
 						{build ? (
 							<>
-								<UserRequest prompt={build.prompt} />
+								<UserRequest prompt={build.prompt} images={build.images} />
 								<div className="mt-2">
 									<BuildSteps steps={build.steps} />
 								</div>

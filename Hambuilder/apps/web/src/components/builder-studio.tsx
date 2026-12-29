@@ -29,7 +29,7 @@ import {
 	type ProjectDatabaseAskResult,
 	type ProjectResponse,
 } from "@hambuilder/shared-types";
-import { BuildHistory } from "./build-history";
+import { BuildHistory, UserRequest } from "./build-history";
 import {
 	LIVE_BUILD_STAGES,
 	LiveBuildPanel,
@@ -121,7 +121,48 @@ type ChatImage = {
 	mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 	data: string;
 	previewUrl: string;
+	previewMediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+	previewData: string;
 };
+
+const MAX_INLINE_PREVIEW_BASE64_CHARS = 90_000;
+const MAX_PREVIEW_EDGE_PX = 640;
+
+async function createCompactImagePreview(
+	file: File,
+	fallback: { mediaType: ChatImage["mediaType"]; data: string },
+): Promise<{ mediaType: ChatImage["mediaType"]; data: string }> {
+	if (fallback.data.length <= MAX_INLINE_PREVIEW_BASE64_CHARS || typeof document === "undefined") {
+		return fallback;
+	}
+	const objectUrl = URL.createObjectURL(file);
+	try {
+		const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+			const el = new Image();
+			el.onload = () => resolve(el);
+			el.onerror = () => reject(new Error("Failed to decode image"));
+			el.src = objectUrl;
+		});
+		const maxSide = Math.max(image.naturalWidth || 1, image.naturalHeight || 1);
+		const scale = maxSide > MAX_PREVIEW_EDGE_PX ? MAX_PREVIEW_EDGE_PX / maxSide : 1;
+		const width = Math.max(1, Math.round((image.naturalWidth || 1) * scale));
+		const height = Math.max(1, Math.round((image.naturalHeight || 1) * scale));
+		const canvas = document.createElement("canvas");
+		canvas.width = width;
+		canvas.height = height;
+		const context = canvas.getContext("2d");
+		if (!context) return fallback;
+		context.drawImage(image, 0, 0, width, height);
+		const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+		const data = dataUrl.split(",")[1];
+		if (!data) return fallback;
+		return { mediaType: "image/jpeg", data };
+	} catch {
+		return fallback;
+	} finally {
+		URL.revokeObjectURL(objectUrl);
+	}
+}
 
 const CHAT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const MAX_CHAT_IMAGES = 4;
@@ -529,6 +570,9 @@ export function BuilderStudio({
 		resumeAfterAt?: string | null;
 	} | null>(null);
 	const [activeBuildPrompt, setActiveBuildPrompt] = useState("");
+	const [activeBuildImages, setActiveBuildImages] = useState<
+		{ mediaType: ChatImage["mediaType"]; data: string }[]
+	>([]);
 
 	function appendActivity(epoch: number, activity: GenerationActivity) {
 		if (epoch !== streamEpochRef.current || terminalReachedRef.current) return;
@@ -562,6 +606,7 @@ export function BuilderStudio({
 	const buildAbortControllerRef = useRef<AbortController | null>(null);
 	const buildFeedScrollRef = useRef<HTMLDivElement | null>(null);
 	const activeBuildPromptRef = useRef("");
+	const activeBuildImagesRef = useRef<{ mediaType: ChatImage["mediaType"]; data: string }[]>([]);
 
 	const versionsQuery = useQuery({
 		queryKey: ["project-versions", projectId],
@@ -1035,12 +1080,14 @@ export function BuilderStudio({
 			plan,
 			controller,
 			images,
+			imagePreviews,
 			resumeRunId,
 		}: {
 			prompt: string;
 			plan?: string;
 			controller: AbortController;
 			images?: { mediaType: ChatImage["mediaType"]; data: string }[];
+			imagePreviews?: { mediaType: ChatImage["mediaType"]; data: string }[];
 			resumeRunId?: string;
 		}) => {
 			const epoch = ++streamEpochRef.current;
@@ -1148,6 +1195,7 @@ export function BuilderStudio({
 				{
 					onRun: trackRun,
 					onStage: (event) => handleStageUpdate(epoch, event),
+					imagePreviews,
 				},
 			);
 		},
@@ -1324,14 +1372,26 @@ export function BuilderStudio({
 		if (!generate.isPending) {
 			const controller = new AbortController();
 			buildAbortControllerRef.current = controller;
-			activeBuildPromptRef.current = trimmed;
-			setActiveBuildPrompt(trimmed);
-			setInput("");
 			const promptText = trimmed || "Build the app shown in the attached image.";
 			const requestImages = chatImages.map(({ mediaType, data }) => ({ mediaType, data }));
+			const previewImages = chatImages.map(({ previewMediaType, previewData }) => ({
+				mediaType: previewMediaType,
+				data: previewData,
+			}));
+			const displayPrompt = trimmed || (requestImages.length > 0 ? promptText : "");
+			activeBuildPromptRef.current = displayPrompt;
+			setActiveBuildPrompt(displayPrompt);
+			activeBuildImagesRef.current = previewImages;
+			setActiveBuildImages(previewImages);
+			setInput("");
 			chatImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
 			setChatImages([]);
-			generate.mutate({ prompt: promptText, images: requestImages, controller });
+			generate.mutate({
+				prompt: promptText,
+				images: requestImages,
+				imagePreviews: previewImages,
+				controller,
+			});
 		}
 	}
 
@@ -1440,6 +1500,7 @@ export function BuilderStudio({
 		const promptForResume = activeBuildPromptRef.current || "Resuming build";
 		activeBuildPromptRef.current = promptForResume;
 		setActiveBuildPrompt(promptForResume);
+		setActiveBuildImages(activeBuildImagesRef.current);
 		generate.mutate({ prompt: promptForResume, controller, resumeRunId: runId });
 	}
 
@@ -1452,6 +1513,8 @@ export function BuilderStudio({
 			buildAbortControllerRef.current = controller;
 			activeBuildPromptRef.current = prompt;
 			setActiveBuildPrompt(prompt);
+			activeBuildImagesRef.current = [];
+			setActiveBuildImages([]);
 			setInput("");
 			generate.mutate({ prompt, controller });
 		}
@@ -1530,13 +1593,17 @@ export function BuilderStudio({
 				setImageNotice(`You can attach up to ${MAX_CHAT_IMAGES} images.`);
 				break;
 			}
+			const mediaType = file.type as ChatImage["mediaType"];
 			const data = await readAsBase64(file);
+			const preview = await createCompactImagePreview(file, { mediaType, data });
 			count += 1;
 			const image: ChatImage = {
 				id: crypto.randomUUID(),
-				mediaType: file.type as ChatImage["mediaType"],
+				mediaType,
 				data,
 				previewUrl: URL.createObjectURL(file),
+				previewMediaType: preview.mediaType,
+				previewData: preview.data,
 			};
 			setChatImages((previous) => [...previous, image]);
 		}
@@ -1820,8 +1887,8 @@ export function BuilderStudio({
 				</div>
 			)}
 
-			<div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-				<aside className="flex w-full shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:w-[340px] lg:border-b-0 lg:border-r xl:w-[380px]">
+			<div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+				<aside className="flex min-h-0 max-h-[60vh] w-full shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:h-full lg:max-h-none lg:w-[340px] lg:border-b-0 lg:border-r xl:w-[380px]">
 					<div className="flex border-b border-zinc-800 px-3 pt-2">
 						<button
 							type="button"
@@ -2262,11 +2329,15 @@ export function BuilderStudio({
 								/>
 								{panelStatus && (
 									<div className="space-y-2">
-										{activeBuildPrompt && liveStatus !== "idle" && (
-											<div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-200">
-												{activeBuildPrompt}
-											</div>
-										)}
+										{(activeBuildPrompt || activeBuildImages.length > 0) &&
+											liveStatus !== "idle" &&
+											liveStatus !== "completed" && (
+												<UserRequest
+													prompt={activeBuildPrompt}
+													images={activeBuildImages}
+													className="mt-0"
+												/>
+											)}
 										<LiveBuildPanel
 											status={panelStatus}
 											currentStage={panelStage}
@@ -2331,7 +2402,7 @@ export function BuilderStudio({
 						)}
 					</div>
 
-					<div className="border-t border-zinc-800 bg-zinc-950 p-3">
+					<div className="shrink-0 border-t border-zinc-800 bg-zinc-950 p-3">
 						{generate.isPending ? (
 							<div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-3">
 								<div className="min-w-0">

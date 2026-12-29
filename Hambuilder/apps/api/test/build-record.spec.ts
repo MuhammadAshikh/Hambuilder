@@ -1,6 +1,11 @@
-import { sanitizeUserFacingText } from "@hambuilder/shared-types";
+import { buildRecordSchema, MAX_BUILD_RECORD_IMAGES_BASE64_CHARS, sanitizeUserFacingText } from "@hambuilder/shared-types";
 import { describe, expect, it } from "vitest";
-import { buildCompletedSummary, createBuildRecorder, revisionMessage } from "../src/ai/build-record";
+import {
+	buildCompletedSummary,
+	createBuildRecorder,
+	revisionMessage,
+	selectStoredBuildImages,
+} from "../src/ai/build-record";
 
 describe("build recorder", () => {
 	it("keeps the prompt, grouped steps and final summary for a build", () => {
@@ -68,5 +73,28 @@ describe("build recorder", () => {
 		expect(summary).toContain("- Updated src/Home.tsx: Add blue and brown messaging UI");
 		expect(summary).toContain("- Deleted src/old.tsx");
 		expect(summary).not.toMatch(/cloudflare|hono|\bd1\b/i);
+	});
+
+	it("preserves bounded pasted images on the build record and falls back to previews for oversized uploads", () => {
+		const smallImage = { mediaType: "image/png" as const, data: "aGVsbG8=" };
+		const buildWithImage = createBuildRecorder(
+			"Build the app shown in the attached image.",
+			selectStoredBuildImages([smallImage]),
+		);
+		const record = buildWithImage.finish("Built dashboard", []);
+		expect(record.images).toEqual([smallImage]);
+		expect(buildRecordSchema.parse(record).images).toEqual([smallImage]);
+
+		const legacyRecord = createBuildRecorder("Text-only build").finish("Done", []);
+		expect(legacyRecord.images).toBeUndefined();
+		expect(buildRecordSchema.parse(legacyRecord).images).toBeUndefined();
+
+		const largeImage = {
+			mediaType: "image/png" as const,
+			data: "A".repeat(MAX_BUILD_RECORD_IMAGES_BASE64_CHARS + 100),
+		};
+		const compactPreview = { mediaType: "image/jpeg" as const, data: "dGh1bWI=" };
+		expect(selectStoredBuildImages([largeImage], [compactPreview])).toEqual([compactPreview]);
+		expect(selectStoredBuildImages([largeImage])).toBeUndefined();
 	});
 });

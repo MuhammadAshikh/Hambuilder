@@ -210,12 +210,22 @@ export const buildStepSchema = z.object({
 	message: z.string().max(4000).optional(),
 });
 
+// Bounded image budget for version build records so D1 rows stay well below SQLite limits.
+export const MAX_BUILD_RECORD_IMAGES_BASE64_CHARS = 400_000;
+
+// A screenshot or mockup pasted into the build chat. Data is base64 without the data: prefix.
+export const imageAttachmentSchema = z.object({
+	mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+	data: z.string().min(1).max(7_000_000),
+});
+
 // What one build did: the user's request, each step the generator took, and its final summary.
 export const buildRecordSchema = z.object({
 	// The stored request is the trimmed prompt, so it is within the prompt limit. UTF-16 length is at most twice the code point count.
 	prompt: z.string().max(MAX_PROMPT_CHARACTERS * 2),
 	summary: z.string().max(4000),
 	steps: z.array(buildStepSchema).max(600),
+	images: z.array(imageAttachmentSchema).max(4).optional(),
 });
 
 export type BuildStep = z.infer<typeof buildStepSchema>;
@@ -268,12 +278,6 @@ export const versionDiffResponseSchema = z.object({
 	deleted: z.array(z.string()),
 });
 
-// A screenshot or mockup pasted into the build chat. Data is base64 without the data: prefix.
-export const imageAttachmentSchema = z.object({
-	mediaType: z.enum(["image/png", "image/jpeg", "image/webp", "image/gif"]),
-	data: z.string().min(1).max(7_000_000),
-});
-
 export const structuredGenerateRequestSchema = z
 	.object({
 		prompt: promptSchema,
@@ -288,6 +292,7 @@ export const structuredGenerateRequestSchema = z
 			.refine((value) => countCharacters(value) <= MAX_PLAN_CHARACTERS, "The approved plan is too long.")
 			.optional(),
 		images: z.array(imageAttachmentSchema).max(4, "Attach up to 4 images.").optional(),
+		imagePreviews: z.array(imageAttachmentSchema).max(4, "Attach up to 4 images.").optional(),
 	})
 	.strict();
 
