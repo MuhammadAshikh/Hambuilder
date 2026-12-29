@@ -236,6 +236,37 @@ const PREVIEW_BRIDGE_SCRIPT = `
       }
     };
   });
+  // Keep hash links and relative route links inside about:srcdoc instead of navigating the iframe off to the host app URL.
+  document.addEventListener("click", function (event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var target = event.target;
+    var anchor = target && typeof target.closest === "function" ? target.closest("a[href]") : null;
+    if (!anchor) return;
+    if (anchor.getAttribute("target") === "_blank" || anchor.hasAttribute("download")) return;
+    var rawHref = anchor.getAttribute("href") || "";
+    if (!rawHref || /^(?:mailto:|tel:|javascript:)/i.test(rawHref)) return;
+    if (rawHref.charAt(0) === "#") {
+      event.preventDefault();
+      window.location.hash = rawHref;
+      return;
+    }
+    try {
+      var resolved = new URL(anchor.href, document.baseURI);
+      var baseUrl = new URL(document.baseURI);
+      if (resolved.origin === baseUrl.origin && resolved.pathname === baseUrl.pathname && resolved.search === baseUrl.search && resolved.hash) {
+        event.preventDefault();
+        window.location.hash = resolved.hash;
+        return;
+      }
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref) && resolved.origin === baseUrl.origin) {
+        event.preventDefault();
+        window.history.pushState(null, "", resolved.pathname + resolved.search + resolved.hash);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
+    } catch (err) {
+      void err;
+    }
+  }, true);
   var nativeFetch = window.fetch.bind(window);
   var nextId = 0;
   var pending = {};

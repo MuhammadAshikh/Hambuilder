@@ -671,10 +671,10 @@ function findServerSqlColumnProblems(
 				continue;
 			}
 
-			// 3. Single-table SELECT <col1>, <col2> FROM <table> (no JOIN or subqueries in projection)
+			// 3. Single-table SELECT <col1>, <col2> FROM <table> [WHERE ...] (no JOIN or subqueries)
 			if (!/\bJOIN\b/i.test(normalized)) {
 				const selectMatch =
-					/^\s*SELECT\s+(?:DISTINCT\s+)?([\s\S]+?)\s+FROM\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:WHERE|ORDER|GROUP|LIMIT)\b|$)/i.exec(
+					/^\s*SELECT\s+(?:DISTINCT\s+)?([\s\S]+?)\s+FROM\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(WHERE\b[\s\S]*)|(?:\s+(?:ORDER|GROUP|LIMIT)\b[\s\S]*)?)$/i.exec(
 						normalized,
 					);
 				if (selectMatch) {
@@ -687,6 +687,17 @@ function findServerSqlColumnProblems(
 							if (!withoutAlias || withoutAlias === "*" || /[()]/.test(withoutAlias) || withoutAlias.includes(".")) continue;
 							const col = unquoteSqlIdent(withoutAlias).toLowerCase();
 							if (/^[a-z_][a-z0-9_]*$/.test(col) && col !== "rowid" && !cols.has(col)) {
+								report(tableName, col, cols);
+							}
+						}
+					}
+					const whereClause = selectMatch[6];
+					if (cols && whereClause && !/\(\s*SELECT\b/i.test(whereClause)) {
+						const scrubbedWhere = whereClause.replace(/'(?:[^']|'')*'/g, "''");
+						const condRe = /\b(?:WHERE|AND|OR)\s+(?:NOT\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*(?:=|!=|<>|<=?|>=?|\bIS\b|\bIN\b|\bLIKE\b)/gi;
+						for (const m of scrubbedWhere.matchAll(condRe)) {
+							const col = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").toLowerCase();
+							if (col && col !== "rowid" && !/^(?:null|true|false|not|exists|case)$/.test(col) && !cols.has(col)) {
 								report(tableName, col, cols);
 							}
 						}

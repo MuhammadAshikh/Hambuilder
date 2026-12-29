@@ -107,5 +107,6 @@ INSERT INTO ledger_journals (id, status) VALUES ('j1', 'posted');
 		expect(html).toContain("hambuilder-preview-d1");
 		expect(html).toContain("pushState");
 		expect(html).toContain("SecurityError");
+		expect(html).toContain("window.location.hash");
 	});
 });

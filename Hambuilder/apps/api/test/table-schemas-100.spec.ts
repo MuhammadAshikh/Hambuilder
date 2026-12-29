@@ -830,6 +830,9 @@ export function registerAppRoutes(app: any) {
   app.get("/api/wallet/top-ups", async (c: any) => {
     return c.env.DB.prepare(\`SELECT id, user_id, amount_minor, status, reason, created_at FROM top_ups WHERE user_id = ?\`).bind("u1").all();
   });
+  app.get("/api/wallet/check", async (c: any) => {
+    return c.env.DB.prepare("SELECT id FROM top_ups WHERE role = ?").bind("customer").all();
+  });
   app.post("/api/wallet/top-ups", async (c: any) => {
     return c.env.DB.prepare("INSERT INTO top_ups (id, user_id, amount_minor, status, reason, idempotency_hash) VALUES (?, ?, ?, ?, ?, ?)").run();
   });
@@ -839,6 +842,7 @@ export function registerAppRoutes(app: any) {
 		];
 		const sqlErrors = findBackendIntegrationProblems(sqlMismatchFiles);
 		expect(sqlErrors.some((e) => e.includes('unknown column "reason" on table "top_ups"'))).toBe(true);
+		expect(sqlErrors.some((e) => e.includes('unknown column "role" on table "top_ups"'))).toBe(true);
 		expect(sqlErrors.some((e) => e.includes('unknown column "idempotency_hash" on table "top_ups"'))).toBe(true);
 		expect(sqlErrors.some((e) => e.includes("actual columns: id, user_id, amount_minor, status, idempotency_key, created_at"))).toBe(true);
 
