@@ -795,9 +795,18 @@ describe("generation checkpoint store and locking", () => {
 			splitCount: 6,
 			outputTokens: 87_299,
 		};
+		const preflightReservedOutputExhaustedRun = {
+			...finished!,
+			status: "failed" as const,
+			failureReason: "budget_exceeded" as const,
+			splitCount: 2,
+			outputTokens: 397_500,
+			errorMessage: "Build reached its cumulative output token budget. (generating_files)",
+		};
 		const { toGenerationRunSummary } = await import("../src/ai/checkpoint-store");
 		expect(toGenerationRunSummary(stageSplitRun, tResume).resumable).toBe(true);
 		expect(toGenerationRunSummary(globalExhaustedRun, tResume).resumable).toBe(false);
+		expect(toGenerationRunSummary(preflightReservedOutputExhaustedRun, tResume).resumable).toBe(false);
 	});
 
 	it("persists resumeAfterAt and extended expiresAt on daily quota pause and clears resumeAfterAt on resume", async () => {

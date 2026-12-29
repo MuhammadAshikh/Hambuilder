@@ -299,9 +299,15 @@ export function toGenerationRunSummary(
 			? Math.max(0, nowMs - timing.lastPausedAt)
 			: 0;
 
+	const irreversiblePerBuildBudgetMessage =
+		typeof row.errorMessage === "string" &&
+		/\bBuild reached its cumulative (?:input|output) token budget\b|\bBuild reached its retry budget\b/i.test(
+			row.errorMessage,
+		);
 	const globalBudgetExhausted =
 		row.failureReason === "budget_exceeded" &&
-		(row.inputTokens >= MAX_BUILD_INPUT_TOKENS ||
+		(irreversiblePerBuildBudgetMessage ||
+			row.inputTokens >= MAX_BUILD_INPUT_TOKENS ||
 			row.outputTokens >= MAX_BUILD_OUTPUT_TOKENS ||
 			row.retryCount >= MAX_RETRIES_PER_BUILD ||
 			row.splitCount >= MAX_PHASE_SPLITS);
