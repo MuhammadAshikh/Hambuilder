@@ -3010,4 +3010,84 @@ describe("orchestrated phased generation routes", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("emits honest repair target details instead of stale wave labels and actually repairs broken files before saving", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const { cookie, projectId } = await createUserProject("Repair Stage Details");
+		const aiEnv = { ...env, ANTHROPIC_API_KEY: "test-key" };
+
+		let repairedCalled = false;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as {
+					system: Array<{ text: string }>;
+					messages: Array<{ content: unknown }>;
+				};
+				const sys = body.system[0]?.text ?? "";
+				const user = typeof body.messages[0]?.content === "string" ? body.messages[0].content : "";
+
+				if (sys.includes("requirements analyst")) {
+					return aiJsonResponse({
+						appTitle: "Repair Demo",
+						groupSummary: "Repair demo",
+						requirements: [{ category: "functional", text: "Show repaired home view." }],
+						userRoles: [],
+						dataEntities: [],
+						authRequired: false,
+						storageRequired: false,
+						visualRequirements: ["Clean UI"],
+						crossGroupDependencies: [],
+						globalConstraints: [],
+					});
+				}
+				if (sys.includes("software architect")) {
+					return aiJsonResponse({
+						...sampleArchitecture(false),
+						moduleGroups: [{ groupKey: "ui", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+					});
+				}
+				if (sys.includes("frontend & shared-module planner") || sys.includes("file planner")) {
+					return aiJsonResponse({
+						files: [
+							{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home", imports: [] },
+							{ path: "src/App.tsx", action: "edit", purpose: "App", interface: "export default App", imports: ["./Home"] },
+						],
+					});
+				}
+				if (user.includes("Target file: src/Home.tsx")) {
+					return aiJsonResponse('export function Home() { return <main>Home view</main>; }\n');
+				}
+				if (user.includes("Target file: src/App.tsx")) {
+					if (user.includes("Your previous output has these problems")) {
+						repairedCalled = true;
+						return aiJsonResponse('import { Home } from "./Home";\nexport default function App() { return <Home />; }\n');
+					}
+					return aiJsonResponse('import Home from "./Home";\nexport default function App() { return <Home />; }\n');
+				}
+				return aiJsonResponse({});
+			}),
+		);
+
+		const res = await app.request(
+			`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Accept: "text/event-stream", Cookie: cookie },
+				body: JSON.stringify({
+					prompt: "Build a dashboard widget view with clean status indicators",
+					templateId: "react-vite-tailwind",
+				}),
+			},
+			aiEnv,
+		);
+		expect(res.status).toBe(200);
+		const sse = await res.text();
+		expect(repairedCalled).toBe(true);
+		expect(sse).toContain('"stage":"repairing_errors"');
+		expect(sse).toContain("Repairing 1 import/export issue(s) across 1 file(s)");
+		expect(sse).toContain('"currentItem":"src/App.tsx"');
+		expect(sse).toContain('"revisionNumber":1');
+	});
 });

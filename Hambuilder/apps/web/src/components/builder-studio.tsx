@@ -959,15 +959,21 @@ export function BuilderStudio({
 		}
 		if (event.activeFiles !== undefined) {
 			setActiveFiles(event.activeFiles);
+		} else if (prevStage !== nextStage) {
+			setActiveFiles([]);
 		}
 		if (event.waitingOnModel !== undefined) {
 			setWaitingOnModel(event.waitingOnModel);
 		}
 		if (event.requestLabel !== undefined) {
 			setRequestLabel(event.requestLabel);
+		} else if (prevStage !== nextStage) {
+			setRequestLabel(null);
 		}
 		if (event.currentItem !== undefined) {
-			setCurrentItem(event.currentItem);
+			setCurrentItem(event.currentItem || null);
+		} else if (prevStage !== nextStage) {
+			setCurrentItem(null);
 		}
 
 		if (event.phaseStatus === "completed") {

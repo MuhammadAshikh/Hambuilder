@@ -1560,9 +1560,13 @@ async function finalizeAndCommit(
 			check.unrendered.length > 0)
 	) {
 		input.setActivePhaseKey?.("repairing_errors");
+		const totalInitialIssues =
+			check.syntaxErrors.length + check.placeholderErrs.length + check.importErrs.length + check.unrendered.length;
 		await emitStage("repairing_errors", {
 			waitingOnModel: true,
-			requestLabel: "Repairing identified errors",
+			activeFiles: [],
+			currentItem: `${totalInitialIssues} issue${totalInitialIssues === 1 ? "" : "s"} detected`,
+			requestLabel: `Repairing ${totalInitialIssues} detected issue${totalInitialIssues === 1 ? "" : "s"}`,
 		});
 		const controller = new AbortController();
 		const abortListener = () => controller.abort();
@@ -1572,11 +1576,22 @@ async function finalizeAndCommit(
 			// 1. Repair syntax and placeholder errors in affected files only.
 			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs];
 			if (codeErrors.length > 0) {
-				const brokenPaths = new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean));
-				for (const path of brokenPaths) {
+				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))];
+				for (let idx = 0; idx < brokenPaths.length; idx++) {
+					const path = brokenPaths[idx];
 					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
 					const file = workingFiles.find((f) => f.path === path);
 					if (!file) continue;
+					await emitStage("repairing_errors", {
+						waitingOnModel: true,
+						currentItem: path,
+						activeFiles: [path],
+						completedSteps: idx,
+						totalSteps: brokenPaths.length,
+						stepUnit: "files",
+						requestLabel: `Repairing syntax or validation issue in ${path}`,
+					});
+					emitActivity({ kind: "repair", path, message: `Repairing errors in ${path}` });
 					await input.renewIfNeeded?.();
 					await assertCumulativeAiBudgets(db, {
 						organizationId: run.organizationId,
@@ -1622,6 +1637,13 @@ async function finalizeAndCommit(
 
 			// 2. Wire unrendered components into entry file if any exist.
 			if (check.unrendered.length > 0) {
+				const entryPath = input.genInput.mode === "frontend" ? "src/App.tsx" : "src/Home.tsx";
+				await emitStage("repairing_errors", {
+					waitingOnModel: true,
+					currentItem: entryPath,
+					activeFiles: [entryPath],
+					requestLabel: `Wiring ${check.unrendered.length} unrendered component(s) into ${entryPath}`,
+				});
 				await input.renewIfNeeded?.();
 				await assertCumulativeAiBudgets(db, {
 					organizationId: run.organizationId,
@@ -1664,6 +1686,17 @@ async function finalizeAndCommit(
 			workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
 			const remainingImports = (await findAllIntegrationProblems(workingFiles)).importErrs;
 			if (remainingImports.length > 0) {
+				const importTargets = [...new Set(remainingImports.map((msg) => msg.split(":")[0]).filter(Boolean))];
+				await emitStage("repairing_errors", {
+					waitingOnModel: true,
+					currentItem: importTargets.slice(0, 2).join(", "),
+					activeFiles: importTargets.slice(0, 6),
+					requestLabel: `Repairing ${remainingImports.length} import/export issue(s) across ${importTargets.length} file(s)`,
+				});
+				emitActivity({
+					kind: "validate",
+					message: `Repairing ${remainingImports.length} import/export issue(s) in ${importTargets.slice(0, 4).join(", ")}`,
+				});
 				await input.renewIfNeeded?.();
 				await assertCumulativeAiBudgets(db, {
 					organizationId: run.organizationId,
@@ -1702,6 +1735,12 @@ async function finalizeAndCommit(
 		}
 
 		check = await findAllIntegrationProblems(workingFiles);
+		await emitStage("repairing_errors", {
+			waitingOnModel: false,
+			activeFiles: [],
+			currentItem: check.syntaxErrors.length === 0 ? "Verification passed" : "Issues remain",
+			requestLabel: "Completed error repair check",
+		});
 	}
 
 	if (check.syntaxErrors.length > 0) {
