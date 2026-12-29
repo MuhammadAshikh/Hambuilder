@@ -741,4 +741,45 @@ describe("100-table architecture reconciliation and D1/SQLite migration validati
 		expect(problems.some((p) => p.includes("requires a DEFAULT"))).toBe(true);
 		expect(problems.some((p) => p.includes("unbalanced parentheses"))).toBe(true);
 	});
+
+	it("reconciles canonical built-in auth/health route flags across domains while rejecting conflicting app routes", () => {
+		const reconciled = validateArchitecturePlanConsistency(
+			{
+				summary: "Auth reconciliation",
+				designTokens: "",
+				dataModel: [{ table: "wallets", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+				apiContracts: [
+					{ method: "GET", path: "/api/auth/me", authRequired: true, summary: "Current user", requestShape: "{}", responseShape: "{}" },
+					{ method: "GET", path: "/api/auth/me/", authRequired: false, summary: "Optional session probe", requestShape: "{}", responseShape: "{}" },
+					{ method: "POST", path: "/api/auth/login", authRequired: true, summary: "Login", requestShape: "{}", responseShape: "{}" },
+					{ method: "GET", path: "/api/wallets", authRequired: true, summary: "Wallet", requestShape: "{}", responseShape: "{}" },
+				],
+				authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+				sharedTypes: [],
+				moduleGroups: [{ groupKey: "g", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+			},
+			BASE_REQUIREMENTS,
+		);
+		expect(reconciled.apiContracts.find((c) => c.path === "/api/auth/me")?.authRequired).toBe(false);
+		expect(reconciled.apiContracts.find((c) => c.path === "/api/auth/login")?.authRequired).toBe(false);
+		expect(reconciled.apiContracts.find((c) => c.path === "/api/wallets")?.authRequired).toBe(true);
+
+		expect(() =>
+			validateArchitecturePlanConsistency(
+				{
+					summary: "Conflicting app route",
+					designTokens: "",
+					dataModel: [],
+					apiContracts: [
+						{ method: "POST", path: "/api/transfers", authRequired: true, summary: "Transfer", requestShape: "{}", responseShape: "{}" },
+						{ method: "POST", path: "/api/transfers", authRequired: false, summary: "Transfer", requestShape: "{}", responseShape: "{}" },
+					],
+					authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+					sharedTypes: [],
+					moduleGroups: [{ groupKey: "g", layer: "ui", description: "UI", targetPaths: ["src/Home.tsx"] }],
+				},
+				BASE_REQUIREMENTS,
+			),
+		).toThrow(/Conflicting authorization rules defined for POST \/api\/transfers/);
+	});
 });

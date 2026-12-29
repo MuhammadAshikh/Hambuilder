@@ -2013,12 +2013,26 @@ export function validateArchitecturePlanConsistency(
 		});
 	}
 
+	const canonicalPublicPlatformRoutes = new Set([
+		"GET /api/health",
+		"GET /api/auth/me",
+		"POST /api/auth/signup",
+		"POST /api/auth/login",
+		"POST /api/auth/logout",
+	]);
 	const routeMap = new Map<string, ArchitecturePlan["apiContracts"][number]>();
 	for (const route of plan.apiContracts) {
 		const routeKey = `${route.method} ${route.path.replace(/\/+$/, "") || "/"}`;
+		const normalizedAuthRequired = canonicalPublicPlatformRoutes.has(routeKey)
+			? false
+			: route.authRequired;
+		const normalizedRoute =
+			normalizedAuthRequired === route.authRequired
+				? route
+				: { ...route, authRequired: normalizedAuthRequired };
 		const existing = routeMap.get(routeKey);
 		if (existing) {
-			if (existing.authRequired !== route.authRequired) {
+			if (existing.authRequired !== normalizedRoute.authRequired) {
 				throw new AiGenerationError(
 					`Conflicting authorization rules defined for ${routeKey}.`,
 					"validation_failed",
@@ -2026,7 +2040,7 @@ export function validateArchitecturePlanConsistency(
 			}
 			continue;
 		}
-		routeMap.set(routeKey, route);
+		routeMap.set(routeKey, normalizedRoute);
 	}
 
 	const graph = new Map<string, string[]>();

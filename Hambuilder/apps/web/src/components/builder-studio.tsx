@@ -789,7 +789,7 @@ export function BuilderStudio({
 		retry: false,
 	});
 	const database = databaseSyncQuery.data ?? databaseQuery.data;
-	const databaseError = database ? null : (databaseSyncQuery.error ?? databaseQuery.error);
+	const databaseError = databaseSyncQuery.error ?? databaseQuery.error ?? null;
 
 	// Static projects have no worker, so they get no Database tab.
 	const backendQuery = useQuery({

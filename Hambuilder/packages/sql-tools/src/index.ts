@@ -4,20 +4,63 @@ export const MIGRATIONS_PREFIX = "migrations/";
 export const MIGRATION_TRACKING_TABLE = "hb_schema_migrations";
 
 const TRANSACTION_CONTROL_PATTERN = /^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+
+function stripSqlComments(statement: string): string {
+	return statement
+		.replace(/--[^\n]*/g, "")
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.trim();
+}
+
 export function isTransactionControlStatement(statement: string): boolean {
-	return TRANSACTION_CONTROL_PATTERN.test(statement.replace(/--[^\n]*/g, "").trim());
+	return TRANSACTION_CONTROL_PATTERN.test(stripSqlComments(statement));
+}
+
+function isTriggerStart(words: string[]): boolean {
+	return (
+		words.length >= 2 &&
+		words[0] === "CREATE" &&
+		(words[1] === "TRIGGER" || ((words[1] === "TEMP" || words[1] === "TEMPORARY") && words[2] === "TRIGGER"))
+	);
 }
 
 export function splitSqlStatements(sql: string): string[] {
 	const statements: string[] = [];
 	let current = "";
 	let quote: string | null = null;
+	let inBracketIdent = false;
+	let headWords: string[] = [];
+	let isTriggerStatement = false;
+	let inTriggerBody = false;
+	let triggerEnded = false;
+	let triggerCaseDepth = 0;
+
+	const resetStatementState = () => {
+		current = "";
+		headWords = [];
+		isTriggerStatement = false;
+		inTriggerBody = false;
+		triggerEnded = false;
+		triggerCaseDepth = 0;
+	};
 
 	for (let i = 0; i < sql.length; i++) {
 		const ch = sql[i];
 		if (quote) {
 			current += ch;
-			if (ch === quote) quote = null;
+			if (ch === quote) {
+				if (sql[i + 1] === quote) {
+					current += sql[i + 1];
+					i++;
+				} else {
+					quote = null;
+				}
+			}
+			continue;
+		}
+		if (inBracketIdent) {
+			current += ch;
+			if (ch === "]") inBracketIdent = false;
 			continue;
 		}
 		if (ch === "-" && sql[i + 1] === "-") {
@@ -27,14 +70,57 @@ export function splitSqlStatements(sql: string): string[] {
 			i = end - 1;
 			continue;
 		}
+		if (ch === "/" && sql[i + 1] === "*") {
+			const closeIdx = sql.indexOf("*/", i + 2);
+			const end = closeIdx === -1 ? sql.length : closeIdx + 2;
+			current += sql.slice(i, end);
+			i = end - 1;
+			continue;
+		}
 		if (ch === "'" || ch === '"' || ch === "`") {
 			quote = ch;
 			current += ch;
 			continue;
 		}
-		if (ch === ";") {
+		if (ch === "[") {
+			inBracketIdent = true;
+			current += ch;
+			continue;
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			let j = i + 1;
+			while (j < sql.length && /[A-Za-z0-9_]/.test(sql[j])) j++;
+			const word = sql.slice(i, j);
+			const upper = word.toUpperCase();
+			current += word;
+			i = j - 1;
+
+			if (headWords.length < 3) {
+				headWords.push(upper);
+				if (isTriggerStart(headWords)) isTriggerStatement = true;
+			}
+			if (isTriggerStatement && !triggerEnded) {
+				if (!inTriggerBody && upper === "BEGIN") {
+					inTriggerBody = true;
+					triggerCaseDepth = 0;
+				} else if (inTriggerBody) {
+					if (upper === "CASE") {
+						triggerCaseDepth++;
+					} else if (upper === "END") {
+						if (triggerCaseDepth > 0) {
+							triggerCaseDepth--;
+						} else {
+							inTriggerBody = false;
+							triggerEnded = true;
+						}
+					}
+				}
+			}
+			continue;
+		}
+		if (ch === ";" && !inTriggerBody) {
 			statements.push(current);
-			current = "";
+			resetStatementState();
 			continue;
 		}
 		current += ch;
@@ -43,7 +129,7 @@ export function splitSqlStatements(sql: string): string[] {
 
 	return statements
 		.map((statement) => statement.trim())
-		.filter((statement) => statement.replace(/--[^\n]*/g, "").trim() !== "");
+		.filter((statement) => stripSqlComments(statement) !== "");
 }
 
 export const USER_TABLE_FILTER = `type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}'`;

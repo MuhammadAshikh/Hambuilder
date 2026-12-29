@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DependencyError, pinnedVersionOf, resolveDependencyVersions } from "@hambuilder/shared-types";
+import { splitSqlStatements } from "@hambuilder/sql-tools";
 import { buildMultiFilePreviewHtml, resolvePreviewTableName } from "../../web/src/lib/preview";
 import { previewRuntime } from "../../web/src/lib/preview-runtime";
 
@@ -59,5 +60,35 @@ describe("preview bundling and runtime resilience", () => {
 		expect(resolvePreviewTableName("message", ["messages"])).toBe("messages");
 		expect(resolvePreviewTableName("categories", ["category"])).toBe("category");
 		expect(resolvePreviewTableName("missing", ["messages"])).toBeNull();
+	});
+
+	it("keeps SQLite CREATE TRIGGER BEGIN...END blocks intact when splitting migration statements", () => {
+		const sql = `
+/* Block comment with ; semicolon inside */
+CREATE TABLE IF NOT EXISTS ledger_journals (
+  id TEXT PRIMARY KEY NOT NULL,
+  status TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_ledger_journals_no_update
+BEFORE UPDATE ON ledger_journals
+BEGIN
+  SELECT CASE WHEN OLD.status = 'posted' THEN RAISE(ABORT, 'ledger_journals is append-only; use reversal') END;
+  SELECT RAISE(ABORT, 'blocked');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_journals_no_delete
+BEFORE DELETE ON ledger_journals
+BEGIN
+  SELECT RAISE(ABORT, 'ledger_journals is append-only');
+END;
+INSERT INTO ledger_journals (id, status) VALUES ('j1', 'posted');
+`;
+		const statements = splitSqlStatements(sql);
+		expect(statements).toHaveLength(4);
+		expect(statements[0]).toContain("CREATE TABLE IF NOT EXISTS ledger_journals");
+		expect(statements[1]).toContain("trg_ledger_journals_no_update");
+		expect(statements[1]).toContain("END");
+		expect(statements[2]).toContain("trg_ledger_journals_no_delete");
+		expect(statements[2]).toContain("END");
+		expect(statements[3]).toContain("INSERT INTO ledger_journals");
 	});
 });

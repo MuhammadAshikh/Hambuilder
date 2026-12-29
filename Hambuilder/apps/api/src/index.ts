@@ -1682,12 +1682,15 @@ app.get("/api/projects/:projectId/backend", requireSession, async (context) => {
 		});
 		const files = bundle?.files ?? [];
 		const worker = files.find((f) => f.path === "src/worker.ts");
-		const routes = worker
-			? [...worker.content.matchAll(/app\.(get|post|put|patch|delete)\(\s*"([^"]+)"/g)].map((match) => ({
-					method: match[1].toUpperCase(),
-					path: match[2],
-				}))
-			: [];
+		const serverFiles = files.filter((f) => f.path === "src/worker.ts" || f.path.startsWith("src/server/"));
+		const routeMap = new Map<string, { method: string; path: string }>();
+		for (const file of serverFiles) {
+			for (const match of file.content.matchAll(/\bapp\.(get|post|put|patch|delete)\(\s*["']([^"']+)["']/g)) {
+				const entry = { method: match[1].toUpperCase(), path: match[2] };
+				routeMap.set(`${entry.method} ${entry.path}`, entry);
+			}
+		}
+		const routes = Array.from(routeMap.values());
 		const hasRoute = (prefix: string) => routes.some((route) => route.path.startsWith(prefix));
 		const storageBucket = await findProjectBucket(drizzle(context.env.DB), {
 			projectId,
