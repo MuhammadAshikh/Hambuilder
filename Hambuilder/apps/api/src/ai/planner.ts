@@ -2608,7 +2608,7 @@ async function generateArchitectureBlueprint(
 						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
-						"COHESIVE MODULE & MULTI-MODE ALLOCATION: NEVER create separate micro-files for tiny UI primitives (`Badge.tsx`, `Icon.tsx`, `Text.tsx`, `Row.tsx`, `Surface.tsx`, `MonoKey.tsx`)—group them into ONE `src/components/ui/Primitives.tsx`, and keep shell components singular (`AppShell.tsx` + `Sidebar.tsx` + `Header.tsx` + `CommandPalette.tsx` — NEVER both `AppSidebar` and `Sidebar`). Always allocate explicit domains/moduleGroups for EVERY major requested view/panel (`List+Board/Kanban`, `IssueDetailPanel`, `Inbox`, `Filter/Display` header controls, `Projects/Teams/Views`, Dashboard tabs/charts, Checkout) AND `src/auth/AuthGate.tsx` edit when dark mode or custom brand theme is requested so zero requested screens get dropped for file budget!",
+						"COHESIVE MODULE & MULTI-MODE ALLOCATION: NEVER create separate micro-files for tiny UI primitives (`Badge.tsx`, `Icon.tsx`, `Text.tsx`, `Row.tsx`, `Surface.tsx`, `MonoKey.tsx`) OR split domain interfaces into 4-6 separate `src/types/*.ts` files—put shared primitives into ONE `src/components/ui/Primitives.tsx`, put ALL shared TypeScript types into ONE `src/types/api.ts` (never separate domain.ts/payments.ts/customers.ts/webhooks.ts/workspace.ts), and keep shell components singular (`AppShell.tsx` + `Sidebar.tsx` + `Header.tsx` + `CommandPalette.tsx` — NEVER both `AppSidebar` and `Sidebar` or `src/components/shell/AppShell` + `src/components/AppShell`). Combine each major feature view into 1 focused module (`OverviewView.tsx`, `PaymentsView.tsx`, `BalancesView.tsx`, `CustomersView.tsx`, `ProductsBillingView.tsx`, `DevelopersWebhooksView.tsx`, `IssuesWorkspace.tsx` for List+Board+Filters, `IssueDetailPanel.tsx`, `InboxView.tsx`, `ProjectsTeamsView.tsx`) so EVERY requested view/panel fits comfortably in ~24–34 total files AND `src/Home.tsx` stays thin (<220 lines) instead of inlining dropped screens!",
 						"CANONICAL PATHS ONLY: Place all frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx for frontend-only). NEVER emit src/client/, src/ui/, or src/shared/ path prefixes.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
@@ -3316,15 +3316,17 @@ async function planBackendGroupOnce(
 	const routeGroupCount = Math.max(1, manifest.groups.filter((g) => g.kind === "routes").length);
 	const perRouteGroupMaxFiles =
 		routeGroupCount <= 1
-			? Math.min(4, MAX_FILES_PER_PLAN_PHASE)
-			: Math.max(1, Math.min(2, Math.floor(6 / routeGroupCount)));
+			? Math.min(3, MAX_FILES_PER_PLAN_PHASE)
+			: routeGroupCount === 2
+				? 2
+				: 1;
 
 	const isFullstackWorker =
 		ctx.mode !== "frontend" &&
 		(ctx.protectedPaths.includes("src/worker.ts") || ctx.existingPaths.includes("src/server/routes.ts"));
 	const roleRule =
 		group.kind === "migrations"
-			? `Plan 1-2 cohesive SQLite/D1 migration files (starting at migrations/${String(manifest.nextMigrationNumber).padStart(4, "0")}_*.sql). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and COMPLETE seed rows matching EVERY requested entity count/category from the prompt (e.g. all 20-25 issues across ALL 3 teams, 4 members, 3 projects, comments, sub-issues, cycles, labels—NEVER abbreviate to 4-5 rows!) whose literal types & CHECK constraints strictly match the schema (use integers 0..4 for INTEGER priority columns, never strings like 'high').`
+			? `Plan AT MOST 2 SQLite/D1 migration files total (0003_*_schema.sql for tables/indexes/FKs and 0004_*_seed.sql for ALL seed rows—NEVER create a third 0005 seed file). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and COMPLETE seed rows matching EVERY requested entity count/category from the prompt (e.g. all 20-25 issues across ALL 3 teams, 4 members, 3 projects, comments, sub-issues, cycles, labels—NEVER abbreviate to 4-5 rows!) whose literal types & CHECK constraints strictly match the schema (use integers 0..4 for INTEGER priority columns, never strings like 'high').`
 			: group.kind === "routes"
 				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, D1 .bind() parameters, and idempotent auto-provisioning/linking of default workspace/member rows for newly registered users in scope helpers (since protected src/server/auth.ts never inserts into app tables on signup).`
 				: group.kind === "entry"
@@ -3816,7 +3818,7 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (target build file budget: ${remainingFiles} remaining files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, co-locating tightly coupled UI sub-parts inside shared feature files like Primitives, CheckoutSimulator, DashboardView, BoardView, or IssueDetailPanel rather than creating separate micro-files for Badge/Icon/Text/Row/Surface). Include EVERY user-requested view and toolbar control (List+Board toggle, Filter+Display popovers, Issue Detail panel, Inbox split-pane, Projects/Teams/Views, Dashboard charts) in the group—merge adjacent sub-views into cohesive files rather than dropping requested screens! Place all frontend code strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx)—NEVER emit src/client/, src/ui/, or src/shared/ paths. NEVER create a duplicate file or competing version of any path or role already listed in prior planned files (never create AppSidebar alongside Sidebar, AppHeader alongside Header, CommandMenu alongside CommandPalette, or useKeyboardShortcuts alongside useShortcuts)—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (target build file budget: ${remainingFiles} remaining files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group). Put ALL shared types in ONE file ('src/types/api.ts')—NEVER create separate src/types/payments.ts, customers.ts, webhooks.ts, domain.ts, or workspace.ts files! Consolidate each complete screen/tab (table + drawer + add modal OR KPIs + Recharts + table OR List + Board + Filter) into 1–2 cohesive files rather than 3–4 sub-files so ALL requested screens (e.g. Stripe Payments/Balances/Customers/Products/Billing/Developers/Webhooks OR Linear List/Board/IssueDetail/Inbox/Projects/Teams/Views) get dedicated files and 'src/Home.tsx' stays thin (<240 lines). Place all frontend code strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx)—NEVER emit src/server/, migrations/, src/client/, src/ui/, or src/shared/ paths here! NEVER create a duplicate file or competing version of any path or role already listed in prior planned files (never create AppSidebar alongside Sidebar, two AppShell files, AppHeader alongside Header, CommandMenu alongside CommandPalette, Icons alongside Icon, or useKeyboardShortcuts alongside useShortcuts)—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
 		group.layer === "pages"
 			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
 			: "",
@@ -3952,14 +3954,19 @@ async function planFileGroupOnce(
 					}),
 			});
 		},
-		parse: (text) =>
-			parseStructuredJsonObject({
+		parse: (text) => {
+			const parsed = parseStructuredJsonObject({
 				text,
 				stageKey,
 				displayLabel: `file plan (${group.groupKey})`,
 				schema: phaseFilePlanSchema,
 				oversizedCheck: (raw) => Array.isArray(raw.files) && raw.files.length > MAX_FILES_PER_PLAN_PHASE,
-			}).files,
+			});
+			// Backend migrations and src/server/* modules are already owned by planBackendFiles; strip duplicates hallucinated in frontend groups.
+			return backendFiles.length > 0
+				? parsed.files.filter((f) => !(f.path.startsWith("migrations/") || f.path.startsWith("src/server/")))
+				: parsed.files;
+		},
 		onRetryActivity: ({ category }) =>
 			ctx.onActivity?.({
 				kind: "retry",

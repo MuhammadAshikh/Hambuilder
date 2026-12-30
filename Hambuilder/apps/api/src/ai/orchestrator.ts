@@ -1188,11 +1188,11 @@ async function executeGenerationRun(
 			pendingFileGroups.sort(
 				(a, b) => (layerRank[a.group.layer] ?? 2) - (layerRank[b.group.layer] ?? 2) || a.idx - b.idx,
 			);
-			const FILE_PLAN_WAVE_CONCURRENCY = 3;
+			const FILE_PLAN_WAVE_CONCURRENCY = 1;
 			for (let wStart = 0; wStart < pendingFileGroups.length; ) {
 				const firstLayer = pendingFileGroups[wStart].group.layer;
-				// Run shared and ui layers sequentially so downstream groups reuse canonical shell/primitive paths without creating duplicates (e.g. Sidebar vs AppSidebar).
-				const waveLimit = firstLayer === "shared" || firstLayer === "ui" ? 1 : FILE_PLAN_WAVE_CONCURRENCY;
+				// Run file-planning groups sequentially so EVERY group sees 100% of upstream planned files (shared -> ui -> pages -> entry) without duplicating views or shell modules.
+				const waveLimit = FILE_PLAN_WAVE_CONCURRENCY;
 				const wave: typeof pendingFileGroups = [];
 				while (wStart < pendingFileGroups.length && wave.length < waveLimit) {
 					const next = pendingFileGroups[wStart];
@@ -1206,10 +1206,14 @@ async function executeGenerationRun(
 					...architecture.moduleGroups.flatMap((_, idx) => groupFilesByIndex.get(idx) ?? []),
 				].map((f) => ({ path: f.path, interface: f.interface, purpose: f.purpose }));
 				const initialBuildSoftCap =
-					effectiveExistingPaths.length <= 14 ? (run.complexity === "complex" ? 44 : 36) : MAX_FILES_PER_BUILD;
+					effectiveExistingPaths.length <= 14 ? (run.complexity === "complex" ? 34 : 30) : MAX_FILES_PER_BUILD;
 				const plannedCountSoFar =
 					backendFiles.length + Array.from(groupFilesByIndex.values()).reduce((sum, list) => sum + list.length, 0);
-				const remainingGroupsInStage = pendingFileGroups.length - (wStart - wave.length);
+				const hasRemainingEntryGroup = pendingFileGroups
+					.slice(wStart)
+					.some((item) => item.group.layer === "entry");
+				const entrySlotReserve = firstLayer !== "entry" && hasRemainingEntryGroup ? 2 : 0;
+				const remainingGroupsInStage = Math.max(1, pendingFileGroups.length - (wStart - wave.length) - (entrySlotReserve > 0 ? 1 : 0));
 				activePhaseKey = wave.length === 1 ? `files_${wave[0].group.groupKey}` : "files";
 				await emitStage("planning_files", {
 					currentItem: wave.map((w) => w.group.groupKey).join(", "),
@@ -1240,7 +1244,7 @@ async function executeGenerationRun(
 							0,
 							recoveryCoordinator,
 							{
-								remainingFiles: Math.max(1, initialBuildSoftCap - plannedCountSoFar),
+								remainingFiles: Math.max(1, initialBuildSoftCap - entrySlotReserve - plannedCountSoFar),
 								remainingGroups: Math.max(1, remainingGroupsInStage),
 								priorFiles,
 							},

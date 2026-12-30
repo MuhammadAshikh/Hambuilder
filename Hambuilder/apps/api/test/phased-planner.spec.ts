@@ -2429,4 +2429,53 @@ describe("phased planner", () => {
 		expect(byPath.get("src/server/routes.ts")).toBeGreaterThan(1);
 		expect(byPath.get("src/Home.tsx")).toBeGreaterThan(byPath.get("src/server/routes.ts")!);
 	});
+
+	it("strips stray migrations/* and src/server/* files emitted by frontend file groups when backendFiles exist", async () => {
+		const reqs: RequirementsRecord = {
+			summary: "Linear workspace",
+			mustPreserveRequirements: ["Issue tracking"],
+			requirementItems: [{ id: "REQ-001", category: "functional", text: "Issue list", priority: "must" }],
+			features: ["Issues"],
+			roles: ["Member"],
+			entities: ["Issue"],
+			workflows: [],
+			constraints: [],
+			globalConstraints: [],
+			securityConstraints: [],
+			nonGoals: [],
+			ambiguities: [],
+			backendNeeded: true,
+			uiNeeded: true,
+		};
+		const archPlan: ArchitecturePlan = {
+			summary: "Linear",
+			designTokens: "bg-[#0F1012]",
+			dataModel: [{ table: "issues", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+			apiContracts: [{ method: "GET", path: "/api/issues", authRequired: true, summary: "List issues" }],
+			authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+			sharedTypes: [{ path: "src/types/api.ts", exports: ["Issue"], description: "Issue types" }],
+			moduleGroups: [{ groupKey: "issues-ui", layer: "pages", description: "Issues UI", targetPaths: ["src/components/IssuesWorkspace.tsx"] }],
+		};
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				modelJson({
+					files: [
+						{ path: "migrations/0005_seed_workspace.sql", action: "create", purpose: "Duplicate seed", interface: "", imports: [] },
+						{ path: "src/server/api/issues.ts", action: "create", purpose: "Duplicate route", interface: "", imports: [] },
+						{ path: "src/components/IssuesWorkspace.tsx", action: "create", purpose: "Issues UI", interface: "export function IssuesWorkspace()", imports: ["src/types/api.ts"] },
+					],
+				}),
+			),
+		);
+		const result = await planFileGroupAdaptive(
+			API_KEY,
+			makeCtx({ mode: "fullstack" }),
+			reqs,
+			archPlan,
+			[{ path: "src/server/routes.ts", action: "edit", purpose: "Routes", interface: "registerAppRoutes", imports: [] }],
+			archPlan.moduleGroups[0],
+		);
+		expect(result.map((f) => f.path)).toEqual(["src/components/IssuesWorkspace.tsx"]);
+	});
 });

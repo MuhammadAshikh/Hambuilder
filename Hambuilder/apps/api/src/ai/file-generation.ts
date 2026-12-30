@@ -471,6 +471,9 @@ export async function writeFile(
 		file.path.endsWith(".sql")
 			? "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations)."
 			: "",
+		file.path === "src/Home.tsx" || file.path === "src/App.tsx"
+			? `Keep ${file.path} a clean, concise shell/tab orchestrator (< 240 lines): import dedicated view/panel modules rather than inlining multi-screen JSX blocks directly inside ${file.path}.`
+			: "",
 		repairErrors
 			? `Your previous output has these problems. Fix them and return the complete corrected file:\n${repairErrors}`
 			: "",
@@ -481,7 +484,8 @@ export async function writeFile(
 	const isLeafAsset =
 		/\.(css|json|sql|md|html)$/i.test(file.path) ||
 		/(?:^|\/)(?:types?|constants?|schema|validators?)\.(?:ts|tsx)$/i.test(file.path);
-	const effort: "low" | "medium" | "high" = repairErrors ? "high" : isLeafAsset ? "low" : "medium";
+	// Keep repairs at "medium" effort so extended thinking does not consume FILE_MAX_TOKENS or cumulative output budgets.
+	const effort: "low" | "medium" | "high" = isLeafAsset && !repairErrors ? "low" : "medium";
 	const maxTokens = isLeafAsset && !repairErrors ? 16_000 : FILE_MAX_TOKENS;
 
 	const { text, truncated } = await callModel(apiKey, {
@@ -668,7 +672,7 @@ function resolveProjectImport(from: string, spec: string, known: Set<string>): s
 }
 
 const DUPLICATE_CHROME_BASENAME_RE =
-	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|SiteHeader|Navbar|Footer|FooterBar|SiteFooter|WorkspaceSwitcher|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
+	/^(?:AppSidebar|Sidebar|NavigationRail|NavSidebar|SideNav|Header|TopHeader|HeaderBar|AppHeader|SiteHeader|Navbar|Footer|FooterBar|SiteFooter|WorkspaceSwitcher|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
 
 function computeReachedFiles(
 	entries: string[],
