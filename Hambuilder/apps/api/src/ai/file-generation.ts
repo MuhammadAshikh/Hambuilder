@@ -607,7 +607,11 @@ export async function repairImportProblems(
 					purpose: "",
 					interface: "",
 				};
-				const content = await writeFile(apiKey, input, plan, planned, file.content, signal, found.join("\n"));
+				const hasUnlistedPkg = found.some((m) => m.includes("not listed in package.json dependencies"));
+				const pkgGuidance = hasUnlistedPkg
+					? "\nDependency auto-sync already ran and could not pin missing package(s) (common with @radix-ui/* React 19 peer conflicts or server-only SDKs). Remove those unpinned package imports and replace them cleanly with pure React + Tailwind CSS (createPortal/state) or already-declared packages in package.json."
+					: "";
+				const content = await writeFile(apiKey, input, plan, planned, file.content, signal, `${found.join("\n")}${pkgGuidance}`);
 				repairedContents.set(file.path, content);
 			}
 		},
@@ -646,7 +650,7 @@ function resolveProjectImport(from: string, spec: string, known: Set<string>): s
 }
 
 const DUPLICATE_CHROME_BASENAME_RE =
-	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|Footer|FooterBar|WorkspaceSwitcher|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
+	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|SiteHeader|Navbar|Footer|FooterBar|SiteFooter|WorkspaceSwitcher|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
 
 function computeReachedFiles(
 	entries: string[],
@@ -801,7 +805,7 @@ export async function wireUnrenderedComponents(
 	input.onActivity?.({ kind: "repair", path: entry, message: `Rendering new root components (${selectedRoots.length})` });
 	const planned = plan.files.find((item) => item.path === entry) ?? { path: entry, action: "edit" as const, purpose: "", interface: "" };
 	const wireHint = (targets: string[]) =>
-		`These top-level components are not yet reachable from ${entry}. Import and render ONLY these root components (they already compose their own child views), keeping ${entry} concise and modular: ${targets.join(", ")}.`;
+		`These top-level components are not yet reachable from ${entry}. Import and integrate ONLY missing unique features cleanly inside their proper layout band, route, or mode/tab (NEVER duplicate CheckoutSimulator, SiteFooter, Hero, Sidebar, Header, or Showcase panels that are already mounted in ${entry} or child views, and place showcase cards in the Hero band rather than appending disconnected blocks at the bottom): ${targets.join(", ")}.`;
 
 	let content: string;
 	try {

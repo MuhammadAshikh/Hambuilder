@@ -2,7 +2,7 @@
 // the sync share.
 import { describe, expect, it, vi } from "vitest";
 import { DependencyError, collectPackageImports, importSpecifiersOf } from "@hambuilder/shared-types";
-import { findImportProblems, findMissingJsxPropProblems, findNestedShellProblems, formatTypeScriptContractSummary } from "../src/ai/code-validation";
+import { findImportProblems, findMissingJsxPropProblems, findNestedShellProblems, findSyntaxErrors, formatTypeScriptContractSummary } from "../src/ai/code-validation";
 import {
 	cachedMetadataLookup,
 	fetchPackageMetadata,
@@ -282,5 +282,20 @@ describe("one import parser", () => {
 		const propProblems = findMissingJsxPropProblems(files, known);
 		expect(propProblems).toHaveLength(1);
 		expect(propProblems[0]).toContain("<IssuesPage /> is missing required prop(s): onOpenIssue");
+	});
+
+	it("catches malformed CSS @import spanning rule blocks and unbalanced braces in findSyntaxErrors", () => {
+		const validCss = {
+			path: "src/index.css",
+			content: ":root { --bg: #08090A; }\nbody { color: #F7F8F8; }",
+		};
+		const brokenImportCss = {
+			path: "src/index.css",
+			content: "@import url('https://fonts.googleapis.com/css2?family=Inter\n:root { --bg: #08090A; }\ndisplay=swap');",
+		};
+		expect(findSyntaxErrors([validCss])).toEqual([]);
+		const errs = findSyntaxErrors([brokenImportCss]);
+		expect(errs).toHaveLength(1);
+		expect(errs[0]).toContain("src/index.css");
 	});
 });

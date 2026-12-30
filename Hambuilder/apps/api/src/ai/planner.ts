@@ -2532,6 +2532,7 @@ async function generateArchitectureBlueprint(
 						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
+						"COHESIVE MODULE & MULTI-MODE ALLOCATION: Co-locate small tightly coupled helpers/widgets inside cohesive feature files (aiming for ~20–38 files total rather than 50+ tiny fragments) AND allocate explicit domains/moduleGroups for EVERY major requested mode, dashboard view, chart, table, slide-over drawer, and Cmd+K palette so no secondary workspace (like Dashboard) gets skipped or collapsed into a landing tab.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
 								? `UI/UX PRIORITY: Define cohesive, domain-specific designTokens (background/surface/accent hex palette, typography scale, spacing/radius rhythm, navigation structure) and organize UI domains for polished, responsive user workflows. ${selectDesignDirection(ctx.prompt)}`
@@ -3709,7 +3710,7 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, co-locating tightly coupled UI sub-parts inside shared feature files like CheckoutSimulator or DashboardView rather than exploding every button/field into separate micro-files). NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
 		group.layer === "pages"
 			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
 			: "",

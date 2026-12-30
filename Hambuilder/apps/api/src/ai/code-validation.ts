@@ -3,10 +3,15 @@ import { importSpecifiersOf, isSourceFilePath, packageNameOfSpecifier } from "@h
 import { splitSqlStatements } from "@hambuilder/sql-tools";
 import { RESERVED_TABLE_NAMES } from "../templates/registry";
 
-// Parses generated source files so syntax errors are caught before a revision is saved.
+// Parses generated source files and CSS stylesheets so syntax errors are caught before a revision is saved.
 export function findSyntaxErrors(files: { path: string; content: string }[]): string[] {
 	const errors: string[] = [];
 	for (const file of files) {
+		if (file.path.endsWith(".css")) {
+			const cssErr = findCssSyntaxError(file.path, file.content);
+			if (cssErr) errors.push(cssErr);
+			continue;
+		}
 		const plugins = syntaxPluginsFor(file.path);
 		if (!plugins) continue;
 		try {
@@ -17,6 +22,55 @@ export function findSyntaxErrors(files: { path: string; content: string }[]): st
 		}
 	}
 	return errors;
+}
+
+function findCssSyntaxError(path: string, content: string): string | null {
+	let depth = 0;
+	let quote: string | null = null;
+	let inComment = false;
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i];
+		const next = content[i + 1];
+		if (inComment) {
+			if (ch === "*" && next === "/") {
+				inComment = false;
+				i++;
+			}
+			continue;
+		}
+		if (quote) {
+			if (ch === "\\") {
+				i++;
+				continue;
+			}
+			if (ch === "\n" || ch === "\r") {
+				return `${path}: unclosed CSS string (${quote}) crossing line break — fix broken @import url(...) or string literal.`;
+			}
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			inComment = true;
+			i++;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === "{") depth++;
+		else if (ch === "}") {
+			depth--;
+			if (depth < 0) return `${path}: unexpected closing '}' in CSS.`;
+		}
+	}
+	if (quote) return `${path}: unclosed CSS string (${quote}) — fix broken @import url(...) or string literal.`;
+	if (depth !== 0) return `${path}: unbalanced CSS braces ({ / }). Check @import lines and rule blocks.`;
+	// Catch unclosed @import url(...) whose inner string/parens accidentally swallowed CSS rules.
+	if (/@import\s+(?:url\()?[^;]*\{/i.test(content)) {
+		return `${path}: malformed CSS @import spans into a rule block. Close the @import statement with ';', or move Google Fonts into index.html <link>.`;
+	}
+	return null;
 }
 
 function syntaxPluginsFor(path: string): ParserPlugin[] | null {

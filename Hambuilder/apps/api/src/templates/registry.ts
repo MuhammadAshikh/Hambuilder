@@ -795,7 +795,7 @@ export const STARTER_TEMPLATES: Record<StarterTemplateId, StarterTemplate> = {
 	"react-vite-tailwind": {
 		id: "react-vite-tailwind",
 		version: "1.0.0",
-		name: "React + Vite + Tailwind + shadcn/ui",
+		name: "React + Vite + Tailwind CSS",
 		description: "Client-side React SPA with TypeScript, Tailwind CSS, Lucide icons, and React Router.",
 		files: [
 			{
