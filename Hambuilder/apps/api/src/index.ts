@@ -8,9 +8,6 @@ import { createMiddleware } from "hono/factory";
 import type { z } from "zod";
 import {
 	apiErrorResponseSchema,
-	byokSaveRequestSchema,
-	byokStatusSchema,
-	byokToggleRequestSchema,
 	DependencyError,
 	dependencySyncRequestSchema,
 	commitRevisionRequestSchema,
@@ -140,13 +137,6 @@ import {
 	runSandboxBuild,
 } from "./sandbox/runner";
 import { recordAuditLog, recordUsage } from "./security/audit";
-import {
-	deleteUserByokKey,
-	getUserByokStatus,
-	resolveEffectiveAnthropicKey,
-	saveUserByokKey,
-	setUserByokEnabled,
-} from "./secrets/byok";
 import {
 	deleteProjectSecret,
 	listProjectSecrets,
@@ -499,8 +489,7 @@ app.post(
 			return denied;
 		}
 		try {
-			const aiDb = drizzle(context.env.DB);
-			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(aiDb, context.env, context.get("userId"));
+			const apiKey = context.env.ANTHROPIC_API_KEY;
 			if (!apiKey) {
 				return context.json(
 					apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
@@ -509,7 +498,7 @@ app.post(
 			}
 			const aiAccess = await findProjectWithRole(context.env.DB, context.req.param("projectId"), context.get("userId"));
 			if (!aiAccess) return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
-			const budgetBlocked = await runAiBudgetCheck(context, aiAccess.project.organizationId, aiAccess.project.id, isByok);
+			const budgetBlocked = await runAiBudgetCheck(context, aiAccess.project.organizationId, aiAccess.project.id);
 			if (budgetBlocked) return budgetBlocked;
 			const generated = await generateAppCode(apiKey, context.req.valid("json").prompt, (usage) =>
 				trackAiTokenUsage(context, {
@@ -593,9 +582,7 @@ app.post(
 			return denied;
 		}
 		const batchDb = drizzle(context.env.DB);
-		const { apiKey, isByok } = await resolveEffectiveAnthropicKey(batchDb, context.env, context.get("userId")).catch(
-			() => ({ apiKey: undefined, isByok: false }),
-		);
+		const apiKey = context.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
 			return context.json(
 				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
@@ -609,7 +596,6 @@ app.post(
 			context,
 			batchAccess.project.organizationId,
 			batchAccess.project.id,
-			isByok,
 		);
 		if (budgetBlocked) return budgetBlocked;
 		const results = await generateAppCodeBatch(apiKey, context.req.valid("json").prompts, {
@@ -620,7 +606,6 @@ app.post(
 					reserveInputTokens: info.estimatedInputTokens,
 					reserveOutputTokens: Math.min(info.maxOutputTokens, 16_000),
 					isRetry: info.isRetry,
-					...(isByok ? { orgDailyLimit: null, projectDailyLimit: null } : {}),
 				});
 				return async (outcome) => {
 					await settleAiCallBudget(batchDb, reservation, {
@@ -652,10 +637,7 @@ app.post(
 		if (denied) {
 			return denied;
 		}
-		const batchJobDb = drizzle(context.env.DB);
-		const { apiKey, isByok } = await resolveEffectiveAnthropicKey(batchJobDb, context.env, context.get("userId")).catch(
-			() => ({ apiKey: undefined, isByok: false }),
-		);
+		const apiKey = context.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
 			return context.json(
 				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
@@ -667,7 +649,7 @@ app.post(
 		try {
 			const batchJobAccess = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
 			if (!batchJobAccess) return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
-			const budgetBlocked = await runAiBudgetCheck(context, batchJobAccess.project.organizationId, projectId, isByok);
+			const budgetBlocked = await runAiBudgetCheck(context, batchJobAccess.project.organizationId, projectId);
 			if (budgetBlocked) return budgetBlocked;
 			const submitted = await submitAppCodeBatch(apiKey, prompts);
 			const now = new Date();
@@ -726,9 +708,7 @@ app.get(
 			return context.json(aiBatchJobPayload(job));
 		}
 
-		const { apiKey } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId")).catch(() => ({
-			apiKey: undefined,
-		}));
+		const apiKey = context.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
 			return context.json(
 				apiErrorResponseSchema.parse({ error: "AI generation is not configured." }),
@@ -1449,15 +1429,11 @@ app.post(
 			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 		}
 		try {
-			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(
-				drizzle(context.env.DB),
-				context.env,
-				context.get("userId"),
-			);
+			const apiKey = context.env.ANTHROPIC_API_KEY;
 			if (!apiKey) {
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
-			const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, projectId, isByok);
+			const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, projectId);
 			if (budgetBlocked) return budgetBlocked;
 			const plan = await generateProjectPlan(
 				apiKey,
@@ -1774,93 +1750,6 @@ app.get("/api/projects/:projectId/secrets", requireSession, async (context) => {
 	}
 });
 
-app.get("/api/ai/byok", requireStrictSession, async (context) => {
-	try {
-		const status = await getUserByokStatus(drizzle(context.env.DB), context.get("userId"));
-		return context.json(byokStatusSchema.parse(status));
-	} catch (error) {
-		return handleSubsystemError(context, error);
-	}
-});
-
-app.put(
-	"/api/ai/byok",
-	requireStrictSession,
-	requireSameOrigin,
-	zValidator("json", byokSaveRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context, result.error),
-	),
-	async (context) => {
-		const body = context.req.valid("json");
-		try {
-			const db = drizzle(context.env.DB);
-			const status = await saveUserByokKey(db, context.env.SECRETS_ENCRYPTION_KEY, {
-				userId: context.get("userId"),
-				apiKey: body.apiKey,
-				enabled: body.enabled,
-			});
-			await recordAuditLog(db, {
-				organizationId: "personal",
-				userId: context.get("userId"),
-				action: "ai.byok_save",
-				resourceType: "user_ai_key",
-				resourceId: context.get("userId"),
-				ipAddress: context.req.header("cf-connecting-ip"),
-			}).catch(() => undefined);
-			return context.json(byokStatusSchema.parse(status));
-		} catch (error) {
-			return handleSubsystemError(context, error);
-		}
-	},
-);
-
-app.patch(
-	"/api/ai/byok",
-	requireStrictSession,
-	requireSameOrigin,
-	zValidator("json", byokToggleRequestSchema, (result, context) =>
-		result.success ? undefined : invalidBodyResponse(context, result.error),
-	),
-	async (context) => {
-		try {
-			const db = drizzle(context.env.DB);
-			const updated = await setUserByokEnabled(db, context.get("userId"), context.req.valid("json").enabled);
-			if (!updated) {
-				return context.json(apiErrorResponseSchema.parse({ error: "No BYOK API key is configured." }), 404);
-			}
-			return context.json(byokStatusSchema.parse(updated));
-		} catch (error) {
-			return handleSubsystemError(context, error);
-		}
-	},
-);
-
-app.delete("/api/ai/byok", requireStrictSession, requireSameOrigin, async (context) => {
-	try {
-		const db = drizzle(context.env.DB);
-		await deleteUserByokKey(db, context.get("userId"));
-		await recordAuditLog(db, {
-			organizationId: "personal",
-			userId: context.get("userId"),
-			action: "ai.byok_delete",
-			resourceType: "user_ai_key",
-			resourceId: context.get("userId"),
-			ipAddress: context.req.header("cf-connecting-ip"),
-		}).catch(() => undefined);
-		return context.json(
-			byokStatusSchema.parse({
-				configured: false,
-				enabled: false,
-				provider: "anthropic",
-				maskedHint: null,
-				updatedAt: null,
-			}),
-		);
-	} catch (error) {
-		return handleSubsystemError(context, error);
-	}
-});
-
 app.put(
 	"/api/projects/:projectId/secrets/:name",
 	requireStrictSession,
@@ -2061,11 +1950,7 @@ app.post("/api/projects/:projectId/database/ask/plan", requireSession, requireSa
 	if (!parsed.success) {
 		return context.json(apiErrorResponseSchema.parse({ error: "A question and table schema are required." }), 400);
 	}
-	const { apiKey, isByok } = await resolveEffectiveAnthropicKey(
-		drizzle(context.env.DB),
-		context.env,
-		context.get("userId"),
-	).catch(() => ({ apiKey: undefined, isByok: false }));
+	const apiKey = context.env.ANTHROPIC_API_KEY;
 	if (!apiKey) {
 		return context.json(apiErrorResponseSchema.parse({ error: "AI is not configured." }), 503);
 	}
@@ -2074,7 +1959,7 @@ app.post("/api/projects/:projectId/database/ask/plan", requireSession, requireSa
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
 	try {
-		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id, isByok);
+		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id);
 		if (budgetBlocked) return budgetBlocked;
 		const plan = await planDatabaseQuery(apiKey, parsed.data.question, parsed.data.tables, {
 			signal: context.req.raw.signal,
@@ -2113,11 +1998,7 @@ app.post("/api/projects/:projectId/database/ask/answer", requireSession, require
 	if (!parsed.success) {
 		return context.json(apiErrorResponseSchema.parse({ error: "A question, SQL and rows are required." }), 400);
 	}
-	const { apiKey, isByok } = await resolveEffectiveAnthropicKey(
-		drizzle(context.env.DB),
-		context.env,
-		context.get("userId"),
-	).catch(() => ({ apiKey: undefined, isByok: false }));
+	const apiKey = context.env.ANTHROPIC_API_KEY;
 	if (!apiKey) {
 		return context.json(apiErrorResponseSchema.parse({ error: "AI is not configured." }), 503);
 	}
@@ -2126,7 +2007,7 @@ app.post("/api/projects/:projectId/database/ask/answer", requireSession, require
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
 	try {
-		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id, isByok);
+		const budgetBlocked = await runAiBudgetCheck(context, access.project.organizationId, access.project.id);
 		if (budgetBlocked) return budgetBlocked;
 		const answer = await answerDatabaseQuestion(
 			apiKey,

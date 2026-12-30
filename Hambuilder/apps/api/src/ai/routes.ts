@@ -14,7 +14,6 @@ import type { z } from "zod";
 import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache } from "../build/dependency-sync";
 import { generationRun, projectGenerationLock } from "../db/schema";
 import { recordAuditLog } from "../security/audit";
-import { resolveEffectiveAnthropicKey } from "../secrets/byok";
 import { requireStorageBucket } from "../storage/r2";
 import { AiGenerationError } from "./anthropic";
 import {
@@ -91,9 +90,7 @@ export async function runAiBudgetCheck(
 	context: RouteContext,
 	organizationId: string,
 	projectId: string,
-	isByok = false,
 ): Promise<Response | null> {
-	if (isByok) return null;
 	try {
 		const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
 		await assertCumulativeAiBudgets(drizzle(context.env.DB), {
@@ -179,14 +176,12 @@ export async function handleGenerateProject(
 			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 		}
 		const db = drizzle(context.env.DB);
-		const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+		const apiKey = context.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
 			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 		}
 		const bucket = requireStorageBucket(context.env.STORAGE);
-		const envLimits = resolveDailyTokenLimits(context.env);
-		const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
-		const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+		const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
 		const result = await startOrchestratedGeneration(db, bucket, {
 			apiKey,
 			orgId: access.project.organizationId,
@@ -244,9 +239,7 @@ async function countActiveSharedRunningBuilds(
 async function shouldQueueBuild(
 	db: ReturnType<typeof drizzle>,
 	env: Env,
-	isByok: boolean,
 ): Promise<boolean> {
-	if (isByok) return false;
 	if (!isQueueDispatchEnabled(env) || !env.BUILD_QUEUE) return false;
 	const activeRunning = await countActiveSharedRunningBuilds(db);
 	return activeRunning >= resolveMaxConcurrentSharedBuilds(env);
@@ -323,15 +316,13 @@ export async function handleGenerateProjectStream(
 				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 			}
 			const db = drizzle(context.env.DB);
-			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+			const apiKey = context.env.ANTHROPIC_API_KEY;
 			if (!apiKey) {
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const useQueue = await shouldQueueBuild(db, context.env, isByok);
-			const envLimits = resolveDailyTokenLimits(context.env);
-			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
-			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+			const useQueue = await shouldQueueBuild(db, context.env);
+			const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
 			const prepared = await prepareOrchestratedGeneration(db, bucket, {
 				orgId: access.project.organizationId,
 				projectId,
@@ -420,15 +411,13 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 			}
 			const db = drizzle(context.env.DB);
-			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+			const apiKey = context.env.ANTHROPIC_API_KEY;
 			if (!apiKey) {
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const useQueue = await shouldQueueBuild(db, context.env, isByok);
-			const envLimits = resolveDailyTokenLimits(context.env);
-			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
-			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+			const useQueue = await shouldQueueBuild(db, context.env);
+			const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
 			const prepared = await prepareResumeOrchestratedGeneration(db, bucket, {
 				orgId: access.project.organizationId,
 				projectId,
@@ -489,14 +478,12 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 			}
 			const db = drizzle(context.env.DB);
-			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+			const apiKey = context.env.ANTHROPIC_API_KEY;
 			if (!apiKey) {
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const envLimits = resolveDailyTokenLimits(context.env);
-			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
-			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+			const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
 			const result = await resumeOrchestratedGeneration(db, bucket, {
 				apiKey,
 				orgId: access.project.organizationId,

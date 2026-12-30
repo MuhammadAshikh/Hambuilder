@@ -4,8 +4,6 @@ import { drizzle } from "drizzle-orm/d1";
 import { InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache } from "../build/dependency-sync";
 import { StorageQuotaExceededError, StorageUnavailableError } from "../storage/r2";
-import { resolveEffectiveAnthropicKey } from "../secrets/byok";
-import { SecretError } from "../secrets/service";
 import {
 	GenerationCancelledError,
 	getGenerationRun,
@@ -266,19 +264,7 @@ export class GenerationRunnerDO extends DurableObject<Env> {
 			this.finalizeTerminal(503, { error: new StorageUnavailableError().message });
 			return;
 		}
-		let apiKey: string | undefined;
-		let isByok = false;
-		try {
-			const resolved = await resolveEffectiveAnthropicKey(db, this.env, state.user_id);
-			apiKey = resolved.apiKey;
-			isByok = resolved.isByok;
-		} catch (err) {
-			if (err instanceof SecretError) {
-				this.finalizeTerminal(err.status, { error: err.message });
-				return;
-			}
-			throw err;
-		}
+		const apiKey = this.env.ANTHROPIC_API_KEY;
 		if (!apiKey) {
 			this.finalizeTerminal(503, { error: "AI generation is not configured." });
 			return;
@@ -298,9 +284,7 @@ export class GenerationRunnerDO extends DurableObject<Env> {
 
 		const controller = new AbortController();
 		this.activeController = controller;
-		const envLimits = resolveDailyTokenLimits(this.env);
-		const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
-		const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+		const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(this.env);
 		const phasedEnabled = isPhasedGenerationEnabled({
 			PHASED_GENERATION_ENABLED: state.phased_enabled ?? this.env.PHASED_GENERATION_ENABLED,
 		});

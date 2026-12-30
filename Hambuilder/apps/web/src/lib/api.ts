@@ -20,8 +20,6 @@ import {
 import { runLocalAuth } from "./local-db/auth";
 import {
 	apiErrorResponseSchema,
-	type ByokStatus,
-	byokStatusSchema,
 	databaseAskPlanResponseSchema,
 	databaseAskAnswerResponseSchema,
 	type GenerationActivity,
@@ -417,38 +415,6 @@ export async function attachToGenerationEvents(
 		},
 	);
 	return readGenerationSseStream(response, callbacks);
-}
-
-export async function getByokStatus(): Promise<ByokStatus> {
-	const body = await requestJson("/api/ai/byok", { method: "GET" }, "Could not load API key status.");
-	return byokStatusSchema.parse(body);
-}
-
-export async function saveByokKey(apiKey: string, enabled = true): Promise<ByokStatus> {
-	const body = await requestJson(
-		"/api/ai/byok",
-		{ method: "PUT", body: JSON.stringify({ apiKey, enabled }) },
-		"Could not save your API key.",
-	);
-	return byokStatusSchema.parse(body);
-}
-
-export async function toggleByokKey(enabled: boolean): Promise<ByokStatus> {
-	const body = await requestJson(
-		"/api/ai/byok",
-		{ method: "PATCH", body: JSON.stringify({ enabled }) },
-		"Could not update your API key setting.",
-	);
-	return byokStatusSchema.parse(body);
-}
-
-export async function deleteByokKey(): Promise<ByokStatus> {
-	const body = await requestJson(
-		"/api/ai/byok",
-		{ method: "DELETE", body: "{}" },
-		"Could not remove your API key.",
-	);
-	return byokStatusSchema.parse(body);
 }
 
 

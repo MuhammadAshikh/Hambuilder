@@ -137,7 +137,7 @@ export function assertOk(response: Response) {
 		}
 		if (response.status === 401 || response.status === 403) {
 			throw new AiGenerationError(
-				`AI provider rejected the API key (HTTP ${response.status}). Check or disable your BYOK key in settings.`,
+				`AI provider rejected the API key (HTTP ${response.status}).`,
 				"http",
 				response.status,
 			);

@@ -345,20 +345,6 @@ export const projectSecret = sqliteTable(
 	(table) => [uniqueIndex("project_secret_project_name_idx").on(table.projectId, table.name)],
 );
 
-// Per-user BYOK API key encrypted at rest via AES-GCM (SECRETS_ENCRYPTION_KEY).
-export const userAiKey = sqliteTable("user_ai_key", {
-	userId: text("user_id")
-		.primaryKey()
-		.references(() => user.id, { onDelete: "cascade" }),
-	provider: text("provider", { enum: ["anthropic"] }).notNull().default("anthropic"),
-	ciphertext: text("ciphertext").notNull(),
-	iv: text("iv").notNull(),
-	maskedHint: text("masked_hint").notNull(),
-	enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
-	createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-	updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
-
 export const usageRecord = sqliteTable(
 	"usage_record",
 	{

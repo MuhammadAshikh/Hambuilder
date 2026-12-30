@@ -3,7 +3,6 @@ import { ArrowRight, Blocks, Check, Code2, LogOut, Pencil, X } from "lucide-reac
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AuthPanel } from "./components/auth-panel";
 import { BuilderStudio } from "./components/builder-studio";
-import { ByokKeyButton } from "./components/byok-dialog";
 import { LandingHeader } from "./components/landing-hero";
 import { PromptLengthHint, promptLengthOver } from "./components/prompt-length-hint";
 import { Button } from "./components/ui/button";
@@ -298,7 +297,6 @@ function App() {
 						<span className="hidden max-w-[200px] truncate text-xs text-zinc-400 sm:inline">
 							{session.data?.user.email}
 						</span>
-						<ByokKeyButton />
 						<button
 							type="button"
 							onClick={() => logout.mutate()}

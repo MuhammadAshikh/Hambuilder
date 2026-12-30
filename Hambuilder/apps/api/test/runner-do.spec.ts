@@ -1,5 +1,5 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
@@ -8,7 +8,7 @@ import { parseOptionalDailyTokenLimit, resolveDailyTokenLimits } from "../src/ai
 import { prepareOrchestratedGeneration } from "../src/ai/orchestrator";
 import { createDoRunStore } from "../src/ai/run-store";
 import { handleBuildQueue } from "../src/ai/routes";
-import { aiBudgetReservation, generationFile, generationPhase, generationRun, project, projectGenerationLock, usageRecord, userAiKey } from "../src/db/schema";
+import { aiBudgetReservation, generationFile, generationPhase, generationRun, project, projectGenerationLock, usageRecord } from "../src/db/schema";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -599,163 +599,5 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 
 		expect(await db.select().from(generationPhase).where(eq(generationPhase.runId, prepared.run.id))).toHaveLength(1);
 		expect(await db.select().from(generationFile).where(eq(generationFile.runId, prepared.run.id))).toHaveLength(1);
-	});
-
-	it("encrypts user BYOK keys, isolates users, bypasses shared queue & platform daily limits, and enforces key CRUD", async () => {
-		vi.spyOn(console, "info").mockImplementation(() => {});
-		const encKey = btoa("0123456789abcdef0123456789abcdef");
-		const { cookie, orgId, projectId } = await createUserProject("BYOK App");
-		const userB = await createUserProject("Non-BYOK User");
-		const byokEnv: Env = {
-			...env,
-			SECRETS_ENCRYPTION_KEY: encKey,
-			// Intentionally omit platform ANTHROPIC_API_KEY and enable BUILD_QUEUE + strict daily cap to prove BYOK bypasses both.
-			ANTHROPIC_API_KEY: undefined,
-			BACKGROUND_DO_EXECUTION: "false",
-			QUEUE_DISPATCH_ENABLED: "true",
-			ORG_DAILY_AI_TOKENS: "100",
-			PROJECT_DAILY_AI_TOKENS: "100",
-		};
-
-		// Reject invalid format.
-		const badRes = await app.request(
-			`${API_ORIGIN}/api/ai/byok`,
-			{
-				method: "PUT",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
-				body: JSON.stringify({ apiKey: "invalid-not-anthropic" }),
-			},
-			byokEnv,
-		);
-		expect(badRes.status).toBe(400);
-
-		const userSecretKey = "sk-ant-api03-testbyoksecretkey9876";
-		const saveRes = await app.request(
-			`${API_ORIGIN}/api/ai/byok`,
-			{
-				method: "PUT",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
-				body: JSON.stringify({ apiKey: userSecretKey, enabled: true }),
-			},
-			byokEnv,
-		);
-		expect(saveRes.status).toBe(200);
-		const savedStatus = (await saveRes.json()) as {
-			configured: boolean;
-			enabled: boolean;
-			maskedHint: string | null;
-		};
-		expect(savedStatus.configured).toBe(true);
-		expect(savedStatus.enabled).toBe(true);
-		expect(savedStatus.maskedHint).toBe("sk-ant-...9876");
-		expect(JSON.stringify(savedStatus)).not.toContain(userSecretKey);
-
-		// Raw key must not appear in D1 plaintext.
-		const db = drizzle(env.DB);
-		const [projRow] = await db.select().from(project).where(eq(project.id, projectId));
-		const [storedRow] = await db.select().from(userAiKey).where(eq(userAiKey.userId, projRow.createdBy));
-		expect(storedRow.ciphertext).not.toContain(userSecretKey);
-
-		// User B cannot see or use User A's key.
-		const bStatus = await app.request(`${API_ORIGIN}/api/ai/byok`, { headers: { Cookie: userB.cookie } }, byokEnv);
-		expect(((await bStatus.json()) as { configured: boolean }).configured).toBe(false);
-		const bGen = await app.request(
-			`${API_ORIGIN}/api/projects/${userB.projectId}/generate`,
-			{
-				method: "POST",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: userB.cookie },
-				body: JSON.stringify({ prompt: "Should fail without platform or user B key" }),
-			},
-			byokEnv,
-		);
-		expect(bGen.status).toBe(503);
-
-		// Exceed platform org/project daily caps heavily; User A's BYOK still runs without 429 and sends User A's key.
-		await db.insert(usageRecord).values({
-			id: `platform-cap-${crypto.randomUUID()}`,
-			organizationId: orgId,
-			projectId,
-			userId: projRow.createdBy,
-			kind: "ai_tokens",
-			quantity: 999_999,
-			metadataJson: "{}",
-			createdAt: new Date(),
-		});
-
-		const seenHeaders: Array<string | null> = [];
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-				const h = new Headers(init?.headers);
-				seenHeaders.push(h.get("x-api-key"));
-				const text = JSON.stringify({
-					summary: "BYOK updated header",
-					upserts: [
-						{
-							path: "src/App.tsx",
-							content: 'export function App() { return <main><h1>BYOK Built</h1></main>; }\nexport default App;\n',
-						},
-					],
-					deletePaths: [],
-				});
-				const sse = [
-					`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 100, output_tokens: 1 } } })}\n\n`,
-					`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text } })}\n\n`,
-					`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 60 } })}\n\n`,
-					`event: message_stop\ndata: {"type":"message_stop"}\n\n`,
-				].join("");
-				return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
-			}),
-		);
-
-		const aGen = await app.request(
-			`${API_ORIGIN}/api/projects/${projectId}/generate`,
-			{
-				method: "POST",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
-				body: JSON.stringify({ prompt: "Update header to BYOK Built", templateId: "react-vite-tailwind" }),
-			},
-			byokEnv,
-		);
-		expect(aGen.status).toBe(201);
-		expect(seenHeaders).toContain(userSecretKey);
-
-		// Also verify DO + BUILD_QUEUE bypasses queue for BYOK builds.
-		const queueSendSpy = vi.fn();
-		const aStream = await app.request(
-			`${API_ORIGIN}/api/projects/${projectId}/generate/stream`,
-			{
-				method: "POST",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
-				body: JSON.stringify({ prompt: "Second change using BYOK", templateId: "react-vite-tailwind" }),
-			},
-			{
-				...byokEnv,
-				BACKGROUND_DO_EXECUTION: "true",
-				BUILD_QUEUE: { send: queueSendSpy, sendBatch: vi.fn() } as unknown as Queue<BuildQueueMessage>,
-			},
-		);
-		expect(aStream.status).toBe(200);
-		expect(queueSendSpy).not.toHaveBeenCalled();
-
-		// Toggle off & delete.
-		const toggleOff = await app.request(
-			`${API_ORIGIN}/api/ai/byok`,
-			{
-				method: "PATCH",
-				headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
-				body: JSON.stringify({ enabled: false }),
-			},
-			byokEnv,
-		);
-		expect(((await toggleOff.json()) as { enabled: boolean }).enabled).toBe(false);
-
-		const delRes = await app.request(
-			`${API_ORIGIN}/api/ai/byok`,
-			{ method: "DELETE", headers: { Origin: APP_ORIGIN, Cookie: cookie } },
-			byokEnv,
-		);
-		expect(((await delRes.json()) as { configured: boolean }).configured).toBe(false);
-		expect(await db.select().from(userAiKey).where(and(eq(userAiKey.userId, projRow.createdBy)))).toHaveLength(0);
 	});
 });

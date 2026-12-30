@@ -77,7 +77,6 @@ import {
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
 import { CloudDeployPanel } from "./cloud-deploy-panel";
-import { ByokKeyButton } from "./byok-dialog";
 import { VirtualStoragePanel } from "./virtual-storage-panel";
 import { requiredSecretNames, usesAuthRoutes } from "../lib/cloud-requirements";
 import {
@@ -2059,8 +2058,6 @@ export function BuilderStudio({
 							{saveEdits.error.message}
 						</span>
 					)}
-
-					<ByokKeyButton />
 
 					<button
 						type="button"
