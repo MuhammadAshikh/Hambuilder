@@ -1191,8 +1191,10 @@ async function executeGenerationRun(
 			const FILE_PLAN_WAVE_CONCURRENCY = 3;
 			for (let wStart = 0; wStart < pendingFileGroups.length; ) {
 				const firstLayer = pendingFileGroups[wStart].group.layer;
+				// Run shared and ui layers sequentially so downstream groups reuse canonical shell/primitive paths without creating duplicates (e.g. Sidebar vs AppSidebar).
+				const waveLimit = firstLayer === "shared" || firstLayer === "ui" ? 1 : FILE_PLAN_WAVE_CONCURRENCY;
 				const wave: typeof pendingFileGroups = [];
-				while (wStart < pendingFileGroups.length && wave.length < FILE_PLAN_WAVE_CONCURRENCY) {
+				while (wStart < pendingFileGroups.length && wave.length < waveLimit) {
 					const next = pendingFileGroups[wStart];
 					// Plan each architectural layer sequentially (shared -> ui -> pages -> entry) so downstream layers reuse exact upstream file paths without duplicates.
 					if (wave.length > 0 && next.group.layer !== firstLayer) break;
@@ -1203,7 +1205,8 @@ async function executeGenerationRun(
 					...backendFiles,
 					...architecture.moduleGroups.flatMap((_, idx) => groupFilesByIndex.get(idx) ?? []),
 				].map((f) => ({ path: f.path, interface: f.interface, purpose: f.purpose }));
-				const initialBuildSoftCap = effectiveExistingPaths.length <= 14 ? 36 : MAX_FILES_PER_BUILD;
+				const initialBuildSoftCap =
+					effectiveExistingPaths.length <= 14 ? (run.complexity === "complex" ? 44 : 36) : MAX_FILES_PER_BUILD;
 				const plannedCountSoFar =
 					backendFiles.length + Array.from(groupFilesByIndex.values()).reduce((sum, list) => sum + list.length, 0);
 				const remainingGroupsInStage = pendingFileGroups.length - (wStart - wave.length);
@@ -1906,9 +1909,11 @@ async function finalizeAndCommit(
 				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))];
 				for (let idx = 0; idx < brokenPaths.length; idx++) {
 					const path = brokenPaths[idx];
+					if (input.protectedPaths.includes(path)) continue;
 					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
-					const file = workingFiles.find((f) => f.path === path);
-					if (!file) continue;
+					const currentContent =
+						workingFiles.find((f) => f.path === path)?.content ?? (await input.readExisting(path));
+					if (currentContent === null) continue;
 					await emitStage("repairing_errors", {
 						waitingOnModel: true,
 						currentItem: path,
@@ -1925,7 +1930,7 @@ async function finalizeAndCommit(
 					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
 					const planned = fullPlan.files.find((p) => p.path === path) ?? {
 						path,
-						action: "edit" as const,
+						action: existingSet.has(path) ? ("edit" as const) : ("create" as const),
 						purpose: "",
 						interface: "",
 					};
@@ -1934,7 +1939,7 @@ async function finalizeAndCommit(
 						input.genInput,
 						fullPlan,
 						planned,
-						file.content,
+						currentContent,
 						controller.signal,
 						codeErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
 					);
@@ -1942,7 +1947,7 @@ async function finalizeAndCommit(
 					await input.store.saveFile({
 						path,
 						wave: 9,
-						action: "edit",
+						action: existingSet.has(path) ? "edit" : "create",
 						content: fixedContent,
 					});
 				}

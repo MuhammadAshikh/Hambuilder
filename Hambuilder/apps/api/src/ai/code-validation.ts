@@ -682,6 +682,31 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 		}
 	}
 
+	// 4d. Detect global /api/* or * middleware checking c.get("user") BEFORE requireUser has populated it.
+	for (const file of files) {
+		if (file.path !== "src/server/routes.ts" && (!file.path.startsWith("src/server/") || file.path === "src/server/auth.ts")) {
+			continue;
+		}
+		const hasRouterLevelRequireUser = /\.use\(\s*['"](?:\/api\/\*|\*)['"]\s*,\s*requireUser\b/.test(file.content);
+		const useMatches = file.content.matchAll(/\.use\(\s*(['"])((?:\/api\/\*|\*|\/api\/[^'"]+))\1\s*,/g);
+		for (const m of useMatches) {
+			const startIdx = m.index ?? 0;
+			const snippet = file.content.slice(startIdx, Math.min(file.content.length, startIdx + 900));
+			const getUserMatch = /c\.get\(\s*['"]user['"]\s*\)/.exec(snippet);
+			if (!getUserMatch) continue;
+			const prefixBeforeGet = snippet.slice(0, getUserMatch.index);
+			const callsRequireBefore =
+				/\brequireUser\b/.test(prefixBeforeGet) || /\bcurrentUser\s*\(/.test(prefixBeforeGet);
+			const rejectsUnauthorized = /\b401\b|UNAUTHORIZED|Unauthorized/.test(snippet);
+			if (!callsRequireBefore && !hasRouterLevelRequireUser && rejectsUnauthorized) {
+				errors.push(
+					`${file.path}: registers "${m[2]}" middleware checking c.get("user") BEFORE requireUser runs (protected src/worker.ts has NO global session middleware), causing every /api/* endpoint to fail with 401 Unauthorized. Remove the premature !c.get("user") check and pass requireUser from ./auth directly on protected routes/prefixes (keeping /api/health, /api/auth/*, and public GET routes accessible).`,
+				);
+				break;
+			}
+		}
+	}
+
 	const canResolvePreviewTable = (seg: string): boolean => {
 		const raw = seg.trim();
 		if (!raw) return false;
@@ -1292,13 +1317,20 @@ export function formatTypeScriptContractSummary(
 	return sections.join("\n\n");
 }
 
-const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:Sidebar|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
-const HEADER_BAR_PATH_RE = /(?:^|\/)(?:Sidebar|Header|HeaderBar|AppHeader|TopHeader|TopBar|Footer|FooterBar|FilterDisplayBar|FilterSubBar|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
+const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:AppSidebar|Sidebar|NavigationRail|NavSidebar|SideNav|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
+const HEADER_BAR_PATH_RE = /(?:^|\/)(?:AppSidebar|Sidebar|NavigationRail|NavSidebar|SideNav|Header|HeaderBar|AppHeader|TopHeader|TopBar|Footer|FooterBar|FilterDisplayBar|FilterSubBar|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
 const SHELL_ROOT_PATH_RE = /^(?:src\/(?:App|Home)\.tsx|src\/components\/.*AppShell\.tsx)$/;
 const PAGE_VIEW_PATH_RE = /^src\/(?:pages|views)\/.*\.(?:tsx|jsx)$/;
 
+const DUPLICATE_CHROME_ROLE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+	{ label: "Sidebar", pattern: /(?:^|\/)(?:App)?Sidebar\.tsx$/i },
+	{ label: "Header", pattern: /(?:^|\/)(?:App|Top)?Header(?:Bar)?\.tsx$/i },
+	{ label: "CommandPalette", pattern: /(?:^|\/)Command(?:Palette|Menu)\.tsx$/i },
+	{ label: "ShortcutsModal", pattern: /(?:^|\/)(?:Keyboard)?Shortcuts(?:Modal|Help)\.tsx$/i },
+];
+
 // Flags pages rendered inside an existing AppShell/App that also import their own Sidebar/Header/Footer,
-// and root files that directly mount multiple competing Sidebars/Headers/Footers alongside an AppShell that already owns chrome.
+// nested sidebars/duplicate shell role modules, light AuthGate inside dark themes, and competing ModeSwitchers.
 export function findNestedShellProblems(
 	files: { path: string; content: string }[],
 	knownPaths: ReadonlySet<string>,
@@ -1316,18 +1348,58 @@ export function findNestedShellProblems(
 		return out;
 	};
 
+	const problems: string[] = [];
+
+	// Check dark-mode AuthGate parity: flag untouched light starter AuthGate when the app canvas itself is dark-themed.
+	const authGate = filesByPath.get("src/auth/AuthGate.tsx");
+	if (authGate && /\bbg-white\b/.test(authGate) && /\b(?:from-slate-50|border-slate-200|text-slate-900)\b/.test(authGate)) {
+		const uiFiles = [...filesByPath.entries()].filter(
+			([p]) => p !== "src/auth/AuthGate.tsx" && /^src\/.*\.(?:tsx|jsx|css)$/i.test(p),
+		);
+		const darkUiCount = uiFiles.filter(([, c]) =>
+			/(?:bg-\[#0[0-9a-f]{5}\]|bg-\[#1[0-4][0-9a-f]{4}\]|bg-(?:slate|zinc|neutral|gray)-9[05]0)/i.test(c),
+		).length;
+		const homeOrShell = (filesByPath.get("src/Home.tsx") ?? "") + "\n" + (filesByPath.get("src/App.tsx") ?? "");
+		const usesLightPrimaryCanvas = /\b(?:bg-white|bg-\[#FFF(?:FFF)?\]|bg-\[#F[A-F0-9]{5}\])\b/i.test(homeOrShell);
+		if (darkUiCount >= 2 && !usesLightPrimaryCanvas) {
+			problems.push(
+				`src/auth/AuthGate.tsx: uses light starter card classes (bg-white / border-slate-200) inside a dark-theme application. Restyle src/auth/AuthGate.tsx to match the app's dark background, elevated panel, border, and high-contrast text tokens while preserving /api/auth/me, /api/auth/login, /api/auth/signup, /api/auth/logout, and defensive data?.user ?? data parsing.`,
+			);
+		}
+	}
+
+	// Check duplicate active shell role modules (e.g. AppSidebar + Sidebar, AppHeader + Header, CommandMenu + CommandPalette).
+	const allImportedTargets = new Set<string>();
+	for (const path of filesByPath.keys()) {
+		if (!isSourceFilePath(path)) continue;
+		for (const dep of resolvedImportsOf(path)) allImportedTargets.add(dep);
+	}
+	for (const { label, pattern } of DUPLICATE_CHROME_ROLE_PATTERNS) {
+		const activeMatches = [...filesByPath.keys()].filter((p) => pattern.test(p) && allImportedTargets.has(p));
+		if (activeMatches.length > 1) {
+			const keeper =
+				activeMatches.find((p) => /(?:^|\/)(?:Sidebar|Header|CommandPalette|ShortcutsModal)\.tsx$/i.test(p)) ??
+				activeMatches[0];
+			for (const dup of activeMatches) {
+				if (dup === keeper) continue;
+				problems.push(
+					`${dup}: duplicates ${keeper} (${label} role) in the rendered component tree, causing duplicate nested chrome or overlays. Consolidate everything into ${keeper} and remove ${dup} imports from parent components.`,
+				);
+			}
+		}
+	}
+
 	const rootHasShellChrome = Array.from(filesByPath.keys()).some(
 		(path) =>
 			SHELL_ROOT_PATH_RE.test(path) &&
 			resolvedImportsOf(path).some((dep) => SHELL_CHROME_PATH_RE.test(dep) || /AppShell\.tsx$/i.test(dep)),
 	);
-	if (!rootHasShellChrome) return [];
+	if (!rootHasShellChrome) return problems;
 
 	const shellAppFile = [...filesByPath.entries()].find(
 		([p, content]) => /AppShell\.tsx$/i.test(p) && (/<header\b/i.test(content) || resolvedImportsOf(p).some((d) => HEADER_BAR_PATH_RE.test(d))),
 	);
 
-	const problems: string[] = [];
 	for (const path of filesByPath.keys()) {
 		if (PAGE_VIEW_PATH_RE.test(path)) {
 			const chromeDeps = resolvedImportsOf(path).filter((dep) => SHELL_CHROME_PATH_RE.test(dep));

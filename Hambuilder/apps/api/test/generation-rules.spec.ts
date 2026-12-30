@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { generationRules, selectDesignDirection, shouldPrioritizeUiUx, userContent } from "../src/ai/anthropic";
+import { findBackendIntegrationProblems, findNestedShellProblems } from "../src/ai/code-validation";
 import { placeholderProblems } from "../src/ai/file-generation";
 
 describe("generation rules by project mode and UI/UX priority", () => {
@@ -37,6 +38,53 @@ describe("generation rules by project mode and UI/UX priority", () => {
 			'export function Home() { return <div><h2>Balances is not available in test mode yet</h2><p>Home, Payments and Customers hold the live test data for this workspace.</p></div>; }',
 		);
 		expect(stubIssues.some((m) => m.includes("stubbed"))).toBe(true);
+	});
+
+	it("flags premature /api/* auth middleware reading c.get('user') before requireUser, duplicate shell roles, and light AuthGate in dark apps", () => {
+		const backendProblems = findBackendIntegrationProblems([
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{
+				path: "src/server/routes.ts",
+				content:
+					'import { requireUser } from "./auth"; export function registerAppRoutes(app: any) { app.use("/api/*", async (c: any, next: any) => { if (!c.get("user")) return c.json({ error: "Unauthorized" }, 401); await next(); }); app.get("/api/issues", requireUser, (c: any) => c.json([])); }',
+			},
+		]);
+		expect(backendProblems.some((m) => m.includes("BEFORE requireUser runs"))).toBe(true);
+
+		const cleanBackend = findBackendIntegrationProblems([
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{
+				path: "src/server/routes.ts",
+				content:
+					'import { requireUser } from "./auth"; export function registerAppRoutes(app: any) { app.get("/api/issues", requireUser, (c: any) => c.json([])); }',
+			},
+		]);
+		expect(cleanBackend).toEqual([]);
+
+		const files = [
+			{ path: "src/Home.tsx", content: 'import { AppSidebar } from "./components/shell/AppSidebar"; export function Home() { return <div className="bg-[#0F1012]"><AppSidebar /></div>; }' },
+			{ path: "src/components/shell/AppSidebar.tsx", content: 'import { Sidebar } from "./Sidebar"; export function AppSidebar() { return <div className="bg-[#08090A]"><Sidebar /></div>; }' },
+			{ path: "src/components/shell/Sidebar.tsx", content: 'export function Sidebar() { return <aside className="bg-[#08090A]" />; }' },
+			{ path: "src/auth/AuthGate.tsx", content: '<main className="from-slate-50"><div className="bg-white border-slate-200 text-slate-900" /></main>' },
+		];
+		const shellProblems = findNestedShellProblems(files, new Set(files.map((f) => f.path)));
+		expect(shellProblems.some((m) => m.includes("AuthGate.tsx") && m.includes("dark-theme"))).toBe(true);
+		expect(shellProblems.some((m) => m.includes("duplicates src/components/shell/Sidebar.tsx"))).toBe(true);
+
+		const lightCanvasFiles = [
+			{ path: "src/Home.tsx", content: 'export function Home() { return <div className="bg-white"><div className="bg-[#0F1012]" /></div>; }' },
+			{ path: "src/index.css", content: ".x { color: #111; }" },
+			{ path: "src/components/Hero.tsx", content: '<section className="bg-[#0F1012]" />' },
+			{ path: "src/auth/AuthGate.tsx", content: '<main className="from-slate-50"><div className="bg-white border-slate-200 text-slate-900" /></main>' },
+		];
+		const lightProblems = findNestedShellProblems(lightCanvasFiles, new Set(lightCanvasFiles.map((f) => f.path)));
+		expect(lightProblems.some((m) => m.includes("AuthGate.tsx"))).toBe(false);
+	});
+
+	it("includes single canonical module and worker session-middleware rules in fullstack instructions", () => {
+		const rules = generationRules("fullstack", "Build Linear.app clone with dark mode #0F1012").join("\n");
+		expect(rules).toContain("src/components/ui/Primitives.tsx");
+		expect(rules).toContain("NO global session middleware before registerAppRoutes(app)");
 	});
 
 	it("respects explicit user requests to defocus UI/UX and focus elsewhere", () => {
