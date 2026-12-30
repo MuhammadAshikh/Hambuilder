@@ -58,6 +58,7 @@ import {
 	declaredPackageNames,
 	findBackendIntegrationProblems,
 	findImportProblems,
+	findMissingJsxPropProblems,
 	findNestedShellProblems,
 	findSqlMigrationProblems,
 	findSyntaxErrors,
@@ -1469,6 +1470,7 @@ async function runWavesAndCommit(
 		);
 
 	const FOUNDATION_CONTRACT_RE = /^src\/(?:types|data|state|context|store|stores|hooks|lib)\//;
+	const SHELL_PAGE_CONTRACT_RE = /^src\/(?:pages|views|components\/(?:shell|overlays|issue))\//;
 	const knownPlannedPaths = new Set([...input.existingPaths, ...ordered.files.map((f) => f.path)]);
 	const buildDependencyContractContext = (planned: DetailedPlannedFile): string => {
 		const seen = new Set<string>();
@@ -1484,6 +1486,15 @@ async function runWavesAndCommit(
 			const dep = resolvePlannedImport(planned.path, spec, knownPlannedPaths);
 			if (dep) addContractFile(dep);
 		}
+		const isEntryOrShell =
+			planned.path === "src/App.tsx" || planned.path === "src/Home.tsx" || /AppShell\.tsx$/i.test(planned.path);
+		if (isEntryOrShell) {
+			for (const f of ordered.files) {
+				if (f.wave < planned.wave && SHELL_PAGE_CONTRACT_RE.test(f.path)) {
+					addContractFile(f.path);
+				}
+			}
+		}
 		for (const f of ordered.files) {
 			if (f.wave < planned.wave && FOUNDATION_CONTRACT_RE.test(f.path)) {
 				addContractFile(f.path);
@@ -1494,7 +1505,10 @@ async function runWavesAndCommit(
 				addContractFile(f.path);
 			}
 		}
-		const summary = formatTypeScriptContractSummary(orderedContractFiles.slice(0, 18));
+		const summary = formatTypeScriptContractSummary(
+			orderedContractFiles.slice(0, isEntryOrShell ? 24 : 18),
+			isEntryOrShell ? 9500 : 6500,
+		);
 		return summary
 			? `Generated upstream TypeScript exports & component/hook signatures (MATCH these exact export names, prop names, and field names):\n${summary}`
 			: "";
@@ -1738,7 +1752,10 @@ async function finalizeAndCommit(
 		for (const f of files) projectMap.set(f.path, f.content);
 		const projectFiles = Array.from(projectMap, ([path, content]) => ({ path, content }));
 		const backendErrors = findBackendIntegrationProblems(projectFiles);
-		const nestedShellErrors = findNestedShellProblems(projectFiles, knownPaths);
+		const nestedShellErrors = [
+			...findNestedShellProblems(projectFiles, knownPaths),
+			...findMissingJsxPropProblems(projectFiles, knownPaths),
+		];
 		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, nestedShellErrors, projectFiles };
 	};
 
@@ -1877,6 +1894,55 @@ async function finalizeAndCommit(
 							wave: 9,
 							action: existingSet.has(updated.path) ? "edit" : "create",
 							content: updated.content,
+						});
+					}
+				}
+				const postWireProblems = await findAllIntegrationProblems(workingFiles);
+				if (postWireProblems.nestedShellErrors.length > 0) {
+					const postPaths = [...new Set(postWireProblems.nestedShellErrors.map((m) => m.split(":")[0]).filter(Boolean))];
+					for (const path of postPaths) {
+						if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
+						const file = workingFiles.find((f) => f.path === path);
+						if (!file) continue;
+						await input.renewIfNeeded?.();
+						await assertCumulativeAiBudgets(db, {
+							organizationId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+							runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
+						});
+						await updateGenerationRunState(db, {
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							repairCountDelta: 1,
+						});
+						repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
+						const planned = fullPlan.files.find((p) => p.path === path) ?? {
+							path,
+							action: "edit" as const,
+							purpose: "",
+							interface: "",
+						};
+						const fixed = await writeFile(
+							input.apiKey,
+							input.genInput,
+							fullPlan,
+							planned,
+							file.content,
+							controller.signal,
+							postWireProblems.nestedShellErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
+						);
+						workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixed }];
+						await saveFileCheckpoint(db, bucket, {
+							orgId: run.organizationId,
+							projectId: run.projectId,
+							runId: run.id,
+							fencingToken,
+							path,
+							wave: 9,
+							action: existingSet.has(path) ? "edit" : "create",
+							content: fixed,
 						});
 					}
 				}

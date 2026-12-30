@@ -646,7 +646,7 @@ function resolveProjectImport(from: string, spec: string, known: Set<string>): s
 }
 
 const DUPLICATE_CHROME_BASENAME_RE =
-	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|Footer|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
+	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|Footer|FooterBar|WorkspaceSwitcher|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
 
 function computeReachedFiles(
 	entries: string[],
@@ -686,7 +686,6 @@ export async function findUnrenderedComponents(
 	const entries = input.mode === "frontend" ? ["src/App.tsx"] : ["src/App.tsx", "src/Home.tsx"];
 	const reached = await computeReachedFiles(entries, knownPaths, loadContent);
 	const appAlreadyMountedShell = [...reached].some((p) => /\/(?:AppShell|Sidebar)\.(?:tsx|jsx)$/i.test(p));
-	const reachedHasHeader = [...reached].some((p) => /\/(?:Header|TopHeader|HeaderBar|AppHeader|FilterDisplayBar)\.(?:tsx|jsx)$/i.test(p));
 	const reachedHasPalette = [...reached].some((p) => /\/(?:CommandPalette|CommandMenu)\.(?:tsx|jsx)$/i.test(p));
 
 	return plan.files
@@ -696,11 +695,9 @@ export async function findUnrenderedComponents(
 		.filter((item) => {
 			if (!appAlreadyMountedShell) return true;
 			const base = item.path.split("/").pop() ?? "";
-			// When App/Home already mounts an active AppShell, do not force-wire orphaned competing headers/sidebars/menus onto it.
+			// When App/Home already mounts an AppShell/Sidebar, never force-wire orphaned duplicate chrome bars into App.tsx.
 			if (DUPLICATE_CHROME_BASENAME_RE.test(base)) {
-				if (/command/i.test(base) && !reachedHasPalette) return true;
-				if (/header|filter/i.test(base) && !reachedHasHeader) return true;
-				return false;
+				return /command/i.test(base) && !reachedHasPalette;
 			}
 			return true;
 		})

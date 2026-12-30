@@ -905,13 +905,13 @@ export function formatTypeScriptContractSummary(
 	return sections.join("\n\n");
 }
 
-const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:Sidebar|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer)\.(?:tsx|jsx)$/i;
-const HEADER_BAR_PATH_RE = /(?:^|\/)(?:Header|HeaderBar|AppHeader|TopHeader|TopBar|FilterDisplayBar|FilterSubBar)\.(?:tsx|jsx)$/i;
+const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:Sidebar|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
+const HEADER_BAR_PATH_RE = /(?:^|\/)(?:Sidebar|Header|HeaderBar|AppHeader|TopHeader|TopBar|Footer|FooterBar|FilterDisplayBar|FilterSubBar|WorkspaceSwitcher)\.(?:tsx|jsx)$/i;
 const SHELL_ROOT_PATH_RE = /^(?:src\/(?:App|Home)\.tsx|src\/components\/.*AppShell\.tsx)$/;
 const PAGE_VIEW_PATH_RE = /^src\/(?:pages|views)\/.*\.(?:tsx|jsx)$/;
 
 // Flags pages rendered inside an existing AppShell/App that also import their own Sidebar/Header/Footer,
-// and root files that directly mount multiple competing Headers/FilterBars alongside AppShell.
+// and root files that directly mount multiple competing Sidebars/Headers/Footers alongside an AppShell that already owns chrome.
 export function findNestedShellProblems(
 	files: { path: string; content: string }[],
 	knownPaths: ReadonlySet<string>,
@@ -947,14 +947,183 @@ export function findNestedShellProblems(
 			}
 		} else if (path === "src/App.tsx" || path === "src/Home.tsx") {
 			const deps = resolvedImportsOf(path);
-			const usesAppShell = deps.some((dep) => /AppShell\.tsx$/i.test(dep));
-			const extraHeaderDeps = deps.filter((dep) => HEADER_BAR_PATH_RE.test(dep));
-			if (usesAppShell && extraHeaderDeps.length > 0) {
-				problems.push(
-					`${path}: renders AppShell AND extra header/filter bars (${extraHeaderDeps.join(", ")}), stacking duplicate toolbars. Keep the header/filter bar solely inside AppShell and remove extra Header/FilterDisplayBar mounts from ${path}.`,
-				);
+			const appShellPath = deps.find((dep) => /AppShell\.tsx$/i.test(dep));
+			if (appShellPath) {
+				const appShellDeps = resolvedImportsOf(appShellPath);
+				const appShellContent = filesByPath.get(appShellPath) ?? "";
+				const appShellOwnsChrome =
+					appShellDeps.some((dep) => SHELL_CHROME_PATH_RE.test(dep) || HEADER_BAR_PATH_RE.test(dep)) ||
+					/<(?:aside|Sidebar|TopHeader|Header)\b/i.test(appShellContent);
+				const extraChromeDeps = deps.filter((dep) => HEADER_BAR_PATH_RE.test(dep));
+				if (appShellOwnsChrome && extraChromeDeps.length > 0) {
+					problems.push(
+						`${path}: renders ${appShellPath} (which already renders Sidebar/Header chrome) AND also imports duplicate chrome (${extraChromeDeps.join(", ")}). Remove extra Sidebar, TopHeader, Header, Footer, WorkspaceSwitcher, and FilterDisplayBar wrappers from ${path} so only AppShell renders chrome and children take 100% of main height.`,
+					);
+				}
 			}
 		}
+	}
+	return problems;
+}
+
+// Checks imported local React components with explicit required (non-optional, non-defaulted) TypeScript props
+// so callers like App.tsx cannot silently omit required callbacks (e.g. `<IssuesPage />` dropping `onSelectIssue`).
+export function findMissingJsxPropProblems(
+	files: { path: string; content: string }[],
+	knownPaths: ReadonlySet<string>,
+): string[] {
+	const filesByPath = new Map(files.map((f) => [f.path, f.content]));
+	const parsedCache = new Map<string, ReturnType<typeof parse> | null>();
+	const getAst = (path: string) => {
+		if (!parsedCache.has(path)) {
+			const content = filesByPath.get(path);
+			const plugins = syntaxPluginsFor(path);
+			if (!content || !plugins) {
+				parsedCache.set(path, null);
+			} else {
+				try {
+					parsedCache.set(path, parse(content, { sourceType: "module", plugins, errorRecovery: true }));
+				} catch {
+					parsedCache.set(path, null);
+				}
+			}
+		}
+		return parsedCache.get(path) ?? null;
+	};
+
+	const requiredPropsOf = (componentPath: string, exportName: string): string[] => {
+		const ast = getAst(componentPath);
+		if (!ast) return [];
+		const typeMap = new Map<string, Array<{ name: string; optional: boolean }>>();
+		const collectMembers = (members: Array<unknown>): Array<{ name: string; optional: boolean }> => {
+			const out: Array<{ name: string; optional: boolean }> = [];
+			for (const rawM of members) {
+				const m = rawM as { type?: string; key?: { type?: string; name?: string; value?: string }; optional?: boolean };
+				if (m.type !== "TSPropertySignature") continue;
+				const name = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : undefined;
+				if (name && name !== "children") out.push({ name, optional: Boolean(m.optional) });
+			}
+			return out;
+		};
+		for (const node of ast.program.body) {
+			const inner =
+				node.type === "ExportNamedDeclaration" && node.declaration
+					? node.declaration
+					: node;
+			if (inner.type === "TSInterfaceDeclaration" && inner.id?.name && inner.body?.body) {
+				typeMap.set(inner.id.name, collectMembers(inner.body.body));
+			} else if (
+				inner.type === "TSTypeAliasDeclaration" &&
+				inner.id?.name &&
+				inner.typeAnnotation?.type === "TSTypeLiteral"
+			) {
+				typeMap.set(inner.id.name, collectMembers(inner.typeAnnotation.members ?? []));
+			}
+		}
+
+		const inspectFnParams = (params: Array<unknown>): string[] => {
+			if (params.length !== 1) return [];
+			const p = params[0] as {
+				type?: string;
+				optional?: boolean;
+				properties?: Array<{ type?: string; key?: { name?: string }; value?: { type?: string } }>;
+				typeAnnotation?: { type?: string; typeAnnotation?: { type?: string; typeName?: { name?: string }; members?: Array<unknown> } };
+			};
+			if (p.optional || p.type === "AssignmentPattern") return [];
+			const defaultedProps = new Set<string>();
+			if (p.type === "ObjectPattern" && Array.isArray(p.properties)) {
+				for (const prop of p.properties) {
+					if (prop.type === "ObjectProperty" && prop.value?.type === "AssignmentPattern" && prop.key?.name) {
+						defaultedProps.add(prop.key.name);
+					}
+				}
+			}
+			const ta = p.typeAnnotation?.typeAnnotation;
+			let propsSpec: Array<{ name: string; optional: boolean }> = [];
+			if (ta?.type === "TSTypeLiteral") {
+				propsSpec = collectMembers(ta.members ?? []);
+			} else if (ta?.type === "TSTypeReference" && ta.typeName?.name) {
+				propsSpec = typeMap.get(ta.typeName.name) ?? [];
+			}
+			return propsSpec.filter((spec) => !spec.optional && !defaultedProps.has(spec.name)).map((s) => s.name);
+		};
+
+		for (const node of ast.program.body) {
+			if (exportName === "default" && node.type === "ExportDefaultDeclaration" && node.declaration.type === "FunctionDeclaration") {
+				return inspectFnParams(node.declaration.params);
+			}
+			if (node.type === "ExportNamedDeclaration" && node.declaration?.type === "FunctionDeclaration") {
+				if (node.declaration.id?.name === exportName) {
+					return inspectFnParams(node.declaration.params);
+				}
+			}
+		}
+		return [];
+	};
+
+	const problems: string[] = [];
+	const visitAst = (node: unknown, cb: (el: { name: string; attrs: Set<string>; hasSpread: boolean }) => void) => {
+		if (!node || typeof node !== "object") return;
+		if (Array.isArray(node)) {
+			for (const item of node) visitAst(item, cb);
+			return;
+		}
+		const n = node as Record<string, unknown>;
+		if (n.type === "JSXOpeningElement") {
+			const nameNode = n.name as { type?: string; name?: string } | undefined;
+			if (nameNode?.type === "JSXIdentifier" && typeof nameNode.name === "string" && /^[A-Z]/.test(nameNode.name)) {
+				const attrs = new Set<string>();
+				let hasSpread = false;
+				for (const rawA of (n.attributes as Array<{ type?: string; name?: { name?: string } }> | undefined) ?? []) {
+					if (rawA.type === "JSXSpreadAttribute") hasSpread = true;
+					else if (rawA.type === "JSXAttribute" && rawA.name?.name) attrs.add(rawA.name.name);
+				}
+				cb({ name: nameNode.name, attrs, hasSpread });
+			}
+		}
+		for (const [k, v] of Object.entries(n)) {
+			if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+			if (v && typeof v === "object") visitAst(v, cb);
+		}
+	};
+
+	for (const path of filesByPath.keys()) {
+		if (!/\.(?:tsx|jsx)$/.test(path)) continue;
+		const ast = getAst(path);
+		if (!ast) continue;
+		const importedComponents = new Map<string, string[]>();
+		for (const node of ast.program.body) {
+			if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+			const spec = typeof node.source.value === "string" ? node.source.value : "";
+			const resolved = resolveLocalModulePath(path, spec, knownPaths);
+			if (!resolved || !/\.(?:tsx|jsx)$/.test(resolved)) continue;
+			for (const s of node.specifiers) {
+				if (s.type === "ImportDefaultSpecifier" && /^[A-Z]/.test(s.local.name)) {
+					const req = requiredPropsOf(resolved, "default");
+					if (req.length > 0) importedComponents.set(s.local.name, req);
+				} else if (s.type === "ImportSpecifier" && s.importKind !== "type" && /^[A-Z]/.test(s.local.name)) {
+					const imported = s.imported.type === "Identifier" ? s.imported.name : "";
+					if (imported) {
+						const req = requiredPropsOf(resolved, imported);
+						if (req.length > 0) importedComponents.set(s.local.name, req);
+					}
+				}
+			}
+		}
+		if (importedComponents.size === 0) continue;
+		const reported = new Set<string>();
+		visitAst(ast.program, ({ name, attrs, hasSpread }) => {
+			if (hasSpread || reported.has(name)) return;
+			const req = importedComponents.get(name);
+			if (!req) return;
+			const missing = req.filter((propName) => !attrs.has(propName));
+			if (missing.length > 0) {
+				reported.add(name);
+				problems.push(
+					`${path}: <${name} /> is missing required prop(s): ${missing.join(", ")}. Wire all required callbacks and state props cleanly.`,
+				);
+			}
+		});
 	}
 	return problems;
 }

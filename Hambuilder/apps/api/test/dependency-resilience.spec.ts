@@ -2,7 +2,7 @@
 // the sync share.
 import { describe, expect, it, vi } from "vitest";
 import { DependencyError, collectPackageImports, importSpecifiersOf } from "@hambuilder/shared-types";
-import { findImportProblems, findNestedShellProblems, formatTypeScriptContractSummary } from "../src/ai/code-validation";
+import { findImportProblems, findMissingJsxPropProblems, findNestedShellProblems, formatTypeScriptContractSummary } from "../src/ai/code-validation";
 import {
 	cachedMetadataLookup,
 	fetchPackageMetadata,
@@ -245,7 +245,7 @@ describe("one import parser", () => {
 		];
 		const stackedProblems = findNestedShellProblems(stackedRootFiles, new Set(stackedRootFiles.map((f) => f.path)));
 		expect(stackedProblems).toHaveLength(1);
-		expect(stackedProblems[0]).toContain("renders AppShell AND extra header/filter bars");
+		expect(stackedProblems[0]).toContain("already renders Sidebar/Header chrome) AND also imports duplicate chrome");
 	});
 
 	it("flags non-ASCII import specifiers (e.g. Cyrillic Минус from lucide-react) immediately", () => {
@@ -259,5 +259,28 @@ describe("one import parser", () => {
 		);
 		expect(problems).toHaveLength(1);
 		expect(problems[0]).toContain("non-ASCII identifier");
+	});
+
+	it("flags missing required non-optional JSX props while allowing slot-based AppShell wrappers and optional/defaulted props", () => {
+		const files = [
+			{
+				path: "src/pages/IssuesPage.tsx",
+				content:
+					"interface Props { onOpenIssue: (id: string) => void; filter?: string; }\nexport function IssuesPage({ onOpenIssue, filter }: Props) { return null; }",
+			},
+			{
+				path: "src/components/shell/SlotShell.tsx",
+				content: "export function SlotShell({ sidebar, children }: { sidebar?: unknown; children: unknown }) { return null; }",
+			},
+			{
+				path: "src/App.tsx",
+				content:
+					'import { IssuesPage } from "./pages/IssuesPage";\nimport { SlotShell } from "./components/shell/SlotShell";\nexport default function App() { return <SlotShell><IssuesPage /></SlotShell>; }',
+			},
+		];
+		const known = new Set(files.map((f) => f.path));
+		const propProblems = findMissingJsxPropProblems(files, known);
+		expect(propProblems).toHaveLength(1);
+		expect(propProblems[0]).toContain("<IssuesPage /> is missing required prop(s): onOpenIssue");
 	});
 });
