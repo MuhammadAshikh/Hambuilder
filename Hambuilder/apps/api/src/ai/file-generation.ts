@@ -36,8 +36,9 @@ const FILE_TIMEOUT_MS = 300_000;
 const FILE_CONCURRENCY = 20;
 const MAX_PLANNED_FILES = 60;
 const MAX_SUMMARY_CHARS = 6000;
-// Template placeholder text that must never reach a finished app.
+// Template placeholder and stubbed-view text that must never reach a finished app.
 const PLACEHOLDER_PATTERN = /Starter App|Starter item|Replace with your own data|lorem ipsum/i;
+const STUB_SCREEN_PATTERN = /\bis not available(?: in [\w-]+ mode)? yet\b|\bnot implemented yet\b|\bcoming soon\b|\bunder construction\b|\bhold(?:s|ing)? the live test data for\b/i;
 const NATIVE_MODAL_PATTERN = /(?:window\s*\.\s*)?\b(?:alert|confirm|prompt)\s*\(/;
 // Shared quality bar for the planner and every file writer. It raises output quality without a bigger model.
 export const QUALITY_BAR = [
@@ -75,6 +76,11 @@ export function placeholderProblems(path: string, content: string): string[] {
 	const problems: string[] = [];
 	if (PLACEHOLDER_PATTERN.test(content)) {
 		problems.push(`${path} still contains template placeholder text. Replace it with real content for this app.`);
+	}
+	if (/\.(tsx|jsx)$/i.test(path) && STUB_SCREEN_PATTERN.test(content)) {
+		problems.push(
+			`${path} contains a stubbed "not available yet / coming soon" placeholder screen. Implement the full interactive view wired to the existing SQLite table / REST endpoint.`,
+		);
 	}
 	if (/\.(tsx|jsx)$/i.test(path) && NATIVE_MODAL_PATTERN.test(content)) {
 		problems.push(

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	findBackendIntegrationProblems,
 	findCssAnimationProblems,
+	findMissingJsxPropProblems,
 	findMissingReactNamespaceProblems,
 	findNestedShellProblems,
 	findSqlMigrationProblems,
@@ -1069,5 +1070,28 @@ export const Ok = React.forwardRef<HTMLDivElement, { children: ReactNode }>((pro
 		expect(mismatchErrs.some((e) => e.includes('reads ".fieldErrors.<field>" directly'))).toBe(true);
 		expect(mismatchErrs.some((e) => e.includes('calls "/api/commands"'))).toBe(true);
 		expect(mismatchErrs.some((e) => e.includes('"/api/preferences"'))).toBe(false);
+
+		// Imported props type + arrow component missing required props must be caught by findMissingJsxPropProblems.
+		const importedPropsFiles = [
+			{ path: "src/types/issues.ts", content: "export interface IssuesPageProps { searchQuery: string; statusFilter?: string; }" },
+			{ path: "src/pages/IssuesPage.tsx", content: 'import type { IssuesPageProps } from "../types/issues"; export const IssuesPage = ({ searchQuery }: IssuesPageProps) => <div>{searchQuery.trim()}</div>;' },
+			{ path: "src/Home.tsx", content: 'import { IssuesPage } from "./pages/IssuesPage"; export function Home() { return <IssuesPage />; }' },
+		];
+		const propErrs = findMissingJsxPropProblems(
+			importedPropsFiles,
+			new Set(["src/types/issues.ts", "src/pages/IssuesPage.tsx", "src/Home.tsx"]),
+		);
+		expect(propErrs.some((e) => e.includes("missing required prop(s): searchQuery"))).toBe(true);
+
+		// Duplicate ModeSwitcher/tablist across both Home and AppShell must be flagged cleanly.
+		const dupModeErrs = findNestedShellProblems(
+			[
+				{ path: "src/Home.tsx", content: 'import { AppShell } from "./components/AppShell"; export function Home() { return <AppShell><div role="tablist">Marketing|Dashboard</div></AppShell>; }' },
+				{ path: "src/components/AppShell.tsx", content: 'import { Sidebar } from "./Sidebar"; export function AppShell(props: any) { return <div><Sidebar /><header role="tablist">Marketing|Dashboard</header>{props.children}</div>; }' },
+				{ path: "src/components/Sidebar.tsx", content: "export function Sidebar() { return <aside />; }" },
+			],
+			new Set(["src/Home.tsx", "src/components/AppShell.tsx", "src/components/Sidebar.tsx"]),
+		);
+		expect(dupModeErrs.some((e) => e.includes("second ModeSwitcher/tablist"))).toBe(true);
 	});
 });

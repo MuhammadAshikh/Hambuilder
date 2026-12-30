@@ -1369,6 +1369,15 @@ export function findNestedShellProblems(
 						`${path}: mounts modal/palette overlay (${sharedOverlays.join(", ")}) that is already imported by ${appShellPath}, causing two stacked dialogs to open simultaneously. Mount shared overlays in ONLY one owner (${path} OR ${appShellPath}).`,
 					);
 				}
+				const modeTabPattern = /role=["']tablist["']|<ModeSwitcher\b/i;
+				if (
+					(appShellDeps.some((d) => /ModeSwitcher\.(?:tsx|jsx)$/i.test(d)) || modeTabPattern.test(appShellContent)) &&
+					(deps.some((d) => /ModeSwitcher\.(?:tsx|jsx)$/i.test(d)) || modeTabPattern.test(filesByPath.get(path) ?? ""))
+				) {
+					problems.push(
+						`${path}: renders a second ModeSwitcher/tablist even though ${appShellPath} already renders the top mode switcher. Render only one shared mode switcher in the header.`,
+					);
+				}
 			}
 		}
 	}
@@ -1400,11 +1409,11 @@ export function findMissingJsxPropProblems(
 		return parsedCache.get(path) ?? null;
 	};
 
-	const requiredPropsOf = (componentPath: string, exportName: string): string[] => {
-		const ast = getAst(componentPath);
-		if (!ast) return [];
-		const typeMap = new Map<string, Array<{ name: string; optional: boolean }>>();
-		const collectMembers = (members: Array<unknown>): Array<{ name: string; optional: boolean }> => {
+	const exportedTypesOfAst = (
+		ast: ReturnType<typeof parse>,
+	): Map<string, Array<{ name: string; optional: boolean }>> => {
+		const map = new Map<string, Array<{ name: string; optional: boolean }>>();
+		const collect = (members: Array<unknown>): Array<{ name: string; optional: boolean }> => {
 			const out: Array<{ name: string; optional: boolean }> = [];
 			for (const rawM of members) {
 				const m = rawM as { type?: string; key?: { type?: string; name?: string; value?: string }; optional?: boolean };
@@ -1415,20 +1424,46 @@ export function findMissingJsxPropProblems(
 			return out;
 		};
 		for (const node of ast.program.body) {
-			const inner =
-				node.type === "ExportNamedDeclaration" && node.declaration
-					? node.declaration
-					: node;
+			const inner = node.type === "ExportNamedDeclaration" && node.declaration ? node.declaration : node;
 			if (inner.type === "TSInterfaceDeclaration" && inner.id?.name && inner.body?.body) {
-				typeMap.set(inner.id.name, collectMembers(inner.body.body));
-			} else if (
-				inner.type === "TSTypeAliasDeclaration" &&
-				inner.id?.name &&
-				inner.typeAnnotation?.type === "TSTypeLiteral"
-			) {
-				typeMap.set(inner.id.name, collectMembers(inner.typeAnnotation.members ?? []));
+				map.set(inner.id.name, collect(inner.body.body));
+			} else if (inner.type === "TSTypeAliasDeclaration" && inner.id?.name && inner.typeAnnotation?.type === "TSTypeLiteral") {
+				map.set(inner.id.name, collect(inner.typeAnnotation.members ?? []));
 			}
 		}
+		return map;
+	};
+
+	const requiredPropsOf = (componentPath: string, exportName: string): string[] => {
+		const ast = getAst(componentPath);
+		if (!ast) return [];
+		const typeMap = exportedTypesOfAst(ast);
+		for (const node of ast.program.body) {
+			if (node.type !== "ImportDeclaration") continue;
+			const spec = typeof node.source.value === "string" ? node.source.value : "";
+			const resolved = resolveLocalModulePath(componentPath, spec, knownPaths);
+			if (!resolved || !/\.(?:ts|tsx|js|jsx)$/.test(resolved)) continue;
+			const importedAst = getAst(resolved);
+			if (!importedAst) continue;
+			const importedMap = exportedTypesOfAst(importedAst);
+			for (const s of node.specifiers) {
+				if (s.type === "ImportSpecifier") {
+					const remote = s.imported.type === "Identifier" ? s.imported.name : "";
+					const found = remote ? importedMap.get(remote) : undefined;
+					if (found && !typeMap.has(s.local.name)) typeMap.set(s.local.name, found);
+				}
+			}
+		}
+		const collectMembers = (members: Array<unknown>): Array<{ name: string; optional: boolean }> => {
+			const out: Array<{ name: string; optional: boolean }> = [];
+			for (const rawM of members) {
+				const m = rawM as { type?: string; key?: { type?: string; name?: string; value?: string }; optional?: boolean };
+				if (m.type !== "TSPropertySignature") continue;
+				const name = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : undefined;
+				if (name && name !== "children") out.push({ name, optional: Boolean(m.optional) });
+			}
+			return out;
+		};
 
 		const inspectFnParams = (params: Array<unknown>): string[] => {
 			if (params.length !== 1) return [];
@@ -1458,12 +1493,28 @@ export function findMissingJsxPropProblems(
 		};
 
 		for (const node of ast.program.body) {
-			if (exportName === "default" && node.type === "ExportDefaultDeclaration" && node.declaration.type === "FunctionDeclaration") {
-				return inspectFnParams(node.declaration.params);
-			}
-			if (node.type === "ExportNamedDeclaration" && node.declaration?.type === "FunctionDeclaration") {
-				if (node.declaration.id?.name === exportName) {
+			if (exportName === "default" && node.type === "ExportDefaultDeclaration") {
+				if (node.declaration.type === "FunctionDeclaration") {
 					return inspectFnParams(node.declaration.params);
+				}
+				if (node.declaration.type === "ArrowFunctionExpression" || node.declaration.type === "FunctionExpression") {
+					return inspectFnParams(node.declaration.params);
+				}
+			}
+			if (node.type === "ExportNamedDeclaration") {
+				if (node.declaration?.type === "FunctionDeclaration" && node.declaration.id?.name === exportName) {
+					return inspectFnParams(node.declaration.params);
+				}
+				if (node.declaration?.type === "VariableDeclaration") {
+					for (const d of node.declaration.declarations) {
+						if (
+							d.id.type === "Identifier" &&
+							d.id.name === exportName &&
+							(d.init?.type === "ArrowFunctionExpression" || d.init?.type === "FunctionExpression")
+						) {
+							return inspectFnParams(d.init.params);
+						}
+					}
 				}
 			}
 		}

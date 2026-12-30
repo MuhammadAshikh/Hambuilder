@@ -25,12 +25,18 @@ describe("generation rules by project mode and UI/UX priority", () => {
 		expect(rules).not.toContain("UI/UX DE-EMPHASIZED BY USER");
 	});
 
-	it("flags blocked native browser dialogs in TSX files for automatic repair", () => {
+	it("flags blocked native browser dialogs and stubbed placeholder screens in TSX files for automatic repair", () => {
 		const issues = placeholderProblems(
 			"src/components/Row.tsx",
 			'export function Row({ onDelete }: { onDelete: () => void }) { return <button onClick={() => { if (window.confirm("Delete?")) onDelete(); }}>Del</button>; }',
 		);
 		expect(issues.some((m) => m.includes("alert()/confirm()/prompt()"))).toBe(true);
+
+		const stubIssues = placeholderProblems(
+			"src/Home.tsx",
+			'export function Home() { return <div><h2>Balances is not available in test mode yet</h2><p>Home, Payments and Customers hold the live test data for this workspace.</p></div>; }',
+		);
+		expect(stubIssues.some((m) => m.includes("stubbed"))).toBe(true);
 	});
 
 	it("respects explicit user requests to defocus UI/UX and focus elsewhere", () => {
