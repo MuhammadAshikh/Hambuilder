@@ -12,25 +12,28 @@ import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache } from "../build/dependency-sync";
 import { recordAuditLog } from "../security/audit";
+import { resolveEffectiveAnthropicKey } from "../secrets/byok";
 import { requireStorageBucket } from "../storage/r2";
 import { AiGenerationError } from "./anthropic";
 import {
 	assertCumulativeAiBudgets,
 	cancelGenerationRun,
-	CheckpointIncompatibleError,
-	GenerationCancelledError,
-	GenerationConflictError,
 	getGenerationRun,
 	getGenerationRunTiming,
 	getReconciledGenerationSummary,
 	inferStageFromRun,
 	listReconciledGenerationSummaries,
 	recordAiUsageAndRetries,
-	StaleGenerationExecutionError,
 	toGenerationRunSummary,
 } from "./checkpoint-store";
-import { classifyFailure } from "./file-generation";
-import { resumeOrchestratedGeneration, startOrchestratedGeneration } from "./orchestrator";
+import { buildUnexpectedGenerationErrorPayload, resolveKnownGenerationHttpError } from "./error-mapping";
+import { isBackgroundDoEnabled, isQueueDispatchEnabled, resolveDailyTokenLimits } from "./limits";
+import {
+	prepareOrchestratedGeneration,
+	prepareResumeOrchestratedGeneration,
+	resumeOrchestratedGeneration,
+	startOrchestratedGeneration,
+} from "./orchestrator";
 
 export type ProjectRole = "owner" | "editor" | "viewer";
 export type ProjectAccess = {
@@ -80,9 +83,17 @@ export async function runAiBudgetCheck(
 	context: RouteContext,
 	organizationId: string,
 	projectId: string,
+	isByok = false,
 ): Promise<Response | null> {
+	if (isByok) return null;
 	try {
-		await assertCumulativeAiBudgets(drizzle(context.env.DB), { organizationId, projectId });
+		const { orgDailyLimit, projectDailyLimit } = resolveDailyTokenLimits(context.env);
+		await assertCumulativeAiBudgets(drizzle(context.env.DB), {
+			organizationId,
+			projectId,
+			orgDailyLimit,
+			projectDailyLimit,
+		});
 		return null;
 	} catch (error) {
 		if (error instanceof AiGenerationError && error.reason === "budget_exceeded") {
@@ -112,88 +123,17 @@ async function mapGenerationErrorResponse(
 	error: unknown,
 	extra?: { runId?: string },
 ): Promise<Response> {
-	if (error instanceof DOMException && error.name === "AbortError") {
-		return context.json(
-			{
-				error: "Build interrupted. Completed progress was saved.",
-				reason: "cancelled",
-				...(extra?.runId ? { runId: extra.runId, resumable: true } : {}),
-			},
-			409,
-		);
-	}
-	if (
-		error instanceof GenerationConflictError ||
-		error instanceof CheckpointIncompatibleError ||
-		error instanceof StaleGenerationExecutionError ||
-		error instanceof GenerationCancelledError
-	) {
-		return context.json(
-			{
-				error: error.message,
-				reason: error instanceof GenerationCancelledError ? "cancelled" : "conflict",
-				...(error instanceof GenerationCancelledError && extra?.runId ? { resumable: true } : {}),
-				...(error instanceof GenerationConflictError && error.activeRunId ? { activeRunId: error.activeRunId } : {}),
-				...(extra?.runId ? { runId: extra.runId } : {}),
-			},
-			409,
-		);
-	}
-	if (error instanceof AiGenerationError) {
-		const status =
-			error.reason === "budget_exceeded" || error.reason === "rate_limited"
-				? 429
-				: error.reason === "validation_failed"
-					? 422
-					: error.reason === "conflict" || error.reason === "cancelled"
-						? 409
-						: 502;
-		let resumable = error.reason !== "budget_exceeded";
-		let resumeAfterAt: string | null = null;
-		if (extra?.runId && error.reason === "budget_exceeded") {
-			const projectId = context.req.param("projectId") ?? "";
-			const runRow = projectId
-				? await getGenerationRun(drizzle(context.env.DB), projectId, extra.runId).catch(() => null)
-				: null;
-			if (runRow) {
-				const summary = toGenerationRunSummary(runRow);
-				resumable = summary.resumable;
-				resumeAfterAt = summary.resumeAfterAt ?? null;
-			}
-		}
-		return context.json(
-			{
-				error: error.message,
-				reason: error.reason,
-				...(extra?.runId ? { runId: extra.runId, resumable } : {}),
-				...(resumeAfterAt ? { resumeAfterAt } : {}),
-			},
-			status,
-		);
+	const projectId = context.req.param("projectId") ?? "";
+	const known = await resolveKnownGenerationHttpError(drizzle(context.env.DB), projectId, extra?.runId, error);
+	if (known) {
+		return context.json(known.body, known.status as 409 | 422 | 429 | 502);
 	}
 	try {
 		const base = helpers.handleSubsystemError(context, error);
 		return base;
 	} catch {
-		const reference = crypto.randomUUID().slice(0, 8);
-		console.error(
-			JSON.stringify({
-				event: "project_generation_unexpected_failure",
-				projectId: context.req.param("projectId"),
-				runId: extra?.runId,
-				reference,
-				reason: classifyFailure(error),
-				errorName: error instanceof Error ? error.name : "UnknownError",
-				errorMessage: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
-			}),
-		);
-		return context.json(
-			{
-				error: `Generation failed unexpectedly. Please retry or resume. Reference ${reference}.`,
-				...(extra?.runId ? { runId: extra.runId, resumable: true } : {}),
-			},
-			500,
-		);
+		const unexpected = buildUnexpectedGenerationErrorPayload(projectId, extra?.runId, error);
+		return context.json(unexpected.body, 500);
 	}
 }
 
@@ -230,12 +170,15 @@ export async function handleGenerateProject(
 		if (access.role !== "owner" && access.role !== "editor") {
 			return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 		}
-		const apiKey = context.env.ANTHROPIC_API_KEY;
+		const db = drizzle(context.env.DB);
+		const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
 		if (!apiKey) {
 			return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 		}
 		const bucket = requireStorageBucket(context.env.STORAGE);
-		const db = drizzle(context.env.DB);
+		const envLimits = resolveDailyTokenLimits(context.env);
+		const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
+		const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
 		const result = await startOrchestratedGeneration(db, bucket, {
 			apiKey,
 			orgId: access.project.organizationId,
@@ -247,6 +190,8 @@ export async function handleGenerateProject(
 			images: body.images,
 			imagePreviews: body.imagePreviews,
 			phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
+			orgDailyLimit,
+			projectDailyLimit,
 			lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
 			ipAddress: context.req.header("cf-connecting-ip"),
 			signal: executionController.signal,
@@ -271,11 +216,112 @@ export async function handleGenerateProject(
 	}
 }
 
+async function dispatchRunViaDo(
+	context: RouteContext,
+	input: {
+		runId: string;
+		projectId: string;
+		orgId: string;
+		resumed: boolean;
+		isByok?: boolean;
+		initialProgress?: Partial<GenerationProgressEvent>;
+	},
+): Promise<Response> {
+	const runnerNamespace = context.env.GENERATION_RUNNER;
+	if (!runnerNamespace) {
+		throw new Error("Background generation runner is not bound.");
+	}
+	const useQueue = !input.isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+	const runner = runnerNamespace.get(runnerNamespace.idFromName(input.runId));
+	const ipAddress = context.req.header("cf-connecting-ip") ?? null;
+	const initRes = await runner.fetch("https://runner.internal/init", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({
+			runId: input.runId,
+			projectId: input.projectId,
+			orgId: input.orgId,
+			userId: context.get("userId"),
+			phasedEnabled: context.env.PHASED_GENERATION_ENABLED ?? null,
+			resumed: input.resumed,
+			status: useQueue ? "queued" : "running",
+			ipAddress,
+			executeNow: !useQueue,
+			...(input.initialProgress ? { initialProgress: input.initialProgress } : {}),
+		}),
+	});
+	if (!initRes.ok) {
+		throw new Error("Failed to initialize background build runner.");
+	}
+	if (useQueue && context.env.BUILD_QUEUE) {
+		await context.env.BUILD_QUEUE.send({
+			type: "execute",
+			runId: input.runId,
+			projectId: input.projectId,
+			orgId: input.orgId,
+			userId: context.get("userId"),
+			phasedEnabled: context.env.PHASED_GENERATION_ENABLED,
+			resumed: input.resumed,
+			ipAddress: ipAddress ?? undefined,
+		});
+	}
+	return runner.fetch("https://runner.internal/events?after=0", {
+		headers: { Accept: "text/event-stream" },
+	});
+}
+
 export async function handleGenerateProjectStream(
 	context: RouteContext,
 	helpers: RouteHelpers,
 	body: ProjectGenerationRequest,
 ) {
+	if (isBackgroundDoEnabled(context.env) && context.env.GENERATION_RUNNER) {
+		const projectId = context.req.param("projectId") ?? "";
+		let preparedRunId: string | undefined;
+		try {
+			const access = await helpers.findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+			if (!access) {
+				return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+			}
+			if (access.role !== "owner" && access.role !== "editor") {
+				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+			}
+			const db = drizzle(context.env.DB);
+			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+			if (!apiKey) {
+				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
+			}
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const useQueue = !isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+			const envLimits = resolveDailyTokenLimits(context.env);
+			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
+			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+			const prepared = await prepareOrchestratedGeneration(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				userId: context.get("userId"),
+				prompt: body.prompt,
+				approvedPlan: body.plan,
+				requestedTemplate: body.templateId,
+				images: body.images,
+				imagePreviews: body.imagePreviews,
+				phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
+				orgDailyLimit,
+				projectDailyLimit,
+				initialStatus: useQueue ? "queued" : "running",
+			});
+			preparedRunId = prepared.run.id;
+			return await dispatchRunViaDo(context, {
+				runId: prepared.run.id,
+				projectId,
+				orgId: access.project.organizationId,
+				resumed: false,
+				isByok,
+			});
+		} catch (error) {
+			return mapGenerationErrorResponse(context, helpers, error, { runId: preparedRunId });
+		}
+	}
 	return streamSseOperation(context, (callbacks, signal) => handleGenerateProject(context, helpers, body, callbacks, signal));
 }
 
@@ -303,8 +349,79 @@ export async function handleGetGeneration(context: RouteContext, helpers: RouteH
 	return context.json(generationRunSummarySchema.parse(run));
 }
 
+export async function handleGetGenerationEvents(context: RouteContext, helpers: RouteHelpers): Promise<Response> {
+	const projectId = context.req.param("projectId") ?? "";
+	const runId = context.req.param("runId") ?? "";
+	const access = await helpers.findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+	if (!access) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+	}
+	const run = await getGenerationRun(drizzle(context.env.DB), projectId, runId);
+	if (!run) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Build checkpoint not found." }), 404);
+	}
+	if (!isBackgroundDoEnabled(context.env) || !context.env.GENERATION_RUNNER) {
+		return context.json(apiErrorResponseSchema.parse({ error: "Live background event stream is unavailable for this build." }), 404);
+	}
+	const after = context.req.query("after") ?? context.req.header("last-event-id") ?? "0";
+	const runner = context.env.GENERATION_RUNNER.get(context.env.GENERATION_RUNNER.idFromName(runId));
+	return runner.fetch(`https://runner.internal/events?after=${encodeURIComponent(after)}`, {
+		headers: { Accept: "text/event-stream" },
+	});
+}
+
 export async function handleResumeGeneration(context: RouteContext, helpers: RouteHelpers): Promise<Response> {
 	const wantsStream = context.req.header("accept")?.includes("text/event-stream") ?? false;
+	if (wantsStream && isBackgroundDoEnabled(context.env) && context.env.GENERATION_RUNNER) {
+		const projectId = context.req.param("projectId") ?? "";
+		const runId = context.req.param("runId") ?? "";
+		try {
+			const access = await helpers.findProjectWithRole(context.env.DB, projectId, context.get("userId"));
+			if (!access) {
+				return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
+			}
+			if (access.role !== "owner" && access.role !== "editor") {
+				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
+			}
+			const db = drizzle(context.env.DB);
+			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
+			if (!apiKey) {
+				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
+			}
+			const bucket = requireStorageBucket(context.env.STORAGE);
+			const useQueue = !isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+			const envLimits = resolveDailyTokenLimits(context.env);
+			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
+			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
+			const prepared = await prepareResumeOrchestratedGeneration(db, bucket, {
+				orgId: access.project.organizationId,
+				projectId,
+				runId,
+				phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
+				orgDailyLimit,
+				projectDailyLimit,
+				initialStatus: useQueue ? "queued" : "running",
+			});
+			const timing = getGenerationRunTiming(prepared.run);
+			const initialStage = inferStageFromRun(prepared.run, timing);
+			return await dispatchRunViaDo(context, {
+				runId,
+				projectId,
+				orgId: access.project.organizationId,
+				resumed: true,
+				isByok,
+				initialProgress: {
+					stage: initialStage,
+					priorActiveMs: timing.accumulatedActiveMs,
+					lastCompletedStage: timing.lastCompletedStage,
+					stageDurationsMs: timing.stageDurationsMs,
+				},
+			});
+		} catch (error) {
+			return mapGenerationErrorResponse(context, helpers, error, { runId });
+		}
+	}
+
 	const execute = async (
 		callbacks?: {
 			onRun?: (runId: string) => void;
@@ -335,12 +452,15 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 			if (access.role !== "owner" && access.role !== "editor") {
 				return context.json(apiErrorResponseSchema.parse({ error: "Project editing is forbidden." }), 403);
 			}
-			const apiKey = context.env.ANTHROPIC_API_KEY;
+			const db = drizzle(context.env.DB);
+			const { apiKey, isByok } = await resolveEffectiveAnthropicKey(db, context.env, context.get("userId"));
 			if (!apiKey) {
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const db = drizzle(context.env.DB);
+			const envLimits = resolveDailyTokenLimits(context.env);
+			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
+			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
 			const result = await resumeOrchestratedGeneration(db, bucket, {
 				apiKey,
 				orgId: access.project.organizationId,
@@ -348,6 +468,8 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				userId: context.get("userId"),
 				runId,
 				phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
+				orgDailyLimit,
+				projectDailyLimit,
 				lookupPackage: cachedMetadataLookup(fetchPackageMetadata, r2MetadataCache(bucket)),
 				ipAddress: context.req.header("cf-connecting-ip"),
 				signal: executionController.signal,
@@ -403,6 +525,10 @@ export async function handleCancelGeneration(context: RouteContext, helpers: Rou
 			return context.json(apiErrorResponseSchema.parse({ error: "Build checkpoint not found." }), 404);
 		}
 		abortActiveRunControllers(runId);
+		if (context.env.GENERATION_RUNNER) {
+			const runner = context.env.GENERATION_RUNNER.get(context.env.GENERATION_RUNNER.idFromName(runId));
+			await runner.fetch("https://runner.internal/cancel", { method: "POST" }).catch(() => undefined);
+		}
 		await recordAuditLog(db, {
 			organizationId: access.project.organizationId,
 			projectId,
@@ -416,6 +542,39 @@ export async function handleCancelGeneration(context: RouteContext, helpers: Rou
 	} catch (error) {
 		return mapGenerationErrorResponse(context, helpers, error, { runId });
 	}
+}
+
+export async function handleBuildQueue(batch: MessageBatch<BuildQueueMessage>, env: Env): Promise<void> {
+	const runnerNamespace = env.GENERATION_RUNNER;
+	if (!runnerNamespace) {
+		for (const msg of batch.messages) {
+			msg.retry();
+		}
+		return;
+	}
+	await Promise.all(
+		batch.messages.map(async (msg) => {
+			if (!msg.body || msg.body.type !== "execute") {
+				msg.ack();
+				return;
+			}
+			try {
+				const runner = runnerNamespace.get(runnerNamespace.idFromName(msg.body.runId));
+				const res = await runner.fetch("https://runner.internal/execute?await=1", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(msg.body),
+				});
+				if (!res.ok && res.status >= 500) {
+					msg.retry();
+					return;
+				}
+				msg.ack();
+			} catch {
+				msg.retry();
+			}
+		}),
+	);
 }
 
 function streamSseOperation(

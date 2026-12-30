@@ -48,6 +48,49 @@ export const GENERATION_LOCK_RENEW_INTERVAL_MS = 30_000;
 export const GENERATION_CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
 export const AI_BUDGET_RESERVATION_TTL_MS = 10 * 60 * 1000;
 
+export function parseOptionalDailyTokenLimit(raw: string | undefined, fallback: number): number | null {
+	const normalized = raw?.trim().toLowerCase();
+	if (!normalized) return fallback;
+	if (normalized === "0" || normalized === "off" || normalized === "false" || normalized === "unlimited" || normalized === "none") {
+		return null;
+	}
+	const parsed = Number(normalized);
+	if (Number.isFinite(parsed) && parsed > 0) {
+		return Math.floor(parsed);
+	}
+	return fallback;
+}
+
+export function resolveDailyTokenLimits(env: {
+	ORG_DAILY_AI_TOKENS?: string;
+	PROJECT_DAILY_AI_TOKENS?: string;
+}): { orgDailyLimit: number | null; projectDailyLimit: number | null } {
+	return {
+		orgDailyLimit: parseOptionalDailyTokenLimit(env.ORG_DAILY_AI_TOKENS, MAX_ORG_DAILY_AI_TOKENS),
+		projectDailyLimit: parseOptionalDailyTokenLimit(env.PROJECT_DAILY_AI_TOKENS, MAX_PROJECT_DAILY_AI_TOKENS),
+	};
+}
+
+export function isBackgroundDoEnabled(env: {
+	BACKGROUND_DO_EXECUTION?: string;
+	GENERATION_RUNNER?: unknown;
+}): boolean {
+	if (!env.GENERATION_RUNNER) return false;
+	const raw = env.BACKGROUND_DO_EXECUTION?.trim().toLowerCase();
+	if (!raw) return true;
+	return raw !== "false" && raw !== "0" && raw !== "off";
+}
+
+export function isQueueDispatchEnabled(env: {
+	QUEUE_DISPATCH_ENABLED?: string;
+	BUILD_QUEUE?: unknown;
+}): boolean {
+	if (!env.BUILD_QUEUE) return false;
+	const raw = env.QUEUE_DISPATCH_ENABLED?.trim().toLowerCase();
+	if (!raw) return true;
+	return raw !== "false" && raw !== "0" && raw !== "off";
+}
+
 export function isPhasedGenerationEnabled(env: { PHASED_GENERATION_ENABLED?: string }): boolean {
 	const raw = env.PHASED_GENERATION_ENABLED?.trim().toLowerCase();
 	if (!raw) return true;

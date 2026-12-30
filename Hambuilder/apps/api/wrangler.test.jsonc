@@ -27,7 +27,22 @@
 		"APP_ENV": "test",
 		"APP_ORIGIN": "http://localhost",
 		"EMAIL_FROM": "no-reply@example.test",
-		"BETTER_AUTH_SECRET": "this-is-a-test-only-secret-not-for-deployments"
+		"BETTER_AUTH_SECRET": "this-is-a-test-only-secret-not-for-deployments",
+		"BACKGROUND_DO_EXECUTION": "false"
 	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "GENERATION_RUNNER",
+				"class_name": "GenerationRunnerDO"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["GenerationRunnerDO"]
+		}
+	],
 	"send_email": [{ "name": "EMAIL" }]
 }

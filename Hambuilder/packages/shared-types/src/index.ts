@@ -686,6 +686,31 @@ export type GenerationActivity = {
 
 export * from "./dependencies";
 
+export const byokProviderSchema = z.enum(["anthropic"]);
+
+export const byokStatusSchema = z.object({
+	configured: z.boolean(),
+	enabled: z.boolean(),
+	provider: byokProviderSchema,
+	maskedHint: z.string().nullable(),
+	updatedAt: z.iso.datetime().nullable(),
+});
+
+export type ByokStatus = z.infer<typeof byokStatusSchema>;
+
+export const byokSaveRequestSchema = z
+	.object({
+		apiKey: z.string().trim().min(12).max(512),
+		enabled: z.boolean().default(true),
+	})
+	.strict();
+
+export const byokToggleRequestSchema = z
+	.object({
+		enabled: z.boolean(),
+	})
+	.strict();
+
 /** Strips infrastructure provider and runtime names from user-facing text. */
 export function sanitizeUserFacingText(text: string): string {
 	return text

@@ -7,8 +7,10 @@ export function selectRestoredGenerationRun(
 ): GenerationRunSummary | null {
 	if (runs.length === 0) return null;
 
-	// Prefer an actively running generation first.
-	const runningRun = runs.find((run) => run.status === "running" && run.lockHeld) ?? runs.find((run) => run.status === "running");
+	// Prefer an actively running or queued generation first.
+	const runningRun =
+		runs.find((run) => (run.status === "running" && run.lockHeld) || run.status === "queued") ??
+		runs.find((run) => run.status === "running");
 	if (runningRun) return runningRun;
 
 	const latestCompletedIndex = runs.findIndex((run) => run.status === "completed");

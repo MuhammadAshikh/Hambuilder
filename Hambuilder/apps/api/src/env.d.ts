@@ -16,4 +16,23 @@ interface Env {
 	CLOUDFLARE_DISPATCH_NAMESPACE?: string;
 	// Feature flag for the phased planning/checkpoint pipeline ("false" disables multi-phase planning).
 	PHASED_GENERATION_ENABLED?: string;
+	// Optional Durable Object coordinator and Queue burst dispatcher for background/high-concurrency builds.
+	GENERATION_RUNNER?: DurableObjectNamespace;
+	BUILD_QUEUE?: Queue<BuildQueueMessage>;
+	BACKGROUND_DO_EXECUTION?: string;
+	QUEUE_DISPATCH_ENABLED?: string;
+	// Optional daily org/project AI token budgets ("0" or "unlimited" disables daily caps).
+	ORG_DAILY_AI_TOKENS?: string;
+	PROJECT_DAILY_AI_TOKENS?: string;
 }
+
+type BuildQueueMessage = {
+	type: "execute";
+	runId: string;
+	projectId: string;
+	orgId: string;
+	userId: string;
+	phasedEnabled?: string;
+	resumed: boolean;
+	ipAddress?: string;
+};

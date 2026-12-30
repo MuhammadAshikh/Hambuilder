@@ -91,6 +91,11 @@ export function createAuth(env: Env) {
 		session: {
 			expiresIn: 60 * 60 * 24 * 7,
 			updateAge: 60 * 60 * 24,
+			cookieCache: {
+				enabled: true,
+				maxAge: 60,
+				strategy: "compact",
+			},
 		},
 		rateLimit: {
 			enabled: true,

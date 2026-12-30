@@ -56,14 +56,14 @@ async function importEncryptionKey(rawKey: string | undefined): Promise<CryptoKe
 	return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-async function encryptValue(rawKey: string | undefined, value: string) {
+export async function encryptValue(rawKey: string | undefined, value: string) {
 	const key = await importEncryptionKey(rawKey);
 	const iv = crypto.getRandomValues(new Uint8Array(12));
 	const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(value));
 	return { ciphertext: toBase64(new Uint8Array(encrypted)), iv: toBase64(iv) };
 }
 
-async function decryptValue(rawKey: string | undefined, row: { ciphertext: string; iv: string }): Promise<string> {
+export async function decryptValue(rawKey: string | undefined, row: { ciphertext: string; iv: string }): Promise<string> {
 	const key = await importEncryptionKey(rawKey);
 	const decrypted = await crypto.subtle.decrypt(
 		{ name: "AES-GCM", iv: fromBase64(row.iv) },

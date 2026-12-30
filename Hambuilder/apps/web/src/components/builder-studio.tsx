@@ -42,6 +42,7 @@ import {
 import { computeActiveElapsedMs, selectRestoredGenerationRun } from "./live-build-state";
 import {
 	ApiError,
+	attachToGenerationEvents,
 	cancelProjectGeneration,
 	commitProjectRevision,
 	syncProjectDependencies,
@@ -76,6 +77,7 @@ import {
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
 import { DatabaseRowsPanel, TABLE_PAGE_SIZE } from "./database-rows-panel";
 import { CloudDeployPanel } from "./cloud-deploy-panel";
+import { ByokKeyButton } from "./byok-dialog";
 import { VirtualStoragePanel } from "./virtual-storage-panel";
 import { requiredSecretNames, usesAuthRoutes } from "../lib/cloud-requirements";
 import {
@@ -615,6 +617,7 @@ export function BuilderStudio({
 	const [activeRunId, setActiveRunId] = useState<string | null>(null);
 	const [visitedStages, setVisitedStages] = useState<Set<GenerationStage>>(() => new Set(["analyzing_requirements"]));
 	const buildAbortControllerRef = useRef<AbortController | null>(null);
+	const autoAttachedRunIdRef = useRef<string | null>(null);
 	const buildFeedScrollRef = useRef<HTMLDivElement | null>(null);
 	const activeBuildPromptRef = useRef("");
 	const activeBuildImagesRef = useRef<{ mediaType: ChatImage["mediaType"]; data: string }[]>([]);
@@ -634,32 +637,36 @@ export function BuilderStudio({
 		refetchInterval: (query) => {
 			if (liveStatus !== "idle") return false;
 			const restored = selectRestoredGenerationRun(query.state.data ?? [], currentVersionId);
-			return restored?.status === "running" ? 1500 : false;
+			return restored?.status === "running" || restored?.status === "queued" ? 1500 : false;
 		},
 	});
 
 	// Derive displayed progress state: live stream state takes precedence; on refresh/reload before a live
-	// session starts, restore the relevant in-progress, paused, failed, or cancelled run from server records.
+	// session starts, restore the relevant in-progress, queued, paused, failed, or cancelled run from server records.
 	const restoredRun =
 		liveStatus === "idle"
 			? selectRestoredGenerationRun(generationsQuery.data ?? [], currentVersionId)
 			: null;
 
-	const restoredLockRunning = Boolean(restoredRun && restoredRun.status === "running" && restoredRun.lockHeld);
+	const restoredLockRunning = Boolean(
+		restoredRun && (restoredRun.status === "queued" || (restoredRun.status === "running" && restoredRun.lockHeld)),
+	);
 
 	const panelStatus: LiveBuildStatus | null =
 		liveStatus !== "idle"
 			? liveStatus
 			: restoredRun
-				? restoredRun.status === "running"
-					? restoredRun.lockHeld
-						? "running"
-						: "paused"
-					: restoredRun.status === "paused"
-						? "paused"
-						: restoredRun.status === "cancelled"
-							? "cancelled"
-							: "failed"
+				? restoredRun.status === "queued"
+					? "running"
+					: restoredRun.status === "running"
+						? restoredRun.lockHeld
+							? "running"
+							: "paused"
+						: restoredRun.status === "paused"
+							? "paused"
+							: restoredRun.status === "cancelled"
+								? "cancelled"
+								: "failed"
 				: null;
 
 	const inferRestoredStage = (run: (typeof restoredRun) | undefined): GenerationStage => {
@@ -742,15 +749,17 @@ export function BuilderStudio({
 		liveStatus !== "idle"
 			? requestLabel
 			: restoredRun
-				? restoredRun.status === "running"
-					? restoredRun.lockHeld
-						? "Build active in another session…"
-						: "Checking interrupted build checkpoint…"
-					: restoredRun.status === "paused"
-						? "Build paused at saved checkpoint."
-						: restoredRun.status === "cancelled"
-							? "Build stopped at saved checkpoint."
-							: "Build did not complete."
+				? restoredRun.status === "queued"
+					? "Queued — waiting for an available build worker…"
+					: restoredRun.status === "running"
+						? restoredRun.lockHeld
+							? "Build active in another session…"
+							: "Checking interrupted build checkpoint…"
+						: restoredRun.status === "paused"
+							? "Build paused at saved checkpoint."
+							: restoredRun.status === "cancelled"
+								? "Build stopped at saved checkpoint."
+								: "Build did not complete."
 				: null;
 	const panelErrorMessage =
 		liveStatus !== "idle"
@@ -1093,6 +1102,7 @@ export function BuilderStudio({
 			images,
 			imagePreviews,
 			resumeRunId,
+			attachRunId,
 		}: {
 			prompt: string;
 			plan?: string;
@@ -1100,24 +1110,26 @@ export function BuilderStudio({
 			images?: { mediaType: ChatImage["mediaType"]; data: string }[];
 			imagePreviews?: { mediaType: ChatImage["mediaType"]; data: string }[];
 			resumeRunId?: string;
+			attachRunId?: string;
 		}) => {
 			const epoch = ++streamEpochRef.current;
 			const now = Date.now();
-			const seedRun = resumeRunId
-				? ((generationsQuery.data ?? []).find((run) => run.id === resumeRunId) ?? restoredRun ?? undefined)
+			const existingRunId = resumeRunId ?? attachRunId;
+			const seedRun = existingRunId
+				? ((generationsQuery.data ?? []).find((run) => run.id === existingRunId) ?? restoredRun ?? undefined)
 				: undefined;
 			const initialStage: GenerationStage = inferRestoredStage(seedRun ?? null);
-			const seedActiveMs = resumeRunId
+			const seedActiveMs = existingRunId
 				? (seedRun?.activeElapsedMs ?? frozenActiveMs ?? activeBaseMsRef.current ?? 0)
 				: 0;
-			const seedPausedMs = resumeRunId ? (seedRun?.pausedDurationMs ?? pausedBaseMs ?? 0) : 0;
+			const seedPausedMs = existingRunId ? (seedRun?.pausedDurationMs ?? pausedBaseMs ?? 0) : 0;
 
 			cancelRequestedRef.current = false;
 			terminalReachedRef.current = false;
 			generationStageRef.current = initialStage;
-			activeRunIdRef.current = resumeRunId ?? null;
+			activeRunIdRef.current = existingRunId ?? null;
 			activeBaseMsRef.current = seedActiveMs;
-			segmentClientStartedAtRef.current = now;
+			segmentClientStartedAtRef.current = seedRun?.status === "queued" ? null : now;
 
 			setStreamedFiles([]);
 			setActivityLog([]);
@@ -1125,11 +1137,19 @@ export function BuilderStudio({
 			setStepProgress(null);
 			setWaitingOnModel(false);
 			setCurrentItem(null);
-			setRequestLabel(resumeRunId ? "Resuming saved build checkpoint…" : "Analyzing user requirements…");
+			setRequestLabel(
+				attachRunId
+					? seedRun?.status === "queued"
+						? "Queued — waiting for an available build worker…"
+						: "Reconnecting to active build…"
+					: resumeRunId
+						? "Resuming saved build checkpoint…"
+						: "Analyzing user requirements…",
+			);
 			setGenerationErrorDetail(null);
 			setLiveStatus("running");
 			setActiveBaseMs(seedActiveMs);
-			setSegmentClientStartedAt(now);
+			setSegmentClientStartedAt(seedRun?.status === "queued" ? null : now);
 			setFrozenActiveMs(null);
 			setPausedBaseMs(seedPausedMs);
 			setPausedClientAt(null);
@@ -1142,7 +1162,7 @@ export function BuilderStudio({
 					: {},
 			);
 			const seededTimings: Record<string, StageTiming> = {};
-			if (resumeRunId && seedRun?.stageDurationsMs) {
+			if (existingRunId && seedRun?.stageDurationsMs) {
 				for (const [k, ms] of Object.entries(seedRun.stageDurationsMs)) {
 					seededTimings[k] = k === initialStage ? { accumulatedMs: ms, startedAt: now } : { accumulatedMs: ms, endedAt: now };
 				}
@@ -1181,6 +1201,17 @@ export function BuilderStudio({
 					void cancelProjectGeneration(projectId, runId).catch(() => undefined);
 				}
 			};
+
+			if (attachRunId) {
+				setActiveRunId(attachRunId);
+				return attachToGenerationEvents(projectId, attachRunId, {
+					signal: controller.signal,
+					onRun: trackRun,
+					onStage: (event) => handleStageUpdate(epoch, event),
+					onFile: trackFile,
+					onActivity: (activity) => appendActivity(epoch, activity),
+				});
+			}
 
 			if (resumeRunId) {
 				setActiveRunId(resumeRunId);
@@ -1246,7 +1277,15 @@ export function BuilderStudio({
 			await syncPreviewDatabase(projectId).catch(() => undefined);
 			setPreviewKey((k) => k + 1);
 		},
-		onError: async (error) => {
+		onError: async (error, variables) => {
+			if (variables.attachRunId && error instanceof GenerationRequestError && error.status === 404) {
+				terminalReachedRef.current = true;
+				setLiveStatus("idle");
+				setActiveRunId(null);
+				activeRunIdRef.current = null;
+				await queryClient.invalidateQueries({ queryKey: ["project-generations", projectId] });
+				return;
+			}
 			if (error instanceof GenerationRequestError && error.runId) {
 				activeRunIdRef.current = error.runId;
 				setActiveRunId(error.runId);
@@ -1314,6 +1353,24 @@ export function BuilderStudio({
 			}
 		},
 	});
+
+	useEffect(() => {
+		if (liveStatus !== "idle" || generate.isPending || cancelRequestedRef.current) return;
+		if (!restoredRun) return;
+		const isRestorableActive =
+			restoredRun.status === "queued" || (restoredRun.status === "running" && restoredRun.lockHeld);
+		if (!isRestorableActive) return;
+		if (autoAttachedRunIdRef.current === restoredRun.id) return;
+		autoAttachedRunIdRef.current = restoredRun.id;
+		const controller = new AbortController();
+		buildAbortControllerRef.current = controller;
+		generate.mutate({
+			prompt: "",
+			controller,
+			attachRunId: restoredRun.id,
+		});
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [liveStatus, restoredRun?.id, restoredRun?.status, restoredRun?.lockHeld]);
 
 
 	const saveEdits = useMutation({
@@ -1432,7 +1489,9 @@ export function BuilderStudio({
 		setLiveStatus("stopping");
 		setWaitingOnModel(false);
 		setRequestLabel("Stopping build and preserving checkpoints…");
-		const runId = activeRunIdRef.current ?? (restoredRun?.status === "running" ? restoredRun.id : null);
+		const runId =
+			activeRunIdRef.current ??
+			(restoredRun?.status === "running" || restoredRun?.status === "queued" ? restoredRun.id : null);
 		let cancelledSummary: Awaited<ReturnType<typeof cancelProjectGeneration>> | null = null;
 		try {
 			if (runId) {
@@ -1997,6 +2056,8 @@ export function BuilderStudio({
 							{saveEdits.error.message}
 						</span>
 					)}
+
+					<ByokKeyButton />
 
 					<button
 						type="button"

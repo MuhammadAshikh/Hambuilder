@@ -38,22 +38,14 @@ import {
 	getGenerationRunTiming,
 	inferStageFromRun,
 	isDailyQuotaBudgetError,
-	loadCompletedCheckpointFiles,
-	loadCompletedPhaseArtifact,
 	loadGenerationRequest,
-	markFileCheckpointFailed,
 	type PersistedGenerationRequest,
-	recordAiUsageAndRetries,
-	registerPlannedFiles,
 	releaseGenerationLock,
-	reserveAiCallBudget,
-	saveFileCheckpoint,
-	savePhaseCheckpoint,
-	settleAiCallBudget,
 	StaleGenerationExecutionError,
 	toGenerationRunSummary,
 	updateGenerationRunState,
 } from "./checkpoint-store";
+import { createD1RunStore, type RunCheckpointStore } from "./run-store";
 import {
 	declaredPackageNames,
 	findBackendIntegrationProblems,
@@ -121,6 +113,8 @@ import {
 	templateShellPaths,
 	type StarterTemplateId,
 } from "../templates/registry";
+import { and, eq } from "drizzle-orm";
+import { generationRun, projectGenerationLock } from "../db/schema";
 import { commitRevision, getCurrentHead, getFileContent, getVersionFiles } from "../vcs/service";
 
 type Database = ReturnType<typeof import("drizzle-orm/d1").drizzle>;
@@ -237,11 +231,18 @@ function buildAuthNote(stack: StackSelection): string {
 		: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
 }
 
-export async function startOrchestratedGeneration(
+export type PreparedGeneration = {
+	run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
+	request: PersistedGenerationRequest;
+	phasedEnabled: boolean;
+	orgDailyLimit?: number | null;
+	projectDailyLimit?: number | null;
+};
+
+export async function prepareOrchestratedGeneration(
 	db: Database,
 	bucket: R2Bucket,
 	input: {
-		apiKey: string;
 		orgId: string;
 		projectId: string;
 		userId: string;
@@ -251,16 +252,40 @@ export async function startOrchestratedGeneration(
 		images?: ImageInput[];
 		imagePreviews?: ImageInput[];
 		phasedGenerationEnabled?: string;
-		lookupPackage?: MetadataLookup;
-		ipAddress?: string;
-		signal?: AbortSignal;
-		callbacks?: OrchestratorCallbacks;
-		lockTtlMs?: number;
-		lockRenewIntervalMs?: number;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
+		initialStatus?: "running" | "queued";
 	},
-): Promise<OrchestratedBuildResult> {
+): Promise<PreparedGeneration> {
 	await cleanupExpiredGenerationCheckpoints(db, bucket, { orgId: input.orgId, projectId: input.projectId });
-	await assertCumulativeAiBudgets(db, { organizationId: input.orgId, projectId: input.projectId });
+	const [activeLock] = await db
+		.select({ runId: projectGenerationLock.runId, lockedUntil: projectGenerationLock.lockedUntil })
+		.from(projectGenerationLock)
+		.where(eq(projectGenerationLock.projectId, input.projectId))
+		.limit(1);
+	if (activeLock && activeLock.lockedUntil.getTime() > Date.now()) {
+		throw new GenerationConflictError(
+			"A build is already running for this project. Wait for it to finish or stop it first.",
+			activeLock.runId,
+		);
+	}
+	const [queuedRun] = await db
+		.select({ id: generationRun.id })
+		.from(generationRun)
+		.where(and(eq(generationRun.projectId, input.projectId), eq(generationRun.status, "queued")))
+		.limit(1);
+	if (queuedRun) {
+		throw new GenerationConflictError(
+			"A build is already queued for this project. Wait for it to start or cancel it first.",
+			queuedRun.id,
+		);
+	}
+	await assertCumulativeAiBudgets(db, {
+		organizationId: input.orgId,
+		projectId: input.projectId,
+		orgDailyLimit: input.orgDailyLimit,
+		projectDailyLimit: input.projectDailyLimit,
+	});
 
 	const combinedPrompt = input.approvedPlan
 		? `${input.prompt}\n\nApproved plan (follow it closely):\n${input.approvedPlan}`
@@ -303,55 +328,40 @@ export async function startOrchestratedGeneration(
 		templateId: stack.templateId,
 		config: { phasedEnabled, stack },
 		request,
+		initialStatus: input.initialStatus ?? "running",
 	});
 
-	const { fencingToken } = await acquireGenerationLock(db, {
-		projectId: input.projectId,
-		runId,
-		userId: input.userId,
-		ttlMs: input.lockTtlMs ?? GENERATION_LOCK_TTL_MS,
-	});
-
-	input.callbacks?.onRun?.(runId);
-	return executeGenerationRun(db, bucket, {
-		apiKey: input.apiKey,
+	return {
 		run,
 		request,
-		fencingToken,
 		phasedEnabled,
-		lookupPackage: input.lookupPackage,
-		ipAddress: input.ipAddress,
-		signal: input.signal,
-		callbacks: input.callbacks,
-		lockTtlMs: input.lockTtlMs,
-		lockRenewIntervalMs: input.lockRenewIntervalMs,
-	});
+		orgDailyLimit: input.orgDailyLimit,
+		projectDailyLimit: input.projectDailyLimit,
+	};
 }
 
-export async function resumeOrchestratedGeneration(
+export async function prepareResumeOrchestratedGeneration(
 	db: Database,
 	bucket: R2Bucket,
 	input: {
-		apiKey: string;
 		orgId: string;
 		projectId: string;
-		userId: string;
 		runId: string;
 		phasedGenerationEnabled?: string;
-		lookupPackage?: MetadataLookup;
-		ipAddress?: string;
-		signal?: AbortSignal;
-		callbacks?: OrchestratorCallbacks;
-		lockTtlMs?: number;
-		lockRenewIntervalMs?: number;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
+		initialStatus?: "running" | "queued";
 	},
-): Promise<OrchestratedBuildResult> {
+): Promise<PreparedGeneration> {
 	const existingRun = await getGenerationRun(db, input.projectId, input.runId);
 	if (!existingRun) {
 		throw new CheckpointIncompatibleError("Build checkpoint not found.");
 	}
 	if (existingRun.status === "completed") {
 		throw new CheckpointIncompatibleError("This build has already completed.");
+	}
+	if (existingRun.status === "queued") {
+		throw new GenerationConflictError("This build is already queued to run.", existingRun.id);
 	}
 	if (existingRun.expiresAt.getTime() <= Date.now()) {
 		throw new CheckpointIncompatibleError("This build checkpoint has expired. Start a new build.");
@@ -375,27 +385,22 @@ export async function resumeOrchestratedGeneration(
 		organizationId: input.orgId,
 		projectId: input.projectId,
 		runId: existingRun.id,
+		orgDailyLimit: input.orgDailyLimit,
+		projectDailyLimit: input.projectDailyLimit,
 	});
 
 	const request = await loadGenerationRequest(bucket, existingRun);
-	const { fencingToken } = await acquireGenerationLock(db, {
-		projectId: input.projectId,
-		runId: existingRun.id,
-		userId: input.userId,
-		ttlMs: input.lockTtlMs ?? GENERATION_LOCK_TTL_MS,
-	});
-
-	await updateGenerationRunState(db, {
-		projectId: input.projectId,
-		runId: existingRun.id,
-		fencingToken,
-		status: "running",
-		resumed: true,
-		resumeAfterAt: null,
-		failureReason: null,
-		failedPhase: null,
-		errorMessage: null,
-	});
+	if ((input.initialStatus ?? "running") === "queued") {
+		await updateGenerationRunState(db, {
+			projectId: input.projectId,
+			runId: existingRun.id,
+			status: "queued",
+			resumeAfterAt: null,
+			failureReason: null,
+			failedPhase: null,
+			errorMessage: null,
+		});
+	}
 
 	const parsedConfig = (() => {
 		try {
@@ -407,21 +412,166 @@ export async function resumeOrchestratedGeneration(
 	const phasedEnabled =
 		parsedConfig.phasedEnabled ??
 		isPhasedGenerationEnabled({ PHASED_GENERATION_ENABLED: input.phasedGenerationEnabled });
-
-	input.callbacks?.onRun?.(existingRun.id);
 	const refreshedRun = (await getGenerationRun(db, input.projectId, existingRun.id)) ?? existingRun;
-	return executeGenerationRun(db, bucket, {
-		apiKey: input.apiKey,
+
+	return {
 		run: refreshedRun,
 		request,
-		fencingToken,
 		phasedEnabled,
+		orgDailyLimit: input.orgDailyLimit,
+		projectDailyLimit: input.projectDailyLimit,
+	};
+}
+
+export async function executePreparedGeneration(
+	db: Database,
+	bucket: R2Bucket,
+	prepared: PreparedGeneration,
+	options: {
+		apiKey: string;
+		userId: string;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+		resumed?: boolean;
+		createStore?: (ctx: {
+			run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
+			fencingToken: number;
+		}) => RunCheckpointStore;
+	},
+): Promise<OrchestratedBuildResult> {
+	const current = await getGenerationRun(db, prepared.run.projectId, prepared.run.id);
+	if (!current) {
+		throw new CheckpointIncompatibleError("Build checkpoint not found.");
+	}
+	if (current.status === "cancelled" && prepared.run.status !== "cancelled") {
+		throw new GenerationCancelledError();
+	}
+	if (current.status === "completed") {
+		throw new CheckpointIncompatibleError("This build has already completed.");
+	}
+
+	const { fencingToken } = await acquireGenerationLock(db, {
+		projectId: current.projectId,
+		runId: current.id,
+		userId: options.userId,
+		ttlMs: options.lockTtlMs ?? GENERATION_LOCK_TTL_MS,
+	});
+
+	if (options.resumed || current.status !== "running") {
+		await updateGenerationRunState(db, {
+			projectId: current.projectId,
+			runId: current.id,
+			fencingToken,
+			status: "running",
+			resumed: true,
+			resumeAfterAt: null,
+			failureReason: null,
+			failedPhase: null,
+			errorMessage: null,
+		});
+	}
+
+	const refreshedRun = (await getGenerationRun(db, current.projectId, current.id)) ?? current;
+	options.callbacks?.onRun?.(refreshedRun.id);
+	const store =
+		options.createStore?.({ run: refreshedRun, fencingToken }) ??
+		createD1RunStore(db, bucket, {
+			run: refreshedRun,
+			fencingToken,
+			orgDailyLimit: prepared.orgDailyLimit,
+			projectDailyLimit: prepared.projectDailyLimit,
+		});
+	return executeGenerationRun(db, bucket, {
+		apiKey: options.apiKey,
+		run: refreshedRun,
+		request: prepared.request,
+		fencingToken,
+		phasedEnabled: prepared.phasedEnabled,
+		orgDailyLimit: prepared.orgDailyLimit,
+		projectDailyLimit: prepared.projectDailyLimit,
+		store,
+		lookupPackage: options.lookupPackage,
+		ipAddress: options.ipAddress,
+		signal: options.signal,
+		callbacks: options.callbacks,
+		lockTtlMs: options.lockTtlMs,
+		lockRenewIntervalMs: options.lockRenewIntervalMs,
+	});
+}
+
+export async function startOrchestratedGeneration(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		orgId: string;
+		projectId: string;
+		userId: string;
+		prompt: string;
+		approvedPlan?: string;
+		requestedTemplate: StarterTemplateId | "auto";
+		images?: ImageInput[];
+		imagePreviews?: ImageInput[];
+		phasedGenerationEnabled?: string;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+	},
+): Promise<OrchestratedBuildResult> {
+	const prepared = await prepareOrchestratedGeneration(db, bucket, input);
+	return executePreparedGeneration(db, bucket, prepared, {
+		apiKey: input.apiKey,
+		userId: input.userId,
 		lookupPackage: input.lookupPackage,
 		ipAddress: input.ipAddress,
 		signal: input.signal,
 		callbacks: input.callbacks,
 		lockTtlMs: input.lockTtlMs,
 		lockRenewIntervalMs: input.lockRenewIntervalMs,
+		resumed: false,
+	});
+}
+
+export async function resumeOrchestratedGeneration(
+	db: Database,
+	bucket: R2Bucket,
+	input: {
+		apiKey: string;
+		orgId: string;
+		projectId: string;
+		userId: string;
+		runId: string;
+		phasedGenerationEnabled?: string;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
+		lookupPackage?: MetadataLookup;
+		ipAddress?: string;
+		signal?: AbortSignal;
+		callbacks?: OrchestratorCallbacks;
+		lockTtlMs?: number;
+		lockRenewIntervalMs?: number;
+	},
+): Promise<OrchestratedBuildResult> {
+	const prepared = await prepareResumeOrchestratedGeneration(db, bucket, input);
+	return executePreparedGeneration(db, bucket, prepared, {
+		apiKey: input.apiKey,
+		userId: input.userId,
+		lookupPackage: input.lookupPackage,
+		ipAddress: input.ipAddress,
+		signal: input.signal,
+		callbacks: input.callbacks,
+		lockTtlMs: input.lockTtlMs,
+		lockRenewIntervalMs: input.lockRenewIntervalMs,
+		resumed: true,
 	});
 }
 
@@ -434,6 +584,9 @@ async function executeGenerationRun(
 		request: PersistedGenerationRequest;
 		fencingToken: number;
 		phasedEnabled: boolean;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
+		store: RunCheckpointStore;
 		lookupPackage?: MetadataLookup;
 		ipAddress?: string;
 		signal?: AbortSignal;
@@ -442,7 +595,7 @@ async function executeGenerationRun(
 		lockRenewIntervalMs?: number;
 	},
 ): Promise<OrchestratedBuildResult> {
-	const { run, request, fencingToken, callbacks } = input;
+	const { run, request, fencingToken, callbacks, store } = input;
 	const timing = getGenerationRunTiming(run, Date.now());
 	const priorActiveMs = timing.accumulatedActiveMs;
 	const runPausedMs = timing.pausedMs;
@@ -505,14 +658,9 @@ async function executeGenerationRun(
 			lastCompletedStage = "completed";
 		}
 		await lease.renewIfNeeded();
-		await updateGenerationRunState(db, {
-			projectId: run.projectId,
-			runId: run.id,
-			fencingToken,
+		await store.updateRunState({
 			currentStage: stage,
 			lastCompletedStage,
-			...(detail?.completedFiles !== undefined ? { completedFiles: detail.completedFiles } : {}),
-			...(detail?.totalPlannedFiles !== undefined ? { totalPlannedFiles: detail.totalPlannedFiles } : {}),
 		});
 		callbacks?.onStage?.({
 			stage,
@@ -535,29 +683,21 @@ async function executeGenerationRun(
 
 	const beforeAiCall = async () => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
-		await assertCumulativeAiBudgets(db, {
-			organizationId: run.organizationId,
-			projectId: run.projectId,
-			runId: run.id,
-		});
+		await store.assertLockActive();
+		await store.assertBudgets();
 	};
 
-	// Atomic per-call reservation: serializes token & retry budgets across parallel workers in D1.
+	// Atomic per-call reservation: serializes token & retry budgets inside DO SQLite or D1.
 	const reserveCall: AiCallReserveHook = async (info) => {
 		if (lease.signal.aborted) throw lease.getLostError() ?? new GenerationCancelledError();
-		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
-		const reservation = await reserveAiCallBudget(db, {
-			organizationId: run.organizationId,
-			projectId: run.projectId,
-			runId: run.id,
+		await store.assertLockActive();
+		const reservation = await store.reserveCallBudget({
 			reserveInputTokens: info.estimatedInputTokens,
 			reserveOutputTokens: Math.min(info.maxOutputTokens, 3_500),
 			isRetry: info.isRetry,
 		});
 		return async (outcome) => {
-			await settleAiCallBudget(db, reservation, {
-				userId: run.userId,
+			await store.settleCallBudget(reservation, {
 				inputTokens: outcome.inputTokens,
 				outputTokens: outcome.outputTokens,
 				usageSource: outcome.usageSource,
@@ -569,11 +709,7 @@ async function executeGenerationRun(
 	};
 
 	const onUsage = async (usage: { inputTokens: number; outputTokens: number }) => {
-		await recordAiUsageAndRetries(db, {
-			organizationId: run.organizationId,
-			projectId: run.projectId,
-			userId: run.userId,
-			runId: run.id,
+		await store.recordUsageAndRetries({
 			inputTokens: usage.inputTokens,
 			outputTokens: usage.outputTokens,
 			label: activePhaseKey,
@@ -581,11 +717,7 @@ async function executeGenerationRun(
 	};
 
 	const onRetryAttempt = async () => {
-		await recordAiUsageAndRetries(db, {
-			organizationId: run.organizationId,
-			projectId: run.projectId,
-			userId: run.userId,
-			runId: run.id,
+		await store.recordUsageAndRetries({
 			inputTokens: 0,
 			outputTokens: 0,
 			retryCountDelta: 1,
@@ -684,6 +816,7 @@ async function executeGenerationRun(
 			return await finalizeAndCommit(db, bucket, {
 				run,
 				fencingToken,
+				store,
 				stack,
 				template: initialTemplate,
 				existingPaths,
@@ -703,6 +836,8 @@ async function executeGenerationRun(
 				emitStage,
 				emitActivity,
 				callbacks: input.callbacks,
+				orgDailyLimit: input.orgDailyLimit,
+				projectDailyLimit: input.projectDailyLimit,
 				renewIfNeeded: lease.renewIfNeeded,
 				setActivePhaseKey: (phase) => {
 					activePhaseKey = phase;
@@ -744,32 +879,24 @@ async function executeGenerationRun(
 				reserveCall,
 			};
 
-			let ordered = await loadCompletedPhaseArtifact<OrderedPlanArtifact>(db, bucket, run.id, "ordered_plan");
+			let ordered = await store.loadPhase<OrderedPlanArtifact>("ordered_plan");
 			if (!ordered) {
 				const rawPlan = await planApp(input.apiKey, genInput);
 				ordered = toDetailedPlanFromLegacy(rawPlan, existingPaths, protectedPaths);
-				await savePhaseCheckpoint(db, bucket, {
-					orgId: run.organizationId,
-					projectId: run.projectId,
-					runId: run.id,
-					fencingToken,
+				await store.savePhase({
 					phaseKey: "ordered_plan",
 					phaseOrder: 1,
 					status: "completed",
 					artifact: ordered,
 				});
-				await registerPlannedFiles(db, {
-					projectId: run.projectId,
-					runId: run.id,
-					fencingToken,
-					files: ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })),
-				});
+				await store.registerFiles(ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })));
 			}
 
 			return await runWavesAndCommit(db, bucket, {
 				apiKey: input.apiKey,
 				run,
 				fencingToken,
+				store,
 				stack,
 				ordered,
 				existingPaths,
@@ -783,6 +910,8 @@ async function executeGenerationRun(
 				emitStage,
 				emitActivity,
 				callbacks,
+				orgDailyLimit: input.orgDailyLimit,
+				projectDailyLimit: input.projectDailyLimit,
 				renewIfNeeded: lease.renewIfNeeded,
 				setActivePhaseKey: (phase) => {
 					activePhaseKey = phase;
@@ -808,7 +937,7 @@ async function executeGenerationRun(
 			reserveCall,
 		};
 
-		const loadPhaseArtifact = async <T>(phaseKey: string) => loadCompletedPhaseArtifact<T>(db, bucket, run.id, phaseKey);
+		const loadPhaseArtifact = async <T>(phaseKey: string) => store.loadPhase<T>(phaseKey);
 		const savePhaseArtifact = async (phase: {
 			phaseKey: string;
 			phaseOrder: number;
@@ -816,30 +945,11 @@ async function executeGenerationRun(
 			artifact?: unknown;
 		}) => {
 			await lease.renewIfNeeded();
-			await savePhaseCheckpoint(db, bucket, {
-				orgId: run.organizationId,
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
-				phaseKey: phase.phaseKey,
-				phaseOrder: phase.phaseOrder,
-				status: phase.status,
-				artifact: phase.artifact,
-			});
+			await store.savePhase(phase);
 		};
 		const consumeStageSplitBudget = (runSplitLimit: number) => async () => {
-			await assertCumulativeAiBudgets(db, {
-				organizationId: run.organizationId,
-				projectId: run.projectId,
-				runId: run.id,
-				runSplitLimit,
-			});
-			await updateGenerationRunState(db, {
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
-				splitCountDelta: 1,
-			});
+			await store.assertBudgets({ runSplitLimit });
+			await store.updateRunState({ splitCountDelta: 1 });
 		};
 
 		const savedRecoveryState = await loadPhaseArtifact<PersistentRecoveryState>("recovery_state");
@@ -866,7 +976,7 @@ async function executeGenerationRun(
 			},
 		);
 
-		let requirements = await loadCompletedPhaseArtifact<RequirementsRecord>(db, bucket, run.id, "requirements");
+		let requirements = await store.loadPhase<RequirementsRecord>("requirements");
 		if (!requirements) {
 			await emitStage("analyzing_requirements", {
 				waitingOnModel: true,
@@ -890,11 +1000,7 @@ async function executeGenerationRun(
 					});
 				},
 			});
-			await savePhaseCheckpoint(db, bucket, {
-				orgId: run.organizationId,
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
+			await store.savePhase({
 				phaseKey: "requirements",
 				phaseOrder: 1,
 				status: "completed",
@@ -937,7 +1043,7 @@ async function executeGenerationRun(
 		};
 
 		activePhaseKey = "architecture";
-		let architecture = await loadCompletedPhaseArtifact<ArchitecturePlan>(db, bucket, run.id, "architecture");
+		let architecture = await store.loadPhase<ArchitecturePlan>("architecture");
 		if (!architecture) {
 			await emitStage("planning_architecture", {
 				waitingOnModel: true,
@@ -961,11 +1067,7 @@ async function executeGenerationRun(
 					});
 				},
 			});
-			await savePhaseCheckpoint(db, bucket, {
-				orgId: run.organizationId,
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
+			await store.savePhase({
 				phaseKey: "architecture",
 				phaseOrder: 2,
 				status: "completed",
@@ -976,12 +1078,12 @@ async function executeGenerationRun(
 			emitActivity({ kind: "checkpoint", message: "Reused saved architecture checkpoint" });
 		}
 
-		let ordered = await loadCompletedPhaseArtifact<OrderedPlanArtifact>(db, bucket, run.id, "ordered_plan");
+		let ordered = await store.loadPhase<OrderedPlanArtifact>("ordered_plan");
 		if (!ordered) {
 			let backendFiles: Awaited<ReturnType<typeof planBackendFiles>> = [];
 			if (mode === "fullstack" || stack.templateId === "hono-api") {
 				activePhaseKey = "backend";
-				const savedBackend = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, "backend");
+				const savedBackend = await store.loadPhase<typeof backendFiles>("backend");
 				if (savedBackend) {
 					backendFiles = savedBackend;
 					emitActivity({ kind: "checkpoint", message: "Reused saved backend plan checkpoint" });
@@ -1008,11 +1110,7 @@ async function executeGenerationRun(
 							});
 						},
 					});
-					await savePhaseCheckpoint(db, bucket, {
-						orgId: run.organizationId,
-						projectId: run.projectId,
-						runId: run.id,
-						fencingToken,
+					await store.savePhase({
 						phaseKey: "backend",
 						phaseOrder: 3,
 						status: "completed",
@@ -1038,7 +1136,7 @@ async function executeGenerationRun(
 			for (let idx = 0; idx < architecture.moduleGroups.length; idx++) {
 				const group = architecture.moduleGroups[idx];
 				const phaseKey = `files_${group.groupKey}`;
-				const savedGroup = await loadCompletedPhaseArtifact<typeof backendFiles>(db, bucket, run.id, phaseKey);
+				const savedGroup = await store.loadPhase<typeof backendFiles>(phaseKey);
 				if (savedGroup) {
 					groupFilesByIndex.set(idx, savedGroup);
 					completedFileGroups++;
@@ -1142,11 +1240,7 @@ async function executeGenerationRun(
 								priorFiles,
 							},
 						);
-						await savePhaseCheckpoint(db, bucket, {
-							orgId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
+						await store.savePhase({
 							phaseKey,
 							phaseOrder: 10 + idx,
 							status: "completed",
@@ -1191,22 +1285,13 @@ async function executeGenerationRun(
 				existingPaths,
 				protectedPaths,
 			});
-			await savePhaseCheckpoint(db, bucket, {
-				orgId: run.organizationId,
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
+			await store.savePhase({
 				phaseKey: "ordered_plan",
 				phaseOrder: 50,
 				status: "completed",
 				artifact: ordered,
 			});
-			await registerPlannedFiles(db, {
-				projectId: run.projectId,
-				runId: run.id,
-				fencingToken,
-				files: ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })),
-			});
+			await store.registerFiles(ordered.files.map((f) => ({ path: f.path, wave: f.wave, action: f.action })));
 		}
 
 		const designBrief = [
@@ -1243,6 +1328,7 @@ async function executeGenerationRun(
 			apiKey: input.apiKey,
 			run,
 			fencingToken,
+			store,
 			stack,
 			ordered,
 			existingPaths: effectiveExistingPaths,
@@ -1256,12 +1342,15 @@ async function executeGenerationRun(
 			emitStage,
 			emitActivity,
 			callbacks,
+			orgDailyLimit: input.orgDailyLimit,
+			projectDailyLimit: input.projectDailyLimit,
 			renewIfNeeded: lease.renewIfNeeded,
 			setActivePhaseKey: (phase) => {
 				activePhaseKey = phase;
 			},
 		});
 	} catch (error) {
+		await store.flushToD1("incomplete").catch(() => undefined);
 		const lostError = lease.getLostError();
 		if (lostError instanceof StaleGenerationExecutionError || lostError instanceof CheckpointIncompatibleError) {
 			throw lostError;
@@ -1422,6 +1511,7 @@ async function runWavesAndCommit(
 		apiKey: string;
 		run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
 		fencingToken: number;
+		store: RunCheckpointStore;
 		stack: StackSelection;
 		ordered: OrderedPlanArtifact;
 		existingPaths: string[];
@@ -1436,6 +1526,8 @@ async function runWavesAndCommit(
 		emitStage: (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => Promise<void>;
 		emitActivity: (activity: GenerationActivity) => void;
 		callbacks?: OrchestratorCallbacks;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
 		renewIfNeeded?: (nowMs?: number) => Promise<void>;
 		setActivePhaseKey?: (phase: string) => void;
 	},
@@ -1454,7 +1546,7 @@ async function runWavesAndCommit(
 		emitActivity({ kind: "plan", path: file.path, message: file.purpose || undefined });
 	}
 
-	const completedMap = await loadCompletedCheckpointFiles(db, bucket, run.id);
+	const completedMap = await input.store.loadCompletedFiles();
 	const existingSourceMap = new Map<string, string>();
 	await Promise.all(
 		input.existingPaths
@@ -1540,7 +1632,7 @@ async function runWavesAndCommit(
 	for (let waveIndex = 0; waveIndex < ordered.waves.length; waveIndex++) {
 		const wave = ordered.waves[waveIndex];
 		await input.renewIfNeeded?.();
-		await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
+		await input.store.assertLockActive();
 
 		const pendingInWave = wave.filter((file) => !completedMap.has(file.path));
 		if (pendingInWave.length === 0) continue;
@@ -1591,11 +1683,7 @@ async function runWavesAndCommit(
 							if (generated.path.startsWith("migrations/") && generated.path.endsWith(".sql")) {
 								migrationFileContents.set(generated.path, generated.content);
 							}
-							await saveFileCheckpoint(db, bucket, {
-								orgId: run.organizationId,
-								projectId: run.projectId,
-								runId: run.id,
-								fencingToken,
+							await input.store.saveFile({
 								path: generated.path,
 								wave: planned.wave,
 								action,
@@ -1618,9 +1706,7 @@ async function runWavesAndCommit(
 							});
 						} catch (err) {
 							activeFileSet.delete(planned.path);
-							await markFileCheckpointFailed(db, {
-								projectId: run.projectId,
-								runId: run.id,
+							await input.store.markFileFailed({
 								path: planned.path,
 								errorMessage: err instanceof Error ? err.message : "File generation failed",
 							}).catch(() => undefined);
@@ -1643,6 +1729,7 @@ async function runWavesAndCommit(
 	return finalizeAndCommit(db, bucket, {
 		run,
 		fencingToken,
+		store: input.store,
 		stack: input.stack,
 		template: STARTER_TEMPLATES[input.stack.templateId],
 		existingPaths: input.existingPaths,
@@ -1663,6 +1750,8 @@ async function runWavesAndCommit(
 		emitStage,
 		emitActivity,
 		callbacks: input.callbacks,
+		orgDailyLimit: input.orgDailyLimit,
+		projectDailyLimit: input.projectDailyLimit,
 		renewIfNeeded: input.renewIfNeeded,
 		setActivePhaseKey: input.setActivePhaseKey,
 		skipRepairAi: false,
@@ -1675,6 +1764,7 @@ async function finalizeAndCommit(
 	input: {
 		run: NonNullable<Awaited<ReturnType<typeof getGenerationRun>>>;
 		fencingToken: number;
+		store: RunCheckpointStore;
 		stack: StackSelection;
 		template: (typeof STARTER_TEMPLATES)[StarterTemplateId];
 		existingPaths: string[];
@@ -1695,6 +1785,8 @@ async function finalizeAndCommit(
 		emitStage: (stage: GenerationStage, detail?: Omit<GenerationProgressEvent, "stage">) => Promise<void>;
 		emitActivity: (activity: GenerationActivity) => void;
 		callbacks?: OrchestratorCallbacks;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
 		renewIfNeeded?: (nowMs?: number) => Promise<void>;
 		setActivePhaseKey?: (phase: string) => void;
 		skipRepairAi: boolean;
@@ -1824,18 +1916,8 @@ async function finalizeAndCommit(
 					});
 					emitActivity({ kind: "repair", path, message: `Repairing errors in ${path}` });
 					await input.renewIfNeeded?.();
-					await assertCumulativeAiBudgets(db, {
-						organizationId: run.organizationId,
-						projectId: run.projectId,
-						runId: run.id,
-						runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
-					});
-					await updateGenerationRunState(db, {
-						projectId: run.projectId,
-						runId: run.id,
-						fencingToken,
-						repairCountDelta: 1,
-					});
+					await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+					await input.store.updateRunState({ repairCountDelta: 1 });
 					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
 					const planned = fullPlan.files.find((p) => p.path === path) ?? {
 						path,
@@ -1853,11 +1935,7 @@ async function finalizeAndCommit(
 						codeErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
 					);
 					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
-					await saveFileCheckpoint(db, bucket, {
-						orgId: run.organizationId,
-						projectId: run.projectId,
-						runId: run.id,
-						fencingToken,
+					await input.store.saveFile({
 						path,
 						wave: 9,
 						action: "edit",
@@ -1876,18 +1954,8 @@ async function finalizeAndCommit(
 					requestLabel: `Wiring ${check.unrendered.length} unrendered component(s) into ${entryPath}`,
 				});
 				await input.renewIfNeeded?.();
-				await assertCumulativeAiBudgets(db, {
-					organizationId: run.organizationId,
-					projectId: run.projectId,
-					runId: run.id,
-					runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
-				});
-				await updateGenerationRunState(db, {
-					projectId: run.projectId,
-					runId: run.id,
-					fencingToken,
-					repairCountDelta: 1,
-				});
+				await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+				await input.store.updateRunState({ repairCountDelta: 1 });
 				const beforeWire = new Map(workingFiles.map((f) => [f.path, f.content]));
 				workingFiles = await wireUnrenderedComponents(
 					input.apiKey,
@@ -1899,11 +1967,7 @@ async function finalizeAndCommit(
 				);
 				for (const updated of workingFiles) {
 					if (beforeWire.get(updated.path) !== updated.content) {
-						await saveFileCheckpoint(db, bucket, {
-							orgId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
+						await input.store.saveFile({
 							path: updated.path,
 							wave: 9,
 							action: existingSet.has(updated.path) ? "edit" : "create",
@@ -1919,18 +1983,8 @@ async function finalizeAndCommit(
 						const file = workingFiles.find((f) => f.path === path);
 						if (!file) continue;
 						await input.renewIfNeeded?.();
-						await assertCumulativeAiBudgets(db, {
-							organizationId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-							runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
-						});
-						await updateGenerationRunState(db, {
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
-							repairCountDelta: 1,
-						});
+						await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+						await input.store.updateRunState({ repairCountDelta: 1 });
 						repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
 						const planned = fullPlan.files.find((p) => p.path === path) ?? {
 							path,
@@ -1948,11 +2002,7 @@ async function finalizeAndCommit(
 							postWireProblems.nestedShellErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
 						);
 						workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixed }];
-						await saveFileCheckpoint(db, bucket, {
-							orgId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
+						await input.store.saveFile({
 							path,
 							wave: 9,
 							action: existingSet.has(path) ? "edit" : "create",
@@ -1978,29 +2028,15 @@ async function finalizeAndCommit(
 					message: `Repairing ${remainingImports.length} import/export issue(s) in ${importTargets.slice(0, 4).join(", ")}`,
 				});
 				await input.renewIfNeeded?.();
-				await assertCumulativeAiBudgets(db, {
-					organizationId: run.organizationId,
-					projectId: run.projectId,
-					runId: run.id,
-					runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
-				});
-				await updateGenerationRunState(db, {
-					projectId: run.projectId,
-					runId: run.id,
-					fencingToken,
-					repairCountDelta: 1,
-				});
+				await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+				await input.store.updateRunState({ repairCountDelta: 1 });
 				const beforeImportRepair = new Map(workingFiles.map((f) => [f.path, f.content]));
 				workingFiles = await import("./file-generation").then((m) =>
 					m.repairImportProblems(input.apiKey, input.genInput, fullPlan, workingFiles, safeDeletePaths, controller.signal),
 				);
 				for (const updated of workingFiles) {
 					if (beforeImportRepair.get(updated.path) !== updated.content) {
-						await saveFileCheckpoint(db, bucket, {
-							orgId: run.organizationId,
-							projectId: run.projectId,
-							runId: run.id,
-							fencingToken,
+						await input.store.saveFile({
 							path: updated.path,
 							wave: 9,
 							action: existingSet.has(updated.path) ? "edit" : "create",
@@ -2024,8 +2060,9 @@ async function finalizeAndCommit(
 					const path = backendTargets[idx];
 					if (input.protectedPaths.includes(path)) continue;
 					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
-					const latestRunSnapshot = await getGenerationRun(db, run.projectId, run.id);
-					if ((latestRunSnapshot?.repairCount ?? 0) >= MAX_REPAIR_PASSES_PER_BUILD) {
+					try {
+						await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+					} catch {
 						emitActivity({
 							kind: "validate",
 							message: "Repair pass budget reached; saving generated changes and verified fixes.",
@@ -2046,18 +2083,8 @@ async function finalizeAndCommit(
 					});
 					emitActivity({ kind: "repair", path, message: `Wiring routes and API endpoints in ${path}` });
 					await input.renewIfNeeded?.();
-					await assertCumulativeAiBudgets(db, {
-						organizationId: run.organizationId,
-						projectId: run.projectId,
-						runId: run.id,
-						runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD,
-					});
-					await updateGenerationRunState(db, {
-						projectId: run.projectId,
-						runId: run.id,
-						fencingToken,
-						repairCountDelta: 1,
-					});
+					await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+					await input.store.updateRunState({ repairCountDelta: 1 });
 					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
 					const planned = fullPlan.files.find((p) => p.path === path) ?? {
 						path,
@@ -2079,11 +2106,7 @@ async function finalizeAndCommit(
 						repairSchemaContext ? { extraContext: repairSchemaContext } : undefined,
 					);
 					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
-					await saveFileCheckpoint(db, bucket, {
-						orgId: run.organizationId,
-						projectId: run.projectId,
-						runId: run.id,
-						fencingToken,
+					await input.store.saveFile({
 						path,
 						wave: 9,
 						action: existingSet.has(path) ? "edit" : "create",
@@ -2162,6 +2185,7 @@ async function finalizeAndCommit(
 		generationLock: { runId: run.id, fencingToken },
 	});
 	const completedAt = Date.now();
+	await input.store.flushToD1("completed").catch(() => undefined);
 	await updateGenerationRunState(db, {
 		projectId: run.projectId,
 		runId: run.id,

@@ -13,7 +13,9 @@
 		"APP_ENV": "production",
 		"EMAIL_FROM": "no-reply@askanz.app",
 		"CLOUDFLARE_DISPATCH_NAMESPACE": "generated-apps-production",
-		"CLOUDFLARE_SAAS_ZONE_ID": "f8d76993805b1654efbdcc79b6d895b9"
+		"CLOUDFLARE_SAAS_ZONE_ID": "f8d76993805b1654efbdcc79b6d895b9",
+		"ORG_DAILY_AI_TOKENS": "0",
+		"PROJECT_DAILY_AI_TOKENS": "0"
 	},
 	"send_email": [
 		{
@@ -40,6 +42,10 @@
 			{
 				"name": "SANDBOX",
 				"class_name": "BuildSandboxContainer"
+			},
+			{
+				"name": "GENERATION_RUNNER",
+				"class_name": "GenerationRunnerDO"
 			}
 		]
 	},
@@ -47,8 +53,27 @@
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["BuildSandboxContainer"]
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["GenerationRunnerDO"]
 		}
 	],
+	"queues": {
+		"producers": [
+			{
+				"binding": "BUILD_QUEUE",
+				"queue": "hambuilder-build-jobs"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "hambuilder-build-jobs",
+				"max_batch_size": 1,
+				"max_concurrency": 5
+			}
+		]
+	},
 	"containers": [
 		{
 			"name": "hambuilder-sandbox",

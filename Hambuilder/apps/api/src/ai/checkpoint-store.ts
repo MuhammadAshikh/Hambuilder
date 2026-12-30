@@ -681,6 +681,7 @@ export async function createGenerationRun(
 		templateId: StarterTemplateId;
 		config: Record<string, unknown>;
 		request: PersistedGenerationRequest;
+		initialStatus?: "running" | "queued";
 		nowMs?: number;
 		ttlMs?: number;
 	},
@@ -690,6 +691,7 @@ export async function createGenerationRun(
 	const expiresAt = new Date(nowMs + (input.ttlMs ?? GENERATION_CHECKPOINT_TTL_MS));
 	const promptSha256 = await sha256Hex(input.request.prompt);
 	const checkpointR2Key = r2Keys.generationRequest(input.orgId, input.projectId, input.runId);
+	const initialStatus = input.initialStatus ?? "running";
 
 	await bucket.put(checkpointR2Key, JSON.stringify(input.request), {
 		httpMetadata: { contentType: "application/json; charset=utf-8" },
@@ -710,16 +712,16 @@ export async function createGenerationRun(
 			...input.config,
 			timing: {
 				accumulatedActiveMs: 0,
-				activeSegmentStartedAt: nowMs,
+				activeSegmentStartedAt: initialStatus === "running" ? nowMs : null,
 				lastPausedAt: null,
 				pausedMs: 0,
 				lastCompletedStage: null,
 				stageDurationsMs: {},
 				activeStageKey: "analyzing_requirements",
-				activeStageStartedAt: nowMs,
+				activeStageStartedAt: initialStatus === "running" ? nowMs : null,
 			} satisfies GenerationRunTiming,
 		}),
-		status: "running",
+		status: initialStatus,
 		currentStage: "analyzing_requirements",
 		failureReason: null,
 		failedPhase: null,
@@ -858,6 +860,13 @@ export async function updateGenerationRunState(
 					activeStageKey: resumeStage,
 					activeStageStartedAt: resumeStage ? nowMs : null,
 					resumeAfterAt: input.resumeAfterAt !== undefined ? input.resumeAfterAt : null,
+				};
+			} else if (input.status === "queued") {
+				timing = {
+					...timing,
+					activeSegmentStartedAt: null,
+					activeStageStartedAt: null,
+					resumeAfterAt: input.resumeAfterAt !== undefined ? input.resumeAfterAt : timing.resumeAfterAt,
 				};
 			} else if (
 				input.status === "paused" ||
@@ -1220,7 +1229,7 @@ export type AiBudgetReservation = {
 	reserveRetry: number;
 };
 
-function resolveBudgetTokenAccounting(input: {
+export function resolveBudgetTokenAccounting(input: {
 	usageSource: AiUsageSource;
 	inputTokens?: number;
 	outputTokens?: number;
@@ -1329,8 +1338,8 @@ export async function reserveAiCallBudget(
 		reserveOutputTokens?: number;
 		isRetry?: boolean;
 		nowMs?: number;
-		orgDailyLimit?: number;
-		projectDailyLimit?: number;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
 		runInputLimit?: number;
 		runOutputLimit?: number;
 		runRetryLimit?: number;
@@ -1341,8 +1350,8 @@ export async function reserveAiCallBudget(
 	const reserveOutputTokens = Math.max(0, Math.round(input.reserveOutputTokens ?? 0));
 	const reserveRetry = input.isRetry ? 1 : 0;
 	const totalReserve = reserveInputTokens + reserveOutputTokens;
-	const orgDailyLimit = input.orgDailyLimit ?? MAX_ORG_DAILY_AI_TOKENS;
-	const projectDailyLimit = input.projectDailyLimit ?? MAX_PROJECT_DAILY_AI_TOKENS;
+	const orgDailyLimit = input.orgDailyLimit === undefined ? MAX_ORG_DAILY_AI_TOKENS : input.orgDailyLimit;
+	const projectDailyLimit = input.projectDailyLimit === undefined ? MAX_PROJECT_DAILY_AI_TOKENS : input.projectDailyLimit;
 	const runInputLimit = input.runInputLimit ?? MAX_BUILD_INPUT_TOKENS;
 	const runOutputLimit = input.runOutputLimit ?? MAX_BUILD_OUTPUT_TOKENS;
 	const runRetryLimit = input.runRetryLimit ?? MAX_RETRIES_PER_BUILD;
@@ -1353,46 +1362,67 @@ export async function reserveAiCallBudget(
 
 	await db.delete(aiBudgetReservation).where(lte(aiBudgetReservation.expiresAt, new Date(nowMs)));
 
-	const inserted = await db.get<{ id: string }>(sql`
-		INSERT INTO ai_budget_reservation (id, organization_id, project_id, reserved_tokens, expires_at, created_at)
-		SELECT ${reservationId}, ${input.organizationId}, ${input.projectId}, ${totalReserve}, ${expiresAtMs}, ${nowMs}
-		WHERE (
-			COALESCE((SELECT SUM(quantity) FROM usage_record WHERE organization_id = ${input.organizationId} AND kind = 'ai_tokens' AND created_at >= ${dayStartMs}), 0)
-			+ COALESCE((SELECT SUM(reserved_tokens) FROM ai_budget_reservation WHERE organization_id = ${input.organizationId} AND expires_at > ${nowMs}), 0)
-			+ ${totalReserve}
-		) <= ${orgDailyLimit}
-		AND (
-			COALESCE((SELECT SUM(quantity) FROM usage_record WHERE project_id = ${input.projectId} AND kind = 'ai_tokens' AND created_at >= ${dayStartMs}), 0)
-			+ COALESCE((SELECT SUM(reserved_tokens) FROM ai_budget_reservation WHERE project_id = ${input.projectId} AND expires_at > ${nowMs}), 0)
-			+ ${totalReserve}
-		) <= ${projectDailyLimit}
-		RETURNING id
-	`);
+	if (orgDailyLimit === null && projectDailyLimit === null) {
+		await db.insert(aiBudgetReservation).values({
+			id: reservationId,
+			organizationId: input.organizationId,
+			projectId: input.projectId,
+			reservedTokens: totalReserve,
+			expiresAt: new Date(expiresAtMs),
+			createdAt: new Date(nowMs),
+		});
+	} else {
+		const orgCheck =
+			orgDailyLimit === null
+				? sql`1`
+				: sql`(
+					COALESCE((SELECT SUM(quantity) FROM usage_record WHERE organization_id = ${input.organizationId} AND kind = 'ai_tokens' AND created_at >= ${dayStartMs}), 0)
+					+ COALESCE((SELECT SUM(reserved_tokens) FROM ai_budget_reservation WHERE organization_id = ${input.organizationId} AND expires_at > ${nowMs}), 0)
+					+ ${totalReserve}
+				) <= ${orgDailyLimit}`;
+		const projCheck =
+			projectDailyLimit === null
+				? sql`1`
+				: sql`(
+					COALESCE((SELECT SUM(quantity) FROM usage_record WHERE project_id = ${input.projectId} AND kind = 'ai_tokens' AND created_at >= ${dayStartMs}), 0)
+					+ COALESCE((SELECT SUM(reserved_tokens) FROM ai_budget_reservation WHERE project_id = ${input.projectId} AND expires_at > ${nowMs}), 0)
+					+ ${totalReserve}
+				) <= ${projectDailyLimit}`;
 
-	if (!inserted) {
-		const [orgRow] = await db
-			.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
-			.from(usageRecord)
-			.where(
-				and(
-					eq(usageRecord.organizationId, input.organizationId),
-					eq(usageRecord.kind, "ai_tokens"),
-					gte(usageRecord.createdAt, new Date(dayStartMs)),
-				),
-			);
-		const [orgResRow] = await db
-			.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
-			.from(aiBudgetReservation)
-			.where(
-				and(
-					eq(aiBudgetReservation.organizationId, input.organizationId),
-					sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
-				),
-			);
-		if (Number(orgRow?.total ?? 0) + Number(orgResRow?.total ?? 0) + totalReserve > orgDailyLimit) {
-			throw new AiGenerationError("Organization daily AI token budget exceeded.", "budget_exceeded");
+		const inserted = await db.get<{ id: string }>(sql`
+			INSERT INTO ai_budget_reservation (id, organization_id, project_id, reserved_tokens, expires_at, created_at)
+			SELECT ${reservationId}, ${input.organizationId}, ${input.projectId}, ${totalReserve}, ${expiresAtMs}, ${nowMs}
+			WHERE ${orgCheck} AND ${projCheck}
+			RETURNING id
+		`);
+
+		if (!inserted) {
+			if (orgDailyLimit !== null) {
+				const [orgRow] = await db
+					.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
+					.from(usageRecord)
+					.where(
+						and(
+							eq(usageRecord.organizationId, input.organizationId),
+							eq(usageRecord.kind, "ai_tokens"),
+							gte(usageRecord.createdAt, new Date(dayStartMs)),
+						),
+					);
+				const [orgResRow] = await db
+					.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
+					.from(aiBudgetReservation)
+					.where(
+						and(
+							eq(aiBudgetReservation.organizationId, input.organizationId),
+							sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
+						),
+					);
+				if (Number(orgRow?.total ?? 0) + Number(orgResRow?.total ?? 0) + totalReserve > orgDailyLimit) {
+					throw new AiGenerationError("Organization daily AI token budget exceeded.", "budget_exceeded");
+				}
+			}
+			throw new AiGenerationError("Project daily AI token budget exceeded.", "budget_exceeded");
 		}
-		throw new AiGenerationError("Project daily AI token budget exceeded.", "budget_exceeded");
 	}
 
 	if (input.runId) {
@@ -1524,8 +1554,8 @@ export async function assertCumulativeAiBudgets(
 		projectId: string;
 		runId?: string;
 		nowMs?: number;
-		orgDailyLimit?: number;
-		projectDailyLimit?: number;
+		orgDailyLimit?: number | null;
+		projectDailyLimit?: number | null;
 		runInputLimit?: number;
 		runOutputLimit?: number;
 		runRetryLimit?: number;
@@ -1534,6 +1564,8 @@ export async function assertCumulativeAiBudgets(
 	},
 ): Promise<void> {
 	const nowMs = input.nowMs ?? Date.now();
+	const orgDailyLimit = input.orgDailyLimit === undefined ? MAX_ORG_DAILY_AI_TOKENS : input.orgDailyLimit;
+	const projectDailyLimit = input.projectDailyLimit === undefined ? MAX_PROJECT_DAILY_AI_TOKENS : input.projectDailyLimit;
 	if (input.runId) {
 		const [run] = await db
 			.select()
@@ -1561,51 +1593,59 @@ export async function assertCumulativeAiBudgets(
 		}
 	}
 
-	const dayStart = new Date(nowMs - 24 * 60 * 60 * 1000);
-	const [orgRow] = await db
-		.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
-		.from(usageRecord)
-		.where(
-			and(
-				eq(usageRecord.organizationId, input.organizationId),
-				eq(usageRecord.kind, "ai_tokens"),
-				gte(usageRecord.createdAt, dayStart),
-			),
-		);
-	const [orgRes] = await db
-		.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
-		.from(aiBudgetReservation)
-		.where(
-			and(
-				eq(aiBudgetReservation.organizationId, input.organizationId),
-				sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
-			),
-		);
-	if (Number(orgRow?.total ?? 0) + Number(orgRes?.total ?? 0) >= (input.orgDailyLimit ?? MAX_ORG_DAILY_AI_TOKENS)) {
-		throw new AiGenerationError("Organization daily AI token budget exceeded.", "budget_exceeded");
+	if (orgDailyLimit === null && projectDailyLimit === null) {
+		return;
 	}
 
-	const [projRow] = await db
-		.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
-		.from(usageRecord)
-		.where(
-			and(
-				eq(usageRecord.projectId, input.projectId),
-				eq(usageRecord.kind, "ai_tokens"),
-				gte(usageRecord.createdAt, dayStart),
-			),
-		);
-	const [projRes] = await db
-		.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
-		.from(aiBudgetReservation)
-		.where(
-			and(
-				eq(aiBudgetReservation.projectId, input.projectId),
-				sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
-			),
-		);
-	if (Number(projRow?.total ?? 0) + Number(projRes?.total ?? 0) >= (input.projectDailyLimit ?? MAX_PROJECT_DAILY_AI_TOKENS)) {
-		throw new AiGenerationError("Project daily AI token budget exceeded.", "budget_exceeded");
+	const dayStart = new Date(nowMs - 24 * 60 * 60 * 1000);
+	if (orgDailyLimit !== null) {
+		const [orgRow] = await db
+			.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
+			.from(usageRecord)
+			.where(
+				and(
+					eq(usageRecord.organizationId, input.organizationId),
+					eq(usageRecord.kind, "ai_tokens"),
+					gte(usageRecord.createdAt, dayStart),
+				),
+			);
+		const [orgRes] = await db
+			.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
+			.from(aiBudgetReservation)
+			.where(
+				and(
+					eq(aiBudgetReservation.organizationId, input.organizationId),
+					sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
+				),
+			);
+		if (Number(orgRow?.total ?? 0) + Number(orgRes?.total ?? 0) >= orgDailyLimit) {
+			throw new AiGenerationError("Organization daily AI token budget exceeded.", "budget_exceeded");
+		}
+	}
+
+	if (projectDailyLimit !== null) {
+		const [projRow] = await db
+			.select({ total: sql<number>`COALESCE(SUM(${usageRecord.quantity}), 0)` })
+			.from(usageRecord)
+			.where(
+				and(
+					eq(usageRecord.projectId, input.projectId),
+					eq(usageRecord.kind, "ai_tokens"),
+					gte(usageRecord.createdAt, dayStart),
+				),
+			);
+		const [projRes] = await db
+			.select({ total: sql<number>`COALESCE(SUM(${aiBudgetReservation.reservedTokens}), 0)` })
+			.from(aiBudgetReservation)
+			.where(
+				and(
+					eq(aiBudgetReservation.projectId, input.projectId),
+					sql`${aiBudgetReservation.expiresAt} > ${nowMs}`,
+				),
+			);
+		if (Number(projRow?.total ?? 0) + Number(projRes?.total ?? 0) >= projectDailyLimit) {
+			throw new AiGenerationError("Project daily AI token budget exceeded.", "budget_exceeded");
+		}
 	}
 }
 

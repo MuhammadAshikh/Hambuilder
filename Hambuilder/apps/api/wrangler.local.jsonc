@@ -26,8 +26,24 @@
 	"vars": {
 		"APP_ENV": "development",
 		"APP_ORIGIN": "http://127.0.0.1:5173",
-		"EMAIL_FROM": "no-reply@askanz.app"
+		"EMAIL_FROM": "no-reply@askanz.app",
+		"ORG_DAILY_AI_TOKENS": "0",
+		"PROJECT_DAILY_AI_TOKENS": "0"
 	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "GENERATION_RUNNER",
+				"class_name": "GenerationRunnerDO"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["GenerationRunnerDO"]
+		}
+	],
 	"send_email": [
 		{
 			"name": "EMAIL",
