@@ -3823,7 +3823,7 @@ async function planFileGroupOnce(
 		group.layer === "entry"
 			? ctx.mode === "frontend"
 				? "ENTRY GROUP REQUIREMENT: Plan \"src/App.tsx\" (default export) so it directly renders the primary shell/workspace, active view switcher, detail/inbox/projects panels, and global overlays/providers using the prior planned files, plus \"index.html\" if font links or title are needed."
-				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/views, detail/inbox panels, modals with backdrop/Esc dismiss, and shared store cleanly without duplicating page headers), AND ALWAYS include action:'edit' for \"src/auth/AuthGate.tsx\" when dark mode or custom brand theme is requested so SignInScreen matches designTokens (dark #0F1012/#16171B or Stripe #0A2540/#635BFF) while preserving /api/auth/* calls and defensive `data?.user ?? data` parsing."
+				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/views cleanly with zero stub placeholder screens and direct state navigation, never duplicating headers/ModeSwitcher), update \"package.json\" if packages like \"recharts\" are needed, and if the prompt combines BOTH a public Marketing showcase AND a Dashboard, render Marketing full-bleed first without wrapping it in `<AppShell>` Sidebar or gating the public showcase behind `<AuthGate>` (gate only Dashboard inside `<AuthGate>`); otherwise ALWAYS include action:'edit' for \"src/auth/AuthGate.tsx\" when dark mode or custom brand theme is requested so SignInScreen matches designTokens while keeping /api/auth/* calls and defensive `data?.user ?? data` parsing."
 			: "",
 		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,

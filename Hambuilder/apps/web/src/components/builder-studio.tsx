@@ -808,7 +808,7 @@ export function BuilderStudio({
 		enabled: Boolean(projectId && currentVersionId),
 		retry: false,
 	});
-	const database = databaseSyncQuery.data ?? databaseQuery.data;
+	const database = (leftTab === "database" ? databaseQuery.data : undefined) ?? databaseSyncQuery.data ?? databaseQuery.data;
 	const databaseError = databaseSyncQuery.error ?? databaseQuery.error ?? null;
 
 	// Static projects have no worker, so they get no Database tab.
@@ -1681,12 +1681,14 @@ export function BuilderStudio({
 						const { results, isWrite } = await runPreviewD1Batch(projectId, items);
 						if (isWrite) {
 							void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+							void queryClient.invalidateQueries({ queryKey: ["project-database-sync", projectId] });
 							void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
 						}
 						replyD1(results);
 					} else if (op === "exec") {
 						const res = await runPreviewD1Exec(projectId, String(payload.sql ?? ""));
 						void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+						void queryClient.invalidateQueries({ queryKey: ["project-database-sync", projectId] });
 						void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
 						replyD1(res);
 					} else {
@@ -1699,6 +1701,7 @@ export function BuilderStudio({
 						);
 						if (isWrite) {
 							void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+							void queryClient.invalidateQueries({ queryKey: ["project-database-sync", projectId] });
 							void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
 						}
 						replyD1(result);
