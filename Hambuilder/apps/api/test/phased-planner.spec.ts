@@ -2336,4 +2336,56 @@ describe("phased planner", () => {
 		expect(capturedUser).toContain("src/components/shell/AppShell.tsx");
 		expect(files.map((f) => f.path)).toEqual(["src/App.tsx"]);
 	});
+
+	it("passes seed/dataset feature requirements into backend migration group planning", async () => {
+		const reqs: RequirementsRecord = {
+			appTitle: "Linear Fullstack",
+			summary: "Full-stack Linear clone",
+			mustPreserveRequirements: ["Seed 25 issues across Engineering, Product, Design"],
+			features: ["Seed 25 realistic issues across 3 teams (Engineering, Product, Design), 4 members, 3 projects, 6 labels"],
+			constraints: ["Require auth on writes"],
+			userRoles: ["member"],
+			dataEntities: ["teams", "issues", "projects", "labels"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: ["Dark #0F1012"],
+		};
+		const archPlan: ArchitecturePlan = {
+			summary: "Fullstack Linear",
+			designTokens: "Dark #08090A / #0F1012",
+			dataModel: [
+				{ table: "teams", columns: ["id TEXT PRIMARY KEY", "key TEXT NOT NULL"], relations: [] },
+				{ table: "issues", columns: ["id TEXT PRIMARY KEY", "team_id TEXT NOT NULL"], relations: [] },
+			],
+			apiContracts: [{ method: "GET", path: "/api/issues", authRequired: true, summary: "List issues", requestShape: "", responseShape: "[]" }],
+			authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+			sharedTypes: [{ path: "src/types/workspace.ts", exports: ["Issue"], description: "Types" }],
+			moduleGroups: [{ groupKey: "ui", layer: "pages", description: "UI", targetPaths: ["src/Home.tsx"] }],
+		};
+
+		let capturedUser = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				capturedUser = body.messages[0]?.content ?? "";
+				return modelJson({
+					files: [
+						{ path: "migrations/0003_core.sql", action: "create", purpose: "Schema + 25 seeded issues", interface: "", imports: [] },
+						{ path: "src/server/routes.ts", action: "edit", purpose: "Mount routes", interface: "registerAppRoutes", imports: [] },
+					],
+				});
+			}),
+		);
+
+		const files = await planBackendFiles(
+			API_KEY,
+			makeCtx({ mode: "fullstack", existingPaths: ["migrations/0001_init.sql", "migrations/0002_auth.sql", "src/worker.ts", "src/server/routes.ts"] }),
+			reqs,
+			archPlan,
+			{ complexity: "standard" },
+		);
+		expect(capturedUser).toContain("Engineering, Product, Design");
+		expect(files.map((f) => f.path)).toEqual(["migrations/0003_core.sql", "src/server/routes.ts"]);
+	});
 });

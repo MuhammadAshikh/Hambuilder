@@ -2,7 +2,7 @@
 
 export const MAX_FILES_PER_PLAN_PHASE = 15;
 export const MIN_FILES_PER_PLAN_PHASE = 4;
-export const MAX_FILES_PER_GENERATION_WAVE = 6;
+export const MAX_FILES_PER_GENERATION_WAVE = 3;
 export const MAX_FILES_PER_BUILD = 80;
 export const MAX_FILES_PER_PROJECT = 150;
 export const MAX_SUMMARY_CHARS = 6000;

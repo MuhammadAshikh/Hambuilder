@@ -1103,6 +1103,7 @@ async function executeGenerationRun(
 					...backendFiles,
 					...architecture.moduleGroups.flatMap((_, idx) => groupFilesByIndex.get(idx) ?? []),
 				].map((f) => ({ path: f.path, interface: f.interface, purpose: f.purpose }));
+				const initialBuildSoftCap = effectiveExistingPaths.length <= 14 ? 36 : MAX_FILES_PER_BUILD;
 				const plannedCountSoFar =
 					backendFiles.length + Array.from(groupFilesByIndex.values()).reduce((sum, list) => sum + list.length, 0);
 				const remainingGroupsInStage = pendingFileGroups.length - (wStart - wave.length);
@@ -1136,7 +1137,7 @@ async function executeGenerationRun(
 							0,
 							recoveryCoordinator,
 							{
-								remainingFiles: Math.max(1, MAX_FILES_PER_BUILD - plannedCountSoFar),
+								remainingFiles: Math.max(1, initialBuildSoftCap - plannedCountSoFar),
 								remainingGroups: Math.max(1, remainingGroupsInStage),
 								priorFiles,
 							},

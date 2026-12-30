@@ -136,8 +136,12 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 // Exponential backoff with jitter; honours Retry-After when the API sends it.
 function retryDelayMs(attempt: number, retryAfter: string | null): number {
 	const seconds = retryAfter ? Number(retryAfter) : Number.NaN;
-	if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
-	return Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 500);
+	if (Number.isFinite(seconds) && seconds >= 0) {
+		if (seconds === 0) return 0;
+		// Stagger positive Retry-After sleeps so parallel wave workers do not collide again on wakeup.
+		return Math.min(seconds * 1000 + Math.floor(Math.random() * 1500), MAX_RETRY_DELAY_MS);
+	}
+	return Math.min(1000 * 2 ** (attempt - 1), 12_000) + Math.floor(Math.random() * 600);
 }
 
 // One log line per model call: how many tokens it used and why it stopped. Never prompts or file contents.
@@ -426,7 +430,7 @@ export async function writeFile(
 	const system = [
 		"You are Hambuilder's code generator. You write exactly one file of a web app. Other files are being written in parallel from the same plan, so use the interfaces exactly as planned.",
 		`Target template: ${input.templateName}.`,
-		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define.",
+		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define. Keep code idiomatic, DRY, and concise without redundant comments or bloated repeated markup.",
 		...QUALITY_BAR,
 		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
 		...generationRules(input.mode ?? "fullstack", input.prompt),

@@ -2334,7 +2334,7 @@ async function planArchitectureDomainOnce(
 		isSplitSubdomain
 			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
 			: "",
-		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Never assign overlapping component file paths or duplicate basenames across different domains.",
+		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Place frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx—NEVER emit src/client/, src/ui/, or src/shared/ paths, and never assign overlapping component file paths or duplicate basenames across different domains.",
 		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
 		"Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
 		...generationRules(ctx.mode, ctx.prompt),
@@ -2532,7 +2532,8 @@ async function generateArchitectureBlueprint(
 						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
-						"COHESIVE MODULE & MULTI-MODE ALLOCATION: Co-locate small tightly coupled helpers/widgets inside cohesive feature files (aiming for ~20–38 files total rather than 50+ tiny fragments) AND allocate explicit domains/moduleGroups for EVERY major requested mode, dashboard view, chart, table, slide-over drawer, and Cmd+K palette so no secondary workspace (like Dashboard) gets skipped or collapsed into a landing tab.",
+						"COHESIVE MODULE & MULTI-MODE ALLOCATION: Co-locate small tightly coupled helpers/widgets inside cohesive feature files (aiming for ~22–36 files total across backend + frontend rather than 50+ micro-files, so full-stack apps stay cleanly inside cumulative output token and rate-limit budgets) AND allocate explicit domains/moduleGroups for EVERY major requested mode, dashboard view, chart, table, slide-over drawer, and Cmd+K palette so no secondary workspace (like Dashboard) gets skipped or collapsed into a landing tab.",
+						"CANONICAL PATHS ONLY: Place all frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx for frontend-only). NEVER emit src/client/, src/ui/, or src/shared/ path prefixes.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
 								? `UI/UX PRIORITY: Define cohesive, domain-specific designTokens (background/surface/accent hex palette, typography scale, spacing/radius rhythm, navigation structure) and organize UI domains for polished, responsive user workflows. ${selectDesignDirection(ctx.prompt)}`
@@ -3216,8 +3217,8 @@ async function planBackendGroupOnce(
 	const routeGroupCount = Math.max(1, manifest.groups.filter((g) => g.kind === "routes").length);
 	const perRouteGroupMaxFiles =
 		routeGroupCount <= 1
-			? Math.min(8, MAX_FILES_PER_PLAN_PHASE)
-			: Math.max(2, Math.min(4, Math.floor(26 / routeGroupCount)));
+			? Math.min(4, MAX_FILES_PER_PLAN_PHASE)
+			: Math.max(1, Math.min(2, Math.floor(6 / routeGroupCount)));
 
 	const isFullstackWorker =
 		ctx.mode !== "frontend" &&
@@ -3281,11 +3282,17 @@ async function planBackendGroupOnce(
 		routeModules.length
 			? `Planned backend sub-modules (import and mount these — do NOT recreate them in files[]):\n${routeModules.map((f) => `- ${f.path}: ${f.interface || f.purpose}`).join("\n")}`
 			: "",
-		group.kind === "entry"
-			? ""
-			: `Requirements & security constraints:\n${JSON.stringify(
-					(requirements.globalConstraints ?? requirements.constraints).slice(0, 30),
-				)}`,
+		group.kind === "migrations" || group.kind === "combined"
+			? `Entities & seed/dataset requirements (preserve exact counts/teams/categories requested):\n${JSON.stringify({
+					dataEntities: requirements.dataEntities ?? [],
+					seedAndFeatureRequirements: (requirements.features ?? requirements.mustPreserveRequirements ?? []).slice(0, 20),
+					constraints: (requirements.globalConstraints ?? requirements.constraints ?? []).slice(0, 20),
+				})}`
+			: group.kind === "entry"
+				? ""
+				: `Requirements & security constraints:\n${JSON.stringify(
+						(requirements.globalConstraints ?? requirements.constraints).slice(0, 30),
+					)}`,
 	].filter(Boolean);
 
 	const stageKey = group.kind === "combined" ? "plan_backend" : `plan_backend:${group.groupKey}`;
@@ -3710,7 +3717,7 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, co-locating tightly coupled UI sub-parts inside shared feature files like CheckoutSimulator or DashboardView rather than exploding every button/field into separate micro-files). NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (target build file budget: ${remainingFiles} remaining files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, co-locating tightly coupled UI sub-parts inside shared feature files like CheckoutSimulator, DashboardView, or IssueDetailPanel rather than exploding every button/field into separate micro-files). Place all frontend code strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx)—NEVER emit src/client/, src/ui/, or src/shared/ paths. NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
 		group.layer === "pages"
 			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
 			: "",
