@@ -2533,6 +2533,7 @@ async function generateArchitectureBlueprint(
 								: "UI/UX DE-EMPHASIZED BY USER: Keep designTokens brief and allocate domains primarily to the technical concerns requested by the user."
 							: "",
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
+						"SINGLE CANONICAL ARCHITECTURE RULE: Assign navigation shell (one Sidebar, one Top Header, one Footer, global Modals/Overlays) to ONE UI/shell domain, data/state/hooks to ONE shared/foundation domain, and keep pages/views strictly as inner workspace panes without duplicating stores, hooks, headers, or command menus across domains.",
 						`Respond ONLY with compact valid JSON: ${ARCH_BLUEPRINT_SCHEMA_DESC}.`,
 					]
 						.filter(Boolean)
@@ -2900,7 +2901,8 @@ export async function planArchitecture(
 				continue;
 			}
 			pending.push({ domain, index: i });
-			if (pending.length >= ARCH_WAVE_CONCURRENCY) break;
+			const archWaveCap = detailByKey.size === 0 ? 1 : ARCH_WAVE_CONCURRENCY;
+			if (pending.length >= archWaveCap) break;
 		}
 		if (pending.length === 0) break;
 
@@ -3703,6 +3705,9 @@ async function planFileGroupOnce(
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		group.layer === "pages"
+			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
+			: "",
 		group.layer === "entry"
 			? ctx.mode === "frontend"
 				? "ENTRY GROUP REQUIREMENT: Plan \"src/App.tsx\" (default export) so it directly renders the primary shell/workspace and global overlays/providers using the prior planned files, plus \"index.html\" if font links or title are needed."
@@ -3764,7 +3769,7 @@ async function planFileGroupOnce(
 		})
 		.join("\n");
 	const priorFilesSummary = (fileBudget?.priorFiles ?? [])
-		.slice(0, 50)
+		.slice(0, 75)
 		.map((f) => {
 			const sig = f.interface || f.purpose || "";
 			return `- ${f.path}${sig ? `: ${sig.length > 160 ? `${sig.slice(0, 157)}...` : sig}` : ""}`;
@@ -3955,7 +3960,7 @@ function defaultWaveForPath(path: string): number {
 	return 2;
 }
 
-function resolvePlannedImport(fromPath: string, specifier: string, knownPaths: Set<string>): string | null {
+export function resolvePlannedImport(fromPath: string, specifier: string, knownPaths: Set<string>): string | null {
 	let base: string;
 	if (specifier.startsWith("./") || specifier.startsWith("../")) {
 		const parts: string[] = [];

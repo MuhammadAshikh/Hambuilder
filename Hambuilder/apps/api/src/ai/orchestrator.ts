@@ -58,9 +58,11 @@ import {
 	declaredPackageNames,
 	findBackendIntegrationProblems,
 	findImportProblems,
+	findNestedShellProblems,
 	findSqlMigrationProblems,
 	findSyntaxErrors,
 	formatMigrationSchemasSummary,
+	formatTypeScriptContractSummary,
 } from "./code-validation";
 import {
 	classifyFailure,
@@ -95,6 +97,7 @@ import {
 	planBackendFiles,
 	planFileGroupAdaptive,
 	resolvePlannedFileCycles,
+	resolvePlannedImport,
 	scopedPlanForFile,
 	toDetailedPlanFromLegacy,
 	validateAndOrderPlan,
@@ -1090,8 +1093,8 @@ async function executeGenerationRun(
 				const wave: typeof pendingFileGroups = [];
 				while (wStart < pendingFileGroups.length && wave.length < FILE_PLAN_WAVE_CONCURRENCY) {
 					const next = pendingFileGroups[wStart];
-					// Plan entry groups after shared/ui/pages waves so entry imports exact component/page paths instead of duplicating or guessing.
-					if (wave.length > 0 && (next.group.layer === "entry" || firstLayer === "entry")) break;
+					// Plan each architectural layer sequentially (shared -> ui -> pages -> entry) so downstream layers reuse exact upstream file paths without duplicates.
+					if (wave.length > 0 && next.group.layer !== firstLayer) break;
 					wave.push(next);
 					wStart++;
 				}
@@ -1465,6 +1468,33 @@ async function runWavesAndCommit(
 			Array.from(migrationFileContents, ([path, content]) => ({ path, content })),
 		);
 
+	const FOUNDATION_CONTRACT_RE = /^src\/(?:types|data|state|context|store|stores|hooks|lib)\//;
+	const knownPlannedPaths = new Set([...input.existingPaths, ...ordered.files.map((f) => f.path)]);
+	const buildDependencyContractContext = (planned: DetailedPlannedFile): string => {
+		const seen = new Set<string>();
+		const orderedContractFiles: { path: string; content: string }[] = [];
+		const addContractFile = (path: string) => {
+			if (seen.has(path) || path === planned.path || !/\.(?:ts|tsx|js|jsx)$/i.test(path)) return;
+			const content = completedMap.get(path);
+			if (!content) return;
+			seen.add(path);
+			orderedContractFiles.push({ path, content });
+		};
+		for (const spec of planned.imports) {
+			const dep = resolvePlannedImport(planned.path, spec, knownPlannedPaths);
+			if (dep) addContractFile(dep);
+		}
+		for (const f of ordered.files) {
+			if (f.wave < planned.wave && FOUNDATION_CONTRACT_RE.test(f.path)) {
+				addContractFile(f.path);
+			}
+		}
+		const summary = formatTypeScriptContractSummary(orderedContractFiles.slice(0, 14));
+		return summary
+			? `Generated upstream TypeScript exports & component/hook signatures (MATCH these exact export names, prop names, and field names):\n${summary}`
+			: "";
+	};
+
 	const totalPlanned = writeFiles.length;
 	const activeFileSet = new Set<string>();
 	await emitStage("generating_files", {
@@ -1513,7 +1543,10 @@ async function runWavesAndCommit(
 								planned.path.startsWith("src/server/") ||
 								planned.path === "src/worker.ts" ||
 								planned.path === "src/index.ts";
-							const extraContext = isServerTarget ? buildSchemaContext() || undefined : undefined;
+							const extraContext =
+								[isServerTarget ? buildSchemaContext() : "", buildDependencyContractContext(planned)]
+									.filter(Boolean)
+									.join("\n\n") || undefined;
 							const generated = await generateFile(
 								input.apiKey,
 								genInput,
@@ -1700,7 +1733,8 @@ async function finalizeAndCommit(
 		for (const f of files) projectMap.set(f.path, f.content);
 		const projectFiles = Array.from(projectMap, ([path, content]) => ({ path, content }));
 		const backendErrors = findBackendIntegrationProblems(projectFiles);
-		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, projectFiles };
+		const nestedShellErrors = findNestedShellProblems(projectFiles, knownPaths);
+		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, nestedShellErrors, projectFiles };
 	};
 
 	let check = await findAllIntegrationProblems(workingFiles);
@@ -1712,7 +1746,8 @@ async function finalizeAndCommit(
 			check.placeholderErrs.length > 0 ||
 			check.importErrs.length > 0 ||
 			check.unrendered.length > 0 ||
-			check.backendErrors.length > 0)
+			check.backendErrors.length > 0 ||
+			check.nestedShellErrors.length > 0)
 	) {
 		input.setActivePhaseKey?.("repairing_errors");
 		const totalInitialIssues =
@@ -1720,7 +1755,8 @@ async function finalizeAndCommit(
 			check.placeholderErrs.length +
 			check.importErrs.length +
 			check.unrendered.length +
-			check.backendErrors.length;
+			check.backendErrors.length +
+			check.nestedShellErrors.length;
 		await emitStage("repairing_errors", {
 			waitingOnModel: true,
 			activeFiles: [],
@@ -1732,8 +1768,8 @@ async function finalizeAndCommit(
 		input.signal?.addEventListener("abort", abortListener, { once: true });
 
 		try {
-			// 1. Repair syntax and placeholder errors in affected files only.
-			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs];
+			// 1. Repair syntax, placeholder, and duplicate-shell errors in affected files only.
+			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs, ...check.nestedShellErrors];
 			if (codeErrors.length > 0) {
 				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))];
 				for (let idx = 0; idx < brokenPaths.length; idx++) {

@@ -2,7 +2,7 @@
 // the sync share.
 import { describe, expect, it, vi } from "vitest";
 import { DependencyError, collectPackageImports, importSpecifiersOf } from "@hambuilder/shared-types";
-import { findImportProblems } from "../src/ai/code-validation";
+import { findImportProblems, findNestedShellProblems, formatTypeScriptContractSummary } from "../src/ai/code-validation";
 import {
 	cachedMetadataLookup,
 	fetchPackageMetadata,
@@ -162,5 +162,74 @@ describe("one import parser", () => {
 		);
 		expect(problems).toHaveLength(1);
 		expect(problems[0]).toContain('imports default export from "./pages/NamedOnly" (src/pages/NamedOnly.tsx)');
+	});
+
+	it("flags missing named exports on local imports while allowing exported interfaces/types and star barrels", () => {
+		const filesByPath = new Map<string, string>([
+			[
+				"src/state/store.tsx",
+				'export interface Issue { id: string; key: string; }\nexport function useAppState() { return { issues: [] }; }\nexport const { toggle } = { toggle: () => {} };',
+			],
+			["src/state/barrel.ts", 'export * from "./store";'],
+		]);
+		const known = new Set(["src/App.tsx", ...filesByPath.keys()]);
+		const problems = findImportProblems(
+			{
+				path: "src/App.tsx",
+				content: [
+					'import { Issue, useAppState, toggle, nonExistentFn } from "./state/store";',
+					'import { AnythingFromBarrel } from "./state/barrel";',
+				].join("\n"),
+			},
+			known,
+			new Set(),
+			filesByPath,
+		);
+		expect(problems).toHaveLength(1);
+		expect(problems[0]).toContain('does not export "nonExistentFn"');
+	});
+
+	it("extracts TypeScript interfaces and function signatures without bodies via formatTypeScriptContractSummary", () => {
+		const summary = formatTypeScriptContractSummary([
+			{
+				path: "src/state/useAppState.ts",
+				content: [
+					"export interface DisplayProps { showLabels: boolean; showAssignee: boolean; }",
+					"export function DisplayPopover({ showLabels, showAssignee }: DisplayProps) { const secretImplementation = 12345; return null; }",
+					"export const DEFAULT_DISPLAY: DisplayProps = { showLabels: true, showAssignee: true };",
+				].join("\n"),
+			},
+		]);
+		expect(summary).toContain("src/state/useAppState.ts");
+		expect(summary).toContain("export interface DisplayProps { showLabels: boolean; showAssignee: boolean; }");
+		expect(summary).toContain("export function DisplayPopover({ showLabels, showAssignee }: DisplayProps)");
+		expect(summary).toContain("export const DEFAULT_DISPLAY: DisplayProps");
+		expect(summary).not.toContain("secretImplementation");
+	});
+
+	it("detects duplicate nested Sidebar/Header chrome in pages when AppShell already provides chrome", () => {
+		const files = [
+			{
+				path: "src/App.tsx",
+				content: 'import { AppShell } from "./components/shell/AppShell";\nexport default function App() { return <AppShell />; }',
+			},
+			{
+				path: "src/components/shell/AppShell.tsx",
+				content: 'import { Sidebar } from "./Sidebar";\nimport { IssuesPage } from "../../pages/IssuesPage";\nexport function AppShell() { return null; }',
+			},
+			{ path: "src/components/shell/Sidebar.tsx", content: "export function Sidebar() { return null; }" },
+			{
+				path: "src/pages/IssuesPage.tsx",
+				content: 'import { Sidebar } from "../components/shell/Sidebar";\nexport function IssuesPage() { return <Sidebar />; }',
+			},
+			{
+				path: "src/pages/BoardPage.tsx",
+				content: "export function BoardPage() { return <div />; }",
+			},
+		];
+		const known = new Set(files.map((f) => f.path));
+		const problems = findNestedShellProblems(files, known);
+		expect(problems).toHaveLength(1);
+		expect(problems[0]).toContain("src/pages/IssuesPage.tsx: renders duplicate navigation chrome");
 	});
 });

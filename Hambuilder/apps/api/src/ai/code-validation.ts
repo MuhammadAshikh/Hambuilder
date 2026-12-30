@@ -70,45 +70,123 @@ function resolveLocalModulePath(fromPath: string, specifier: string, knownPaths:
 	return candidates.find((candidate) => knownPaths.has(candidate)) ?? null;
 }
 
-function defaultImportedSpecifiers(file: { path: string; content: string }): string[] {
+type ImportedValueBinding = {
+	specifier: string;
+	importedName: string;
+	kind: "default" | "named";
+};
+
+function collectLocalValueImports(file: { path: string; content: string }): ImportedValueBinding[] {
 	const plugins = syntaxPluginsFor(file.path);
 	if (!plugins) return [];
 	try {
 		const ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
-		const specs: string[] = [];
+		const out: ImportedValueBinding[] = [];
 		for (const node of ast.program.body) {
-			if (node.type !== "ImportDeclaration") continue;
-			if (node.importKind === "type") continue;
-			const hasDefault = node.specifiers.some(
-				(s) => s.type === "ImportDefaultSpecifier" && s.local.type === "Identifier",
-			);
-			if (hasDefault && typeof node.source.value === "string") {
-				specs.push(node.source.value);
+			if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+			const specifier = typeof node.source.value === "string" ? node.source.value : "";
+			if (!specifier) continue;
+			for (const s of node.specifiers) {
+				if (s.type === "ImportDefaultSpecifier" && s.local.type === "Identifier") {
+					out.push({ specifier, importedName: "default", kind: "default" });
+				} else if (s.type === "ImportSpecifier" && s.importKind !== "type") {
+					const name =
+						s.imported.type === "Identifier"
+							? s.imported.name
+							: s.imported.type === "StringLiteral"
+								? s.imported.value
+								: "";
+					if (name) out.push({ specifier, importedName: name, kind: "named" });
+				}
 			}
 		}
-		return specs;
+		return out;
 	} catch {
 		return [];
 	}
 }
 
-function moduleHasDefaultExport(filePath: string, content: string): boolean | null {
+function collectPatternIdentifiers(pattern: unknown, out: Set<string>): void {
+	if (!pattern || typeof pattern !== "object") return;
+	const p = pattern as {
+		type?: string;
+		name?: string;
+		left?: unknown;
+		argument?: unknown;
+		properties?: Array<{ type?: string; value?: unknown; argument?: unknown }>;
+		elements?: Array<unknown>;
+	};
+	switch (p.type) {
+		case "Identifier":
+			if (p.name) out.add(p.name);
+			return;
+		case "AssignmentPattern":
+			collectPatternIdentifiers(p.left, out);
+			return;
+		case "RestElement":
+			collectPatternIdentifiers(p.argument, out);
+			return;
+		case "ObjectPattern":
+			for (const prop of p.properties ?? []) {
+				if (prop.type === "RestElement") collectPatternIdentifiers(prop.argument, out);
+				else if (prop.value) collectPatternIdentifiers(prop.value, out);
+			}
+			return;
+		case "ArrayPattern":
+			for (const el of p.elements ?? []) collectPatternIdentifiers(el, out);
+			return;
+	}
+}
+
+type ModuleExportsSummary = {
+	hasDefault: boolean;
+	hasStarReexport: boolean;
+	names: Set<string>;
+};
+
+function moduleExportsSummary(filePath: string, content: string): ModuleExportsSummary | null {
 	const plugins = syntaxPluginsFor(filePath);
 	if (!plugins) return null;
 	try {
 		const ast = parse(content, { sourceType: "module", plugins, errorRecovery: true });
+		let hasDefault = false;
+		let hasStarReexport = false;
+		const names = new Set<string>();
 		for (const node of ast.program.body) {
-			if (node.type === "ExportDefaultDeclaration" || node.type === "ExportAllDeclaration") {
-				return true;
+			if (node.type === "ExportDefaultDeclaration") {
+				hasDefault = true;
+				continue;
 			}
-			if (node.type === "ExportNamedDeclaration") {
-				for (const spec of node.specifiers) {
-					if (spec.exported.type === "Identifier" && spec.exported.name === "default") return true;
-					if (spec.exported.type === "StringLiteral" && spec.exported.value === "default") return true;
+			if (node.type === "ExportAllDeclaration") {
+				hasDefault = true;
+				hasStarReexport = true;
+				continue;
+			}
+			if (node.type !== "ExportNamedDeclaration") continue;
+			if (node.declaration) {
+				const decl = node.declaration as {
+					type?: string;
+					id?: { name?: string } | null;
+					declarations?: Array<{ id?: unknown }>;
+				};
+				if (decl.id?.name) names.add(decl.id.name);
+				if (Array.isArray(decl.declarations)) {
+					for (const d of decl.declarations) collectPatternIdentifiers(d.id, names);
 				}
 			}
+			for (const spec of node.specifiers) {
+				const exported =
+					spec.exported.type === "Identifier"
+						? spec.exported.name
+						: spec.exported.type === "StringLiteral"
+							? spec.exported.value
+							: "";
+				if (!exported) continue;
+				if (exported === "default") hasDefault = true;
+				else names.add(exported);
+			}
 		}
-		return false;
+		return { hasDefault, hasStarReexport, names };
 	} catch {
 		return null;
 	}
@@ -140,15 +218,29 @@ export function findImportProblems(
 			problems.push(`${file.path}: "${name}" is imported but not listed in package.json dependencies.`);
 		}
 	}
-		if (filesByPath && filesByPath.size > 0) {
-		for (const specifier of defaultImportedSpecifiers(file)) {
-			const resolved = resolveLocalModulePath(file.path, specifier, knownPaths);
+	if (filesByPath && filesByPath.size > 0) {
+		const exportCache = new Map<string, ModuleExportsSummary | null>();
+		const getExports = (resolved: string) => {
+			if (!exportCache.has(resolved)) {
+				const targetContent = filesByPath.get(resolved);
+				exportCache.set(resolved, targetContent === undefined ? null : moduleExportsSummary(resolved, targetContent));
+			}
+			return exportCache.get(resolved) ?? null;
+		};
+		for (const binding of collectLocalValueImports(file)) {
+			const resolved = resolveLocalModulePath(file.path, binding.specifier, knownPaths);
 			if (!resolved || !isSourceFilePath(resolved) || resolved.endsWith(".d.ts")) continue;
-			const targetContent = filesByPath.get(resolved);
-			if (targetContent === undefined) continue;
-			if (moduleHasDefaultExport(resolved, targetContent) === false) {
+			const summary = getExports(resolved);
+			if (!summary) continue;
+			if (binding.kind === "default") {
+				if (!summary.hasDefault) {
+					problems.push(
+						`${file.path}: imports default export from "${binding.specifier}" (${resolved}), but ${resolved} has no default export. Switch to a named import or add export default in ${resolved}.`,
+					);
+				}
+			} else if (!summary.hasStarReexport && !summary.names.has(binding.importedName)) {
 				problems.push(
-					`${file.path}: imports default export from "${specifier}" (${resolved}), but ${resolved} has no default export. Switch to a named import or add export default in ${resolved}.`,
+					`${file.path}: imports "${binding.importedName}" from "${binding.specifier}" (${resolved}), which does not export "${binding.importedName}". Fix the import in ${file.path} or export "${binding.importedName}" from ${resolved}.`,
 				);
 			}
 		}
@@ -707,4 +799,137 @@ function findServerSqlColumnProblems(
 		}
 	}
 	return errors;
+}
+
+// Extracts compact exported TypeScript types, interfaces, hooks, and component signatures from already-written
+// files so downstream waves match exact field names, hook return shapes, and JSX prop contracts.
+export function formatTypeScriptContractSummary(
+	files: { path: string; content: string }[],
+	maxTotalChars = 6500,
+): string {
+	const sections: string[] = [];
+	let totalChars = 0;
+
+	for (const file of files) {
+		const plugins = syntaxPluginsFor(file.path);
+		if (!plugins || totalChars >= maxTotalChars) continue;
+		let ast: ReturnType<typeof parse>;
+		try {
+			ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
+		} catch {
+			continue;
+		}
+		const lines: string[] = [];
+		const sliceNode = (start: number | null | undefined, end: number | null | undefined, cap = 420) => {
+			if (typeof start !== "number" || typeof end !== "number" || end <= start) return "";
+			const collapsed = file.content.slice(start, end).replace(/\s+/g, " ").trim();
+			return collapsed.length > cap ? `${collapsed.slice(0, cap - 1)}…` : collapsed;
+		};
+
+		for (const node of ast.program.body) {
+			if (node.type === "ExportNamedDeclaration") {
+				const decl = node.declaration as
+					| {
+							type?: string;
+							id?: { name?: string } | null;
+							body?: { start?: number | null };
+							declarations?: Array<{ id?: { name?: string; start?: number | null; end?: number | null; typeAnnotation?: { start?: number | null; end?: number | null } } }>;
+							start?: number | null;
+							end?: number | null;
+					  }
+					| null
+					| undefined;
+				if (!decl) {
+					const text = sliceNode(node.start, node.end, 200);
+					if (text) lines.push(text);
+					continue;
+				}
+				if (decl.type === "TSInterfaceDeclaration" || decl.type === "TSTypeAliasDeclaration" || decl.type === "TSEnumDeclaration") {
+					const text = sliceNode(node.start, node.end, 520);
+					if (text) lines.push(text);
+					continue;
+				}
+				if (decl.type === "FunctionDeclaration") {
+					const headEnd = decl.body?.start ?? node.end;
+					const sig = sliceNode(node.start, headEnd, 280);
+					if (sig) lines.push(sig);
+					continue;
+				}
+				if (decl.type === "VariableDeclaration" && Array.isArray(decl.declarations)) {
+					const parts: string[] = [];
+					for (const d of decl.declarations) {
+						const name = d.id?.name;
+						if (!name) continue;
+						const ta = d.id?.typeAnnotation ? sliceNode(d.id.typeAnnotation.start, d.id.typeAnnotation.end, 160) : "";
+						parts.push(`${name}${ta}`);
+					}
+					if (parts.length) lines.push(`export const ${parts.join(", ")}`);
+				}
+			} else if (node.type === "ExportDefaultDeclaration") {
+				const decl = node.declaration as { type?: string; id?: { name?: string }; body?: { start?: number | null } };
+				if (decl.type === "FunctionDeclaration") {
+					const headEnd = decl.body?.start ?? node.end;
+					const sig = sliceNode(node.start, headEnd, 260);
+					if (sig) lines.push(sig);
+				} else {
+					lines.push(`export default ${decl.id?.name ?? decl.type ?? "expression"}`);
+				}
+			} else if (node.type === "ExportAllDeclaration") {
+				const text = sliceNode(node.start, node.end, 140);
+				if (text) lines.push(text);
+			}
+		}
+
+		if (lines.length === 0) continue;
+		const body = lines.join("\n").slice(0, 1100);
+		const block = `### ${file.path}\n${body}`;
+		if (totalChars + block.length > maxTotalChars && sections.length > 0) break;
+		sections.push(block);
+		totalChars += block.length + 2;
+	}
+
+	return sections.join("\n\n");
+}
+
+const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:Sidebar|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer)\.(?:tsx|jsx)$/i;
+const SHELL_ROOT_PATH_RE = /^(?:src\/(?:App|Home)\.tsx|src\/components\/.*AppShell\.tsx)$/;
+const PAGE_VIEW_PATH_RE = /^src\/(?:pages|views)\/.*\.(?:tsx|jsx)$/;
+
+// Flags pages rendered inside an existing AppShell/App that also import their own Sidebar/Header/Footer,
+// preventing nested double-sidebar / triple-header layouts.
+export function findNestedShellProblems(
+	files: { path: string; content: string }[],
+	knownPaths: ReadonlySet<string>,
+): string[] {
+	const filesByPath = new Map(files.map((f) => [f.path, f.content]));
+	const resolvedImportsOf = (path: string): string[] => {
+		const content = filesByPath.get(path);
+		if (!content) return [];
+		const out: string[] = [];
+		for (const { specifier, typeOnly } of importSpecifiersOf(content)) {
+			if (typeOnly) continue;
+			const target = resolveLocalModulePath(path, specifier, knownPaths);
+			if (target) out.push(target);
+		}
+		return out;
+	};
+
+	const rootHasShellChrome = Array.from(filesByPath.keys()).some(
+		(path) =>
+			SHELL_ROOT_PATH_RE.test(path) &&
+			resolvedImportsOf(path).some((dep) => SHELL_CHROME_PATH_RE.test(dep) || /AppShell\.tsx$/i.test(dep)),
+	);
+	if (!rootHasShellChrome) return [];
+
+	const problems: string[] = [];
+	for (const path of filesByPath.keys()) {
+		if (!PAGE_VIEW_PATH_RE.test(path)) continue;
+		const chromeDeps = resolvedImportsOf(path).filter((dep) => SHELL_CHROME_PATH_RE.test(dep));
+		if (chromeDeps.length > 0) {
+			problems.push(
+				`${path}: renders duplicate navigation chrome (${chromeDeps.join(", ")}) even though the parent shell already renders the sidebar/header/footer chrome. Remove Sidebar, Header, HeaderBar, Footer, and any empty IssueDetailPanel wrapper from ${path} so it renders ONLY the inner main content.`,
+			);
+		}
+	}
+	return problems;
 }
