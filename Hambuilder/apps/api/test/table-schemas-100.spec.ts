@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	findBackendIntegrationProblems,
 	findCssAnimationProblems,
+	findMissingReactNamespaceProblems,
 	findNestedShellProblems,
 	findSqlMigrationProblems,
 	formatMigrationSchemasSummary,
@@ -1028,5 +1029,45 @@ export async function resolveScope(c: any) {
 			},
 		];
 		expect(findCssAnimationProblems(validAnimFiles)).toEqual([]);
+
+		// Missing React value import (`import type * as React` used with React.forwardRef) must be caught cleanly.
+		const reactTypeOnlyFiles = [
+			{
+				path: "src/components/ui/Surface.tsx",
+				content: `
+import type * as React from "react";
+export const Surface = React.forwardRef<HTMLDivElement, { children: React.ReactNode }>((props, ref) => (
+  <div ref={ref}>{props.children}</div>
+));
+`,
+			},
+			{
+				path: "src/components/ui/Ok.tsx",
+				content: `
+import * as React from "react";
+import type { ReactNode } from "react";
+export const Ok = React.forwardRef<HTMLDivElement, { children: ReactNode }>((props, ref) => <div ref={ref}>{props.children}</div>);
+`,
+			},
+		];
+		const reactErrs = findMissingReactNamespaceProblems(reactTypeOnlyFiles);
+		expect(reactErrs).toHaveLength(1);
+		expect(reactErrs[0]).toContain("src/components/ui/Surface.tsx");
+		expect(reactErrs[0]).toContain("ReferenceError: React is not defined");
+
+		// AuthGate passing json: / reading .fieldErrors.email when api.ts lacks them AND unbacked /api/commands must fail integration checks.
+		const authAndPreviewMismatchFiles = [
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{ path: "src/server/routes.ts", content: 'export function registerAppRoutes(app: any) { app.get("/api/commands", () => {}); app.get("/api/view_preferences", () => {}); }' },
+			{ path: "migrations/0003_core.sql", content: "CREATE TABLE view_preferences (id TEXT PRIMARY KEY NOT NULL, mode TEXT NOT NULL);" },
+			{ path: "src/lib/api.ts", content: 'export async function call<T>(path: string, init?: { method?: string; body?: string }) { return {} as T; }' },
+			{ path: "src/auth/AuthGate.tsx", content: 'import { call } from "../lib/api"; async function submit() { try { await call("/api/auth/signup", { method: "POST", json: { email: "a@b.com" } }); } catch (e: any) { return e.fieldErrors.email; } }' },
+			{ path: "src/Home.tsx", content: 'import { call } from "./lib/api"; call("/api/commands"); call("/api/preferences");' },
+		];
+		const mismatchErrs = findBackendIntegrationProblems(authAndPreviewMismatchFiles);
+		expect(mismatchErrs.some((e) => e.includes('passes "json:" to call()'))).toBe(true);
+		expect(mismatchErrs.some((e) => e.includes('reads ".fieldErrors.<field>" directly'))).toBe(true);
+		expect(mismatchErrs.some((e) => e.includes('calls "/api/commands"'))).toBe(true);
+		expect(mismatchErrs.some((e) => e.includes('"/api/preferences"'))).toBe(false);
 	});
 });

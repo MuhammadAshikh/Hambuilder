@@ -52,6 +52,7 @@ import {
 	findCssAnimationProblems,
 	findImportProblems,
 	findMissingJsxPropProblems,
+	findMissingReactNamespaceProblems,
 	findNestedShellProblems,
 	findSqlMigrationProblems,
 	findSyntaxErrors,
@@ -1862,6 +1863,7 @@ async function finalizeAndCommit(
 		const nestedShellErrors = [
 			...findNestedShellProblems(projectFiles, knownPaths),
 			...findMissingJsxPropProblems(projectFiles, knownPaths),
+			...findMissingReactNamespaceProblems(projectFiles),
 			...findCssAnimationProblems(projectFiles),
 		];
 		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, nestedShellErrors, projectFiles };

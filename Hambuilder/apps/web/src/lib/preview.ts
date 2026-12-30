@@ -124,16 +124,36 @@ export function languageForPath(
 	return "markdown";
 }
 
-// Maps a generated route name to a table, accepting the singular or plural form
-// (for example /api/product for a products table).
+// Maps a generated route name to a table, accepting singular/plural, hyphenated-to-snake_case,
+// and unambiguous compound suffix/prefix matches (for example /api/preferences -> view_preferences).
 export function resolvePreviewTableName(resource: string, tableNames: string[]): string | null {
-	const lower = resource.toLowerCase();
-	const singular = lower.endsWith("ies") ? `${resource.slice(0, -3)}y` : lower.endsWith("s") ? resource.slice(0, -1) : null;
-	const plural = lower.endsWith("y") ? `${resource.slice(0, -1)}ies` : `${resource}s`;
-	const candidates = [resource, singular, plural].filter((name): name is string => Boolean(name));
+	const raw = resource.trim();
+	if (!raw) return null;
+	const normalized = raw.replace(/-/g, "_");
+	const bases = normalized === raw ? [raw] : [raw, normalized];
+	const candidates: string[] = [];
+	for (const base of bases) {
+		const lower = base.toLowerCase();
+		const singular = lower.endsWith("ies") ? `${base.slice(0, -3)}y` : lower.endsWith("s") ? base.slice(0, -1) : null;
+		const plural = lower.endsWith("y") ? `${base.slice(0, -1)}ies` : `${base}s`;
+		candidates.push(base);
+		if (singular) candidates.push(singular);
+		candidates.push(plural);
+	}
 	for (const candidate of candidates) {
 		const match = tableNames.find((name) => name.toLowerCase() === candidate.toLowerCase());
 		if (match) return match;
+	}
+	// Unique underscore compound fallback (skip internal auth/storage tables).
+	const appTables = tableNames.filter(
+		(name) => !["users", "sessions", "files", "app_meta"].includes(name.toLowerCase()),
+	);
+	for (const candidate of candidates) {
+		const needle = candidate.toLowerCase();
+		const suffixMatches = appTables.filter((name) => name.toLowerCase().endsWith(`_${needle}`));
+		if (suffixMatches.length === 1) return suffixMatches[0];
+		const prefixMatches = appTables.filter((name) => name.toLowerCase().startsWith(`${needle}_`));
+		if (prefixMatches.length === 1) return prefixMatches[0];
 	}
 	return null;
 }

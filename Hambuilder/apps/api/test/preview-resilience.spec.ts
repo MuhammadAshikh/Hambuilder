@@ -60,6 +60,9 @@ describe("preview bundling and runtime resilience", () => {
 		expect(resolvePreviewTableName("messages", ["messages", "users"])).toBe("messages");
 		expect(resolvePreviewTableName("message", ["messages"])).toBe("messages");
 		expect(resolvePreviewTableName("categories", ["category"])).toBe("category");
+		expect(resolvePreviewTableName("preferences", ["view_preferences", "issues"])).toBe("view_preferences");
+		expect(resolvePreviewTableName("api-keys", ["api_keys", "payments"])).toBe("api_keys");
+		expect(resolvePreviewTableName("inbox", ["inbox_items", "issues"])).toBe("inbox_items");
 		expect(resolvePreviewTableName("missing", ["messages"])).toBeNull();
 	});
 

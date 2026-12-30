@@ -393,29 +393,47 @@ export type User = { id: string; email: string; name: string };
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly fieldErrors: Record<string, string>;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, fieldErrors?: Record<string, string>) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.fieldErrors = fieldErrors ?? {};
   }
 }
 
-export async function call<T>(path: string, init?: { method?: string; body?: string | FormData }): Promise<T> {
-  const headers = typeof init?.body === "string" ? { "content-type": "application/json" } : undefined;
+export async function call<T>(path: string, init?: { method?: string; body?: string | FormData; json?: unknown }): Promise<T> {
+  const resolvedBody =
+    init?.body !== undefined
+      ? init.body
+      : init?.json !== undefined
+        ? JSON.stringify(init.json)
+        : undefined;
+  const headers = typeof resolvedBody === "string" ? { "content-type": "application/json" } : undefined;
   const response = await fetch(path, {
     method: init?.method,
-    body: init?.body,
+    body: resolvedBody,
     headers,
     credentials: "same-origin",
   });
   const data: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
+    const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
     const message =
-      data && typeof data === "object" && "error" in data && typeof data.error === "string"
-        ? data.error
+      obj && "error" in obj && typeof obj.error === "string"
+        ? obj.error
         : "Something went wrong. Try again.";
-    throw new ApiError(response.status, message);
+    const rawFields = obj && "fieldErrors" in obj && obj.fieldErrors && typeof obj.fieldErrors === "object"
+      ? (obj.fieldErrors as Record<string, unknown>)
+      : null;
+    const fieldErrors: Record<string, string> = {};
+    if (rawFields) {
+      for (const [k, v] of Object.entries(rawFields)) {
+        if (typeof v === "string") fieldErrors[k] = v;
+      }
+    }
+    throw new ApiError(response.status, message, fieldErrors);
   }
   return data as T;
 }

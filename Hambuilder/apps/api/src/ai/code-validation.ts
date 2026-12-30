@@ -652,6 +652,58 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 	// because protected src/server/auth.ts only inserts into users/sessions on signup.
 	errors.push(...findUnprovisionedMembershipProblems(files));
 
+	// 4c. Ensure AuthGate / API client preserve signup/login contract safely without reading properties of undefined.
+	const authGateFile = byPath.get("src/auth/AuthGate.tsx");
+	const apiClientFile = byPath.get("src/lib/api.ts");
+	if (authGateFile && apiClientFile) {
+		const passesJsonProp = /\b(?:call|apiCall)\s*(?:<[^>()\n]*>)?\([^)]*\bjson\s*:/s.test(authGateFile);
+		const apiSupportsJson = /\binit\?\.\s*json\b|\bjson\s*\?:/s.test(apiClientFile);
+		if (passesJsonProp && !apiSupportsJson) {
+			errors.push(
+				`src/auth/AuthGate.tsx: passes "json:" to call() from src/lib/api.ts, which only reads "body:". Pass "body: JSON.stringify(...)" or add "json" support to call() in src/lib/api.ts.`,
+			);
+		}
+		const apiHasFieldErrors = /\bfieldErrors\b/.test(apiClientFile);
+		if (!apiHasFieldErrors) {
+			for (const f of files) {
+				if (isSourceFilePath(f.path) && /\bfieldErrors\s*\.\s*[A-Za-z_]/i.test(f.content)) {
+					errors.push(
+						`${f.path}: reads ".fieldErrors.<field>" directly, but src/lib/api.ts ApiError does not define fieldErrors. Default "readonly fieldErrors: Record<string, string> = {}" on ApiError or use optional chaining "?.fieldErrors?.".`,
+					);
+				}
+			}
+		}
+		if (
+			/\.(?:email|name|id)\b/.test(authGateFile) &&
+			/call\s*(?:<[^>()\n]*>)?\(\s*(?:signingUp|[^,\n]*signup)/.test(authGateFile) &&
+			!/\b(?:props\.onSignedIn\(|setUser\()/.test(authGateFile)
+		) {
+			errors.push(`src/auth/AuthGate.tsx: must invoke onSignedIn/setUser with the parsed user from /api/auth/signup and /api/auth/login.`);
+		}
+	}
+
+	const canResolvePreviewTable = (seg: string): boolean => {
+		const raw = seg.trim();
+		if (!raw) return false;
+		const norm = raw.replace(/-/g, "_");
+		const bases = norm === raw ? [raw] : [raw, norm];
+		const cands: string[] = [];
+		for (const base of bases) {
+			const lower = base.toLowerCase();
+			cands.push(lower);
+			if (lower.endsWith("ies")) cands.push(`${lower.slice(0, -3)}y`);
+			else if (lower.endsWith("s")) cands.push(lower.slice(0, -1));
+			cands.push(lower.endsWith("y") ? `${lower.slice(0, -1)}ies` : `${lower}s`);
+		}
+		if (cands.some((c) => tableNames.has(c))) return true;
+		const tables = [...tableNames];
+		for (const c of cands) {
+			if (tables.filter((t) => t.endsWith(`_${c}`)).length === 1) return true;
+			if (tables.filter((t) => t.startsWith(`${c}_`)).length === 1) return true;
+		}
+		return false;
+	};
+
 	// 5. If explicit backend routes are declared, verify static frontend /api/... calls target an existing route or table.
 	if (declaredRoutes.length > 0 || mountedPrefixes.length > 0) {
 		for (const file of files) {
@@ -668,10 +720,19 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 				const rawPath = match[1].replace(/\/+$/, "") || "/";
 				if (BUILTIN_API_EXACT.has(rawPath) || rawPath === "/api/files" || rawPath.startsWith("/api/files/")) continue;
 				if (rawPath.startsWith("/api/realtime/")) continue;
-				if (declaredRoutes.some((pattern) => routePatternMatches(pattern, rawPath))) continue;
+				const parts = rawPath.slice("/api/".length).split("/").filter(Boolean);
+				const seg = parts[0]?.toLowerCase() ?? "";
+				if (declaredRoutes.some((pattern) => routePatternMatches(pattern, rawPath))) {
+					// When schema tables exist, non-nested single-resource GET/POST paths that do not map to any table break in live preview.
+					if (tableNames.size > 0 && parts.length === 1 && seg && !canResolvePreviewTable(seg)) {
+						errors.push(
+							`${file.path}: calls "${rawPath}" which has no matching SQLite table for live preview (available tables: ${[...tableNames].slice(0, 15).join(", ")}). Name the endpoint after the exact table (/api/<table_name>) so preview and production match.`,
+						);
+					}
+					continue;
+				}
 				if (mountedPrefixes.some((prefix) => rawPath === prefix || rawPath.startsWith(`${prefix}/`))) continue;
-				const seg = rawPath.slice("/api/".length).split("/")[0]?.toLowerCase() ?? "";
-				if (seg && tableNames.has(seg)) continue;
+				if (seg && canResolvePreviewTable(seg)) continue;
 				errors.push(
 					`${file.path}: calls "${rawPath}" which does not match any backend route declared in src/worker.ts or src/server/*.ts. Align the endpoint path or add the route in src/server/routes.ts.${availableRoutesHint}`,
 				);
@@ -1472,6 +1533,79 @@ export function findMissingJsxPropProblems(
 				);
 			}
 		});
+	}
+	return problems;
+}
+
+// Detects runtime `React.*` / `<React.*>` references in TSX/JSX files that only have `import type` or no React value import.
+export function findMissingReactNamespaceProblems(files: { path: string; content: string }[]): string[] {
+	const problems: string[] = [];
+	for (const file of files) {
+		const plugins = syntaxPluginsFor(file.path);
+		if (!plugins || (!file.path.endsWith(".tsx") && !file.path.endsWith(".jsx"))) continue;
+		if (!/\bReact\b/.test(file.content)) continue;
+
+		let ast: ReturnType<typeof parse>;
+		try {
+			ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
+		} catch {
+			continue;
+		}
+
+		let hasValueReactImport = false;
+		for (const node of ast.program.body) {
+			if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+			for (const spec of node.specifiers) {
+				if (
+					(spec.type === "ImportDefaultSpecifier" || spec.type === "ImportNamespaceSpecifier") &&
+					spec.local.name === "React"
+				) {
+					hasValueReactImport = true;
+				} else if (spec.type === "ImportSpecifier" && spec.importKind !== "type" && spec.local.name === "React") {
+					hasValueReactImport = true;
+				}
+			}
+		}
+		if (hasValueReactImport) continue;
+
+		let usesReactRuntime = false;
+		const visit = (node: unknown) => {
+			if (usesReactRuntime || !node || typeof node !== "object") return;
+			if (Array.isArray(node)) {
+				for (const item of node) visit(item);
+				return;
+			}
+			const n = node as Record<string, unknown>;
+			const t = n.type;
+			if (typeof t === "string" && (t.startsWith("TS") || t === "ImportDeclaration")) return;
+			if (
+				t === "MemberExpression" &&
+				(n.object as { type?: string; name?: string } | undefined)?.type === "Identifier" &&
+				(n.object as { name?: string }).name === "React"
+			) {
+				usesReactRuntime = true;
+				return;
+			}
+			if (
+				t === "JSXMemberExpression" &&
+				(n.object as { type?: string; name?: string } | undefined)?.type === "JSXIdentifier" &&
+				(n.object as { name?: string }).name === "React"
+			) {
+				usesReactRuntime = true;
+				return;
+			}
+			for (const [k, v] of Object.entries(n)) {
+				if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+				if (v && typeof v === "object") visit(v);
+			}
+		};
+		visit(ast.program.body);
+
+		if (usesReactRuntime) {
+			problems.push(
+				`${file.path}: references "React.*" at runtime without a value React import (or uses "import type * as React"). Change to value 'import * as React from "react";' or import named helpers directly so preview never throws "ReferenceError: React is not defined".`,
+			);
+		}
 	}
 	return problems;
 }

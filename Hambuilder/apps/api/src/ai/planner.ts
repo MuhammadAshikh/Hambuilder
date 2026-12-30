@@ -3823,7 +3823,7 @@ async function planFileGroupOnce(
 		group.layer === "entry"
 			? ctx.mode === "frontend"
 				? "ENTRY GROUP REQUIREMENT: Plan \"src/App.tsx\" (default export) so it directly renders the primary shell/workspace, active view switcher, detail/inbox/projects panels, and global overlays/providers using the prior planned files, plus \"index.html\" if font links or title are needed."
-				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/views, detail/inbox panels, modals with backdrop/Esc dismiss, and shared store cleanly without duplicating page headers), AND plan action:'edit' for \"src/auth/AuthGate.tsx\" whenever dark mode or custom brand theme is requested so login/signup matches the app design tokens."
+				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/views, detail/inbox panels, modals with backdrop/Esc dismiss, and shared store cleanly without duplicating page headers), AND ALWAYS include action:'edit' for \"src/auth/AuthGate.tsx\" when dark mode or custom brand theme is requested so SignInScreen matches designTokens (dark #0F1012/#16171B or Stripe #0A2540/#635BFF) while preserving /api/auth/* calls and defensive `data?.user ?? data` parsing."
 			: "",
 		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
