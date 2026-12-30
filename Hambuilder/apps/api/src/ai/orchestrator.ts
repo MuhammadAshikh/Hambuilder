@@ -111,6 +111,7 @@ import {
 	enforceAuthContracts,
 	FULLSTACK_AUTH_CONTRACTS,
 	FULLSTACK_PROTECTED_PATHS,
+	hasFrontendOnlyOptOut,
 	selectStackForPrompt,
 	STARTER_TEMPLATES,
 	templateShellPaths,
@@ -144,8 +145,21 @@ function mergeRequirementsIntoStack(
 	base: StackSelection,
 	req: RequirementsRecord,
 	requestedTemplate: StarterTemplateId | "auto",
+	prompt?: string,
 ): StackSelection {
 	if (requestedTemplate !== "auto") return base;
+	if (prompt && hasFrontendOnlyOptOut(prompt)) {
+		return {
+			...base,
+			templateId: "react-vite-tailwind",
+			frontend: true,
+			backend: false,
+			database: "none",
+			auth: false,
+			storage: "none",
+			optionalServices: [],
+		};
+	}
 	const needsAuth = base.auth || req.authRequired;
 	const needsDb = base.database !== "none" || req.dataEntities.length > 0 || needsAuth;
 	const needsStorage = base.storage === "r2" || req.storageRequired;
@@ -887,7 +901,7 @@ async function executeGenerationRun(
 			emitActivity({ kind: "checkpoint", message: "Reused saved requirements checkpoint" });
 		}
 
-		stack = mergeRequirementsIntoStack(stack, requirements, request.requestedTemplate);
+		stack = mergeRequirementsIntoStack(stack, requirements, request.requestedTemplate, request.prompt);
 		const template = STARTER_TEMPLATES[stack.templateId];
 		const effectiveSwitchingTemplate =
 			run.baseVersionId !== null && templateShellPaths(stack.templateId).some((path) => !basePaths.includes(path));
@@ -1066,12 +1080,28 @@ async function executeGenerationRun(
 				pendingFileGroups.push({ idx, group });
 			}
 
+			const layerRank: Record<string, number> = { shared: 0, ui: 1, pages: 2, entry: 3 };
+			pendingFileGroups.sort(
+				(a, b) => (layerRank[a.group.layer] ?? 2) - (layerRank[b.group.layer] ?? 2) || a.idx - b.idx,
+			);
 			const FILE_PLAN_WAVE_CONCURRENCY = 3;
-			for (let wStart = 0; wStart < pendingFileGroups.length; wStart += FILE_PLAN_WAVE_CONCURRENCY) {
-				const wave = pendingFileGroups.slice(wStart, wStart + FILE_PLAN_WAVE_CONCURRENCY);
+			for (let wStart = 0; wStart < pendingFileGroups.length; ) {
+				const firstLayer = pendingFileGroups[wStart].group.layer;
+				const wave: typeof pendingFileGroups = [];
+				while (wStart < pendingFileGroups.length && wave.length < FILE_PLAN_WAVE_CONCURRENCY) {
+					const next = pendingFileGroups[wStart];
+					// Plan entry groups after shared/ui/pages waves so entry imports exact component/page paths instead of duplicating or guessing.
+					if (wave.length > 0 && (next.group.layer === "entry" || firstLayer === "entry")) break;
+					wave.push(next);
+					wStart++;
+				}
+				const priorFiles = [
+					...backendFiles,
+					...architecture.moduleGroups.flatMap((_, idx) => groupFilesByIndex.get(idx) ?? []),
+				].map((f) => ({ path: f.path, interface: f.interface, purpose: f.purpose }));
 				const plannedCountSoFar =
 					backendFiles.length + Array.from(groupFilesByIndex.values()).reduce((sum, list) => sum + list.length, 0);
-				const remainingGroupsInStage = pendingFileGroups.length - wStart;
+				const remainingGroupsInStage = pendingFileGroups.length - (wStart - wave.length);
 				activePhaseKey = wave.length === 1 ? `files_${wave[0].group.groupKey}` : "files";
 				await emitStage("planning_files", {
 					currentItem: wave.map((w) => w.group.groupKey).join(", "),
@@ -1104,6 +1134,7 @@ async function executeGenerationRun(
 							{
 								remainingFiles: Math.max(1, MAX_FILES_PER_BUILD - plannedCountSoFar),
 								remainingGroups: Math.max(1, remainingGroupsInStage),
+								priorFiles,
 							},
 						);
 						await savePhaseCheckpoint(db, bucket, {

@@ -2266,4 +2266,74 @@ describe("phased planner", () => {
 		expect(attempts).toBe(2);
 		expect(plan.dataModel.map((t) => t.table)).toEqual(["user_profiles", "conversations"]);
 	});
+
+	it("clears accidental dataModel/apiContracts/authRequired in frontend mode and passes priorFiles into file groups", async () => {
+		const reqs: RequirementsRecord = {
+			appTitle: "Linear UI Clone",
+			summary: "Frontend issue tracker",
+			mustPreserveRequirements: ["No backend or auth"],
+			features: ["Inbox", "Issues"],
+			constraints: ["Frontend-only"],
+			userRoles: [],
+			dataEntities: ["Issue"],
+			authRequired: true,
+			storageRequired: false,
+			visualRequirements: ["Dark #0F1012"],
+		};
+		const archPlan: ArchitecturePlan = {
+			summary: "Frontend architecture",
+			designTokens: "Dark monochrome #08090A / #0F1012 / #5E6AD2",
+			dataModel: [{ table: "issues", columns: ["id TEXT PRIMARY KEY"], relations: [] }],
+			apiContracts: [{ method: "GET", path: "/api/issues", authRequired: true, summary: "list", requestShape: "", responseShape: "[]" }],
+			authAndSecurity: { authRequired: true, rules: [], secretNames: [] },
+			sharedTypes: [{ path: "src/types/linear.ts", exports: ["Issue"], description: "Issue types" }],
+			moduleGroups: [
+				{ groupKey: "entry", layer: "entry", description: "Mount AppShell", targetPaths: ["src/App.tsx"] },
+			],
+		};
+
+		const validated = validateArchitecturePlanConsistency(archPlan, reqs, "frontend");
+		expect(validated.dataModel).toEqual([]);
+		expect(validated.apiContracts).toEqual([]);
+		expect(validated.authAndSecurity.authRequired).toBe(false);
+
+		let capturedUser = "";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				capturedUser = body.messages[0]?.content ?? "";
+				return modelJson({
+					files: [
+						{
+							path: "src/App.tsx",
+							action: "edit",
+							purpose: "Render AppShell",
+							interface: "default App()",
+							imports: ["./components/shell/AppShell"],
+						},
+					],
+				});
+			}),
+		);
+
+		const files = await planFileGroupAdaptive(
+			API_KEY,
+			makeCtx({ mode: "frontend", templateId: "react-vite-tailwind", templateName: "React + Vite + Tailwind CSS", prompt: "Frontend-only Linear UI" }),
+			reqs,
+			validated,
+			[],
+			validated.moduleGroups[0],
+			undefined,
+			0,
+			undefined,
+			{
+				remainingFiles: 20,
+				remainingGroups: 1,
+				priorFiles: [{ path: "src/components/shell/AppShell.tsx", interface: "export function AppShell()", purpose: "3-zone Linear shell" }],
+			},
+		);
+		expect(capturedUser).toContain("src/components/shell/AppShell.tsx");
+		expect(files.map((f) => f.path)).toEqual(["src/App.tsx"]);
+	});
 });

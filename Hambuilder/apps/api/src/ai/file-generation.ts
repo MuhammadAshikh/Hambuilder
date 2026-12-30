@@ -678,7 +678,82 @@ export async function findUnrenderedComponents(
 		.map((item) => item.path);
 }
 
-// Adds the components nothing renders to the entry screen, so every generated screen is visible.
+// Narrows unrendered components down to top-level disconnected roots (components not already imported
+// by another unrendered component), so wiring into App.tsx/Home.tsx stays compact and avoids output truncation.
+export async function findUnrenderedRootComponents(
+	input: GenerationInput,
+	plan: AppPlan,
+	files: { path: string; content: string }[],
+	knownPaths: Set<string>,
+): Promise<string[]> {
+	const unrendered = await findUnrenderedComponents(input, plan, files, knownPaths);
+	if (unrendered.length <= 1) return unrendered;
+
+	const contents = new Map<string, string | null>(files.map((file) => [file.path, file.content]));
+	const loadContent = async (path: string) => {
+		if (!contents.has(path)) contents.set(path, await input.readExisting(path));
+		return contents.get(path) ?? null;
+	};
+	const unrenderedSet = new Set(unrendered);
+	const adj = new Map<string, string[]>();
+	const importedByUnrendered = new Set<string>();
+
+	for (const path of unrendered) {
+		const text = await loadContent(path);
+		const deps: string[] = [];
+		if (text) {
+			for (const { specifier } of importSpecifiersOf(text)) {
+				const target = resolveProjectImport(path, specifier, knownPaths);
+				if (target && target !== path && unrenderedSet.has(target)) {
+					importedByUnrendered.add(target);
+					deps.push(target);
+				}
+			}
+		}
+		adj.set(path, deps);
+	}
+
+	const rankRoot = (path: string): number => {
+		if (/(?:^|\/)(?:AppShell|WorkspacePage|Workspace|Home|MainLayout|AppLayout)\b/i.test(path)) return 0;
+		if (/^src\/(?:pages|app|views)\//.test(path)) return 1;
+		if (/^src\/components\/(?:shell|layout)\//.test(path)) return 2;
+		return 3;
+	};
+
+	const roots = unrendered
+		.filter((path) => !importedByUnrendered.has(path))
+		.sort((a, b) => rankRoot(a) - rankRoot(b) || a.localeCompare(b));
+
+	const covered = new Set<string>();
+	const markReachable = (start: string) => {
+		const q = [start];
+		while (q.length > 0) {
+			const cur = q.shift() as string;
+			if (covered.has(cur)) continue;
+			covered.add(cur);
+			for (const nxt of adj.get(cur) ?? []) {
+				if (!covered.has(nxt)) q.push(nxt);
+			}
+		}
+	};
+	for (const r of roots) markReachable(r);
+
+	// Break any self-contained cycle in unrendered files by picking the highest-priority node per component.
+	const leftover = unrendered
+		.filter((p) => !covered.has(p))
+		.sort((a, b) => rankRoot(a) - rankRoot(b) || a.split("/").length - b.split("/").length || a.localeCompare(b));
+	for (const candidate of leftover) {
+		if (covered.has(candidate)) continue;
+		roots.push(candidate);
+		markReachable(candidate);
+	}
+
+	return roots;
+}
+
+const MAX_WIRING_ROOTS_PER_PASS = 8;
+
+// Adds top-level unrendered components to the entry screen cleanly without flooding it with leaf imports.
 export async function wireUnrenderedComponents(
 	apiKey: string,
 	input: GenerationInput,
@@ -691,22 +766,33 @@ export async function wireUnrenderedComponents(
 		...input.existingPaths.filter((path) => !deletePaths.includes(path)),
 		...files.map((file) => file.path),
 	]);
-	const unrendered = await findUnrenderedComponents(input, plan, files, knownPaths);
-	if (unrendered.length === 0) return files;
+	const unrenderedRoots = await findUnrenderedRootComponents(input, plan, files, knownPaths);
+	if (unrenderedRoots.length === 0) return files;
 	const entry = input.mode === "frontend" ? "src/App.tsx" : "src/Home.tsx";
 	const current = files.find((file) => file.path === entry)?.content ?? (await input.readExisting(entry));
 	if (current === null) return files;
-	input.onActivity?.({ kind: "repair", path: entry, message: "Rendering new components" });
+	const selectedRoots = unrenderedRoots.slice(0, MAX_WIRING_ROOTS_PER_PASS);
+	input.onActivity?.({ kind: "repair", path: entry, message: `Rendering new root components (${selectedRoots.length})` });
 	const planned = plan.files.find((item) => item.path === entry) ?? { path: entry, action: "edit" as const, purpose: "", interface: "" };
-	const content = await writeFile(
-		apiKey,
-		input,
-		plan,
-		planned,
-		current,
-		signal,
-		`These new components are never rendered. Import each one and render it where it belongs in the feature so the user can see it: ${unrendered.join(", ")}.`,
-	);
+	const wireHint = (targets: string[]) =>
+		`These top-level components are not yet reachable from ${entry}. Import and render ONLY these root components (they already compose their own child views), keeping ${entry} concise and modular: ${targets.join(", ")}.`;
+
+	let content: string;
+	try {
+		content = await writeFile(apiKey, input, plan, planned, current, signal, wireHint(selectedRoots));
+	} catch (error) {
+		if (
+			error instanceof AiGenerationError &&
+			error.reason === "truncated" &&
+			selectedRoots.length > 2 &&
+			!signal.aborted
+		) {
+			const minimalRoots = selectedRoots.slice(0, Math.min(3, selectedRoots.length));
+			content = await writeFile(apiKey, input, plan, planned, current, signal, wireHint(minimalRoots));
+		} else {
+			throw error;
+		}
+	}
 	return [...files.filter((file) => file.path !== entry), { path: entry, content }];
 }
 

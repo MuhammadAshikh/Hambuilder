@@ -45,7 +45,7 @@ import {
 	type RecoveryBudgetCoordinator,
 } from "./structured-output";
 import type { GenerationComplexity } from "./checkpoint-store";
-import { RESERVED_TABLE_NAMES, type StarterTemplateId } from "../templates/registry";
+import { RESERVED_TABLE_NAMES, hasFrontendOnlyOptOut, type StarterTemplateId } from "../templates/registry";
 
 const PLANNER_MODEL = ANTHROPIC_MODEL;
 
@@ -1002,10 +1002,13 @@ export function mergeAndVerifyRequirements(
 	const visualRaw: string[] = [];
 	let authRequired = false;
 	let storageRequired = false;
+	const forceFrontendOnly = hasFrontendOnlyOptOut(prompt);
 
 	for (const { spec, data } of groups) {
-		if (data.authRequired) authRequired = true;
-		if (data.storageRequired) storageRequired = true;
+		if (!forceFrontendOnly) {
+			if (data.authRequired) authRequired = true;
+			if (data.storageRequired) storageRequired = true;
+		}
 		rolesRaw.push(...data.userRoles);
 		entitiesRaw.push(...data.dataEntities);
 		visualRaw.push(...data.visualRequirements);
@@ -1263,6 +1266,9 @@ async function extractRequirementsGroupOnce(
 			: `Analyze ONLY group ${index + 1} of ${totalGroups} (${group.title}). Do NOT duplicate other groups unless explicitly referenced as a cross-group dependency.`,
 		"Capture every functional rule, security control, business rule, backend/data rule, and negative constraint ('never'/'do not').",
 		"Allowed category values ONLY: functional, security, business, backend, ui, constraint.",
+		ctx.mode === "frontend"
+			? "FRONTEND-ONLY MODE: Do NOT invent backend API routes, auth flows, or SQL tables. Set authRequired: false and storageRequired: false, and capture all data/persistence requirements as local client state or optional localStorage."
+			: "",
 		"If screenshots or mockups are attached, capture their layout, color palette, navigation, and components in visualRequirements.",
 		ctx.templateId !== "hono-api"
 			? shouldPrioritizeUiUx(ctx.prompt)
@@ -1883,6 +1889,7 @@ function stripInlinePrimaryKey(colSpec: string): string {
 export function validateArchitecturePlanConsistency(
 	plan: ArchitecturePlan,
 	requirements: RequirementsRecord,
+	mode?: GenerationMode,
 ): ArchitecturePlan {
 	const reservedLower = new Set(RESERVED_TABLE_NAMES.map((t) => t.toLowerCase()));
 	type AccumTable = {
@@ -2068,10 +2075,11 @@ export function validateArchitecturePlanConsistency(
 		...plan,
 		authAndSecurity: {
 			...plan.authAndSecurity,
-			authRequired: plan.authAndSecurity.authRequired || requirements.authRequired,
+			authRequired:
+				mode === "frontend" ? false : plan.authAndSecurity.authRequired || requirements.authRequired,
 		},
-		dataModel: mergedTables.slice(0, 40),
-		apiContracts: [...routeMap.values()].slice(0, 80),
+		dataModel: mode === "frontend" ? [] : mergedTables.slice(0, 40),
+		apiContracts: mode === "frontend" ? [] : [...routeMap.values()].slice(0, 80),
 		moduleGroups: moduleGroups.slice(0, 16),
 	};
 }
@@ -2309,7 +2317,7 @@ async function planArchitectureDomainOnce(
 	index: number,
 	total: number,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
-	priorPlanned?: { tables: string[]; routes: string[] },
+	priorPlanned?: { tables: string[]; routes: string[]; targetPaths?: string[] },
 ): Promise<ArchitectureDomainDetail> {
 	const domainReqSet = new Set(domain.requirementIds);
 	const scopedItems = (requirements.requirementItems ?? []).filter((r) => domainReqSet.has(r.id));
@@ -2318,15 +2326,18 @@ async function planArchitectureDomainOnce(
 		"You are Hambuilder's software architect. Produce detailed dataModel, apiContracts, and moduleGroups ONLY for the requested domain.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Protected files (never touch): ${ctx.protectedPaths.join(", ") || "none"}.`,
+		ctx.mode === "frontend"
+			? "FRONTEND-ONLY MODE: Return dataModel: [] and apiContracts: []. Do NOT design SQL tables, migrations, or /api routes; model local React state and client data modules cleanly."
+			: "",
 		`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so file planning never truncates.`,
 		"Be strictly concise so the full JSON fits comfortably in one response: keep each requestShape/responseShape <= 120 chars using compact TypeScript shapes (no verbose sample payloads), summary <= 80 chars, and moduleGroup description <= 120 chars.",
 		isSplitSubdomain
 			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
 			: "",
-		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Flag unsupported runtime capabilities explicitly instead of inventing fake implementations.",
+		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Never assign overlapping component file paths or duplicate basenames across different domains.",
 		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
 		"Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
-		...generationRules(ctx.mode),
+		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
@@ -2340,10 +2351,12 @@ async function planArchitectureDomainOnce(
 			sharedTypes: blueprint.sharedTypes,
 			integrationRules: blueprint.integrationRules,
 		})}`,
-		priorPlanned && (priorPlanned.tables.length > 0 || priorPlanned.routes.length > 0)
-			? `Already planned in earlier domains (do NOT re-emit unless extending a route/table specifically required here): ${JSON.stringify({
+		priorPlanned &&
+		(priorPlanned.tables.length > 0 || priorPlanned.routes.length > 0 || (priorPlanned.targetPaths?.length ?? 0) > 0)
+			? `Already planned in earlier domains (do NOT re-emit or duplicate these paths under another folder): ${JSON.stringify({
 					tables: priorPlanned.tables.slice(0, 40),
 					routes: priorPlanned.routes.slice(0, 60),
+					targetPaths: (priorPlanned.targetPaths ?? []).slice(0, 60),
 				})}`
 			: "",
 		`Target domain (${index + 1}/${total}): ${JSON.stringify(domain)}`,
@@ -2493,6 +2506,9 @@ async function generateArchitectureBlueprint(
 				? [
 						"You are Hambuilder's software architect. Produce a compact, high-precision architecture plan before detailed file planning.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
+						ctx.mode === "frontend"
+							? "FRONTEND-ONLY MODE: Leave dataModel: [] and apiContracts: [], set authAndSecurity.authRequired: false, and model client state/mock data only."
+							: "",
 						`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
@@ -2504,6 +2520,9 @@ async function generateArchitectureBlueprint(
 				: [
 						"You are Hambuilder's software architect. Create ONLY a compact global architecture blueprint and partition the app into bounded domain groups (3-6 domains, targeting <= 12 requirementIds per domain so downstream architecture planning never truncates). Do NOT emit tables or API contracts yet.",
 						`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
+						ctx.mode === "frontend"
+							? "FRONTEND-ONLY MODE: Set authAndSecurity.authRequired: false and reserve all domains for client state, mock data, shared UI primitives, workspace views, overlays, and src/App.tsx entry."
+							: "",
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
 						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
 						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
@@ -2821,8 +2840,9 @@ export async function planArchitecture(
 		});
 		const initial = await generateArchitectureBlueprint(apiKey, ctx, requirements, options, coordinator);
 		if (initial.fullPlan) {
-			const validated = validateArchitecturePlanConsistency(initial.fullPlan, requirements);
-			const detected = analyzeBackendCapabilities(requirements, validated, ctx.prompt);
+			const validated = validateArchitecturePlanConsistency(initial.fullPlan, requirements, ctx.mode);
+			const detected =
+				ctx.mode === "frontend" ? [] : analyzeBackendCapabilities(requirements, validated, ctx.prompt);
 			return { ...validated, ...(detected.length ? { unsupportedCapabilities: detected } : {}) };
 		}
 		blueprint = initial.blueprint!;
@@ -2888,6 +2908,9 @@ export async function planArchitecture(
 		const priorPlanned = {
 			tables: [...new Set(completedBeforeWave.flatMap((d) => d.dataModel.map((t) => t.table.trim())))],
 			routes: [...new Set(completedBeforeWave.flatMap((d) => d.apiContracts.map((r) => `${r.method} ${r.path}`)))],
+			targetPaths: [
+				...new Set(completedBeforeWave.flatMap((d) => d.moduleGroups.flatMap((m) => m.targetPaths))),
+			],
 		};
 
 		await options.onProgress?.({
@@ -2996,18 +3019,22 @@ export async function planArchitecture(
 			sharedTypes: blueprint.sharedTypes,
 			moduleGroups: collectedDetails.flatMap((d) => d.moduleGroups),
 			integrationRules: blueprint.integrationRules,
-			unsupportedCapabilities: analyzeBackendCapabilities(
-				requirements,
-				{
-					unsupportedCapabilities: [
-						...blueprint.unsupportedCapabilities,
-						...collectedDetails.flatMap((d) => d.unsupportedCapabilities ?? []),
-					],
-				},
-				ctx.prompt,
-			),
+			unsupportedCapabilities:
+				ctx.mode === "frontend"
+					? []
+					: analyzeBackendCapabilities(
+							requirements,
+							{
+								unsupportedCapabilities: [
+									...blueprint.unsupportedCapabilities,
+									...collectedDetails.flatMap((d) => d.unsupportedCapabilities ?? []),
+								],
+							},
+							ctx.prompt,
+						),
 		},
 		requirements,
+		ctx.mode,
 	);
 	ctx.onActivity?.({
 		kind: "validate",
@@ -3658,7 +3685,11 @@ async function planFileGroupOnce(
 	backendFiles: z.infer<typeof detailedPlannedFileSchema>[],
 	group: ModuleGroup,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
-	fileBudget?: { remainingFiles: number; remainingGroups: number },
+	fileBudget?: {
+		remainingFiles: number;
+		remainingGroups: number;
+		priorFiles?: Array<{ path: string; interface?: string; purpose?: string }>;
+	},
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	const remainingFiles = Math.max(1, fileBudget?.remainingFiles ?? MAX_FILES_PER_BUILD - backendFiles.length);
 	const remainingGroups = Math.max(1, fileBudget?.remainingGroups ?? 1);
@@ -3671,10 +3702,17 @@ async function planFileGroupOnce(
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		`Plan cohesive feature modules cleanly (remaining build file budget: ${remainingFiles} of ${MAX_FILES_PER_BUILD} max files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group, combining closely related UI components/helpers into shared feature files when needed). NEVER create a duplicate file or competing version of any path already listed in prior planned files—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
+		group.layer === "entry"
+			? ctx.mode === "frontend"
+				? "ENTRY GROUP REQUIREMENT: Plan \"src/App.tsx\" (default export) so it directly renders the primary shell/workspace and global overlays/providers using the prior planned files, plus \"index.html\" if font links or title are needed."
+				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home) and any missing shell wrapper so all primary screens/panels are reachable cleanly."
+			: "",
 		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
-	].join("\n");
+	]
+		.filter(Boolean)
+		.join("\n");
 
 	const groupReqSet = new Set(group.requirementIds ?? []);
 	const scopedRequirements =
@@ -3725,6 +3763,13 @@ async function planFileGroupOnce(
 			return `- ${f.path}: ${sig.length > 220 ? `${sig.slice(0, 217)}...` : sig}`;
 		})
 		.join("\n");
+	const priorFilesSummary = (fileBudget?.priorFiles ?? [])
+		.slice(0, 50)
+		.map((f) => {
+			const sig = f.interface || f.purpose || "";
+			return `- ${f.path}${sig ? `: ${sig.length > 160 ? `${sig.slice(0, 157)}...` : sig}` : ""}`;
+		})
+		.join("\n");
 	const baseUserParts = [
 		`Module group: ${group.groupKey} (layer: ${group.layer})`,
 		`Group goal: ${group.description}`,
@@ -3740,6 +3785,7 @@ async function planFileGroupOnce(
 			? `Unsupported capabilities (do NOT fake): ${JSON.stringify(architecture.unsupportedCapabilities)}`
 			: "",
 		backendSummary ? `Backend files:\n${backendSummary}` : "",
+		priorFilesSummary ? `Already planned files in earlier groups (REUSE these exact paths—never recreate duplicate components under new filenames):\n${priorFilesSummary}` : "",
 		`Group & cross-cutting security/business requirements:\n${scopedRequirements.join("\n")}`,
 		globalConstraintsList.length ? `Global constraints:\n${globalConstraintsList.join("\n")}` : "",
 	].filter(Boolean);
@@ -3839,7 +3885,11 @@ export async function planFileGroupAdaptive(
 	onSplit?: (fromKey: string, intoKeys: [string, string]) => Promise<void> | void,
 	depth = 0,
 	recoveryCoordinator?: RecoveryBudgetCoordinator,
-	fileBudget?: { remainingFiles: number; remainingGroups: number },
+	fileBudget?: {
+		remainingFiles: number;
+		remainingGroups: number;
+		priorFiles?: Array<{ path: string; interface?: string; purpose?: string }>;
+	},
 ): Promise<z.infer<typeof detailedPlannedFileSchema>[]> {
 	if (group.targetPaths.length > MAX_FILES_PER_PLAN_PHASE && depth < 3) {
 		const pair = splitModuleGroup(group);

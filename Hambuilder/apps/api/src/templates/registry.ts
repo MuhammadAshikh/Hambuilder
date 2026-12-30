@@ -919,33 +919,63 @@ export function templateShellPaths(templateId: StarterTemplateId): string[] {
 	}
 }
 
+export function hasFrontendOnlyOptOut(prompt: string): boolean {
+	const lower = prompt.toLowerCase();
+	if (
+		/\b(frontend[-\s]*only|client[-\s]*side\s+only|ui[-\s]*only|static\s+(?:frontend|site|clone)|pure\s+react|no\s+backend\s+required)\b/.test(
+			lower,
+		)
+	) {
+		return true;
+	}
+	return /\b(?:do\s+not|don'?t|never|skip|without|no)\s+(?:(?:build|create|include|add|need|require|write|make|make\s+any|use)\s+)?(?:any\s+|real\s+)?(?:backend|back[-\s]*end|server[-\s]*side\s+(?:api|code|auth|storage)|server\b|database|api\s+calls?|api\s+routes?|backend\s+api)\b(?!\s+(?:errors?|issues?|latency|downtime|bugs?|delays?|warnings?|failures?|side\s+effects?))/i.test(
+		lower,
+	);
+}
+
 export function selectStackForPrompt(
 	prompt: string,
 	requestedTemplate: StarterTemplateId | "auto" = "auto",
 ): StackSelection {
 	const lower = prompt.toLowerCase();
-	const needsAuth = /\b(auth|login|sign ?in|sign ?up|account|user|session|role|rbac)\b/.test(lower);
+	const frontendOnly = hasFrontendOnlyOptOut(prompt);
+	const needsAuth =
+		!frontendOnly && /\b(auth|login|sign ?in|sign ?up|account|user|session|role|rbac)\b/.test(lower);
 	const optsOutOfAuth =
+		frontendOnly ||
 		/\b(no|without|skip|don'?t need|do not need)\s+(auth|authentication|login|log ?in|sign ?in|sign ?up|accounts?)\b|\b(public|anonymous|guest)\s+(only|access|app)\b/.test(
 			lower,
 		);
 	const needsDb =
-		needsAuth || /\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm|messag(?:e|es|ing)|chat|inbox|conversations?|social|forum|blog|comments?|shop|cart|orders?|products?|customers?|members?|tickets?|invoices?|expenses?|journal|recipes?|notes?|tasks?|contacts?|users?)\b/.test(lower);
-	const needsPostgres = /\b(postgres|postgresql|hyperdrive)\b/.test(lower);
-	const needsStorage = /\b(upload|file|image|avatar|pdf|bucket|r2|attachment)\b/.test(lower);
-	const apiOnly = /\b(rest api|api only|backend only|webhook|microservice)\b/.test(lower) &&
+		!frontendOnly &&
+		(needsAuth ||
+			/\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm|messag(?:e|es|ing)|chat|inbox|conversations?|social|forum|blog|comments?|shop|cart|orders?|products?|customers?|members?|tickets?|invoices?|expenses?|journal|recipes?|notes?|tasks?|contacts?|users?)\b/.test(
+				lower,
+			));
+	const needsPostgres = !frontendOnly && /\b(postgres|postgresql|hyperdrive)\b/.test(lower);
+	const needsStorage =
+		!frontendOnly && /\b(upload|file|image|avatar|pdf|bucket|r2|attachment)\b/.test(lower);
+	const apiOnly =
+		!frontendOnly &&
+		/\b(rest api|api only|backend only|webhook|microservice)\b/.test(lower) &&
 		!/\b(ui|page|dashboard|frontend|react|html)\b/.test(lower);
 
 	const optionalServices: StackSelection["optionalServices"] = [];
-	if (/\b(queue|background job|async job|worker queue)\b/.test(lower)) optionalServices.push("queues");
-	if (/\b(realtime|websocket|collaborat|chat room|durable object)\b/.test(lower)) optionalServices.push("durable-objects");
-	if (/\b(cache|kv|key-value|rate limit)\b/.test(lower)) optionalServices.push("kv");
-	if (/\b(workflow|multi-step|orchestrat)\b/.test(lower)) optionalServices.push("workflows");
-	if (/\b(container|sandbox|docker|python|ffmpeg)\b/.test(lower)) optionalServices.push("containers");
+	if (!frontendOnly) {
+		if (/\b(queue|background job|async job|worker queue)\b/.test(lower)) optionalServices.push("queues");
+		if (/\b(realtime|websocket|collaborat|chat room|durable object)\b/.test(lower)) {
+			optionalServices.push("durable-objects");
+		}
+		if (/\b(cache|kv|key-value|rate limit)\b/.test(lower)) optionalServices.push("kv");
+		if (/\b(workflow|multi-step|orchestrat)\b/.test(lower)) optionalServices.push("workflows");
+		if (/\b(container|sandbox|docker|python|ffmpeg)\b/.test(lower)) optionalServices.push("containers");
+	}
 
 	let templateId: StarterTemplateId;
 	if (requestedTemplate !== "auto") {
 		templateId = requestedTemplate;
+	} else if (frontendOnly) {
+		templateId = "react-vite-tailwind";
 	} else if (apiOnly) {
 		templateId = "hono-api";
 	} else if (needsAuth || needsDb || needsStorage) {
@@ -958,9 +988,9 @@ export function selectStackForPrompt(
 		templateId,
 		frontend: templateId !== "hono-api",
 		backend: templateId !== "react-vite-tailwind",
-		database: needsPostgres ? "hyperdrive-postgres" : needsDb ? "d1" : "none",
+		database: frontendOnly ? "none" : needsPostgres ? "hyperdrive-postgres" : needsDb ? "d1" : "none",
 		auth: templateId === "fullstack-cloudflare" ? !optsOutOfAuth : needsAuth,
-		storage: needsStorage ? "r2" : "none",
+		storage: !frontendOnly && needsStorage ? "r2" : "none",
 		optionalServices,
 	};
 }

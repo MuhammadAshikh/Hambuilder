@@ -641,6 +641,7 @@ export function uiUxGuidanceRules(prompt?: string): string[] {
 		const direction = selectDesignDirection(prompt);
 		return [
 			"UI/UX PRIORITY: Treat visual craft, hierarchy, and usability as a primary deliverable. Establish a cohesive domain-tailored visual system (3-level surface hierarchy with 1px borders and restrained shadows, >= 4.5:1 text contrast, clear typography scale with tight headings and tabular-nums on metrics, clear focal hierarchy above the fold, and intentional navigation layout instead of repetitive card stacks).",
+			"TAILWIND & PREVIEW FIDELITY: When the user specifies exact colors, surface hex codes, font families, border alphas, or dark/light polarity, match every token verbatim using standard Tailwind classes or arbitrary values (e.g. bg-[#0F1012], border-white/[0.08], text-[#F7F8F8]) and CSS variables—never depend only on Tailwind v4 @theme rules, and include requested Google Fonts <link> tags in index.html.",
 			"UX COMPLETENESS & PREVIEWS: Make every interactive flow effortless from 375px mobile to 1440px desktop (zero horizontal scroll, >= 40px comfortable touch targets, clear primary CTA, focus-visible rings, accessible labels). Include realistic content, crisp loading skeletons, actionable empty states with a primary next step, inline validation errors, smooth hover/disabled transitions, and accessible in-app confirmation dialogs/toasts. NEVER call window.alert(), window.confirm(), or window.prompt() (sandboxed previews block native dialogs).",
 			...(direction ? [`DESIGN DIRECTION: ${direction}`] : []),
 		];
