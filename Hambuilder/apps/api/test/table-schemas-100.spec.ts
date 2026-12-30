@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	findBackendIntegrationProblems,
+	findCssAnimationProblems,
 	findNestedShellProblems,
 	findSqlMigrationProblems,
 	formatMigrationSchemasSummary,
@@ -933,6 +934,25 @@ export async function resolveScope(c: any) {
 			),
 		).toBe(true);
 
+		const nonIdempotentMembershipFiles = [
+			unprovisionedMembershipFiles[0],
+			unprovisionedMembershipFiles[1],
+			{
+				path: "src/server/workspace.ts",
+				content: `
+export async function resolveScope(c: any) {
+  await c.env.DB.prepare("INSERT INTO workspace_members (id, workspace_id, user_id) VALUES (?, ?, ?)").bind("m1", "w1", "u1").run();
+  return c.env.DB.prepare("SELECT id, workspace_id FROM workspace_members WHERE user_id = ? LIMIT 1").bind("u1").first();
+}
+`,
+			},
+		];
+		expect(
+			findBackendIntegrationProblems(nonIdempotentMembershipFiles).some((e) =>
+				e.includes("uses non-idempotent INSERT INTO on a membership table"),
+			),
+		).toBe(true);
+
 		const provisionedMembershipFiles = [
 			unprovisionedMembershipFiles[0],
 			unprovisionedMembershipFiles[1],
@@ -942,7 +962,7 @@ export async function resolveScope(c: any) {
 export async function resolveScope(c: any) {
   let row = await c.env.DB.prepare("SELECT id, workspace_id FROM members WHERE user_id = ? LIMIT 1").bind("u1").first();
   if (!row) {
-    await c.env.DB.prepare("INSERT INTO members (id, workspace_id, user_id) VALUES (?, ?, ?)").bind("m1", "w1", "u1").run();
+    await c.env.DB.prepare("INSERT OR IGNORE INTO members (id, workspace_id, user_id) VALUES (?, ?, ?)").bind("m1", "w1", "u1").run();
   }
   return row;
 }
@@ -961,5 +981,52 @@ export async function resolveScope(c: any) {
 			new Set(["src/Home.tsx", "src/components/AppShell.tsx", "src/pages/IssuesPage.tsx"]),
 		);
 		expect(nestedShellErrors.some((e) => e.includes("renders an inline <header> bar inside src/components/AppShell.tsx"))).toBe(true);
+
+		// CSS animation validator catches missing @keyframes, unimported src/index.css, and static background-position gradients.
+		const brokenAnimFiles = [
+			{ path: "src/main.tsx", content: 'import App from "./App";' },
+			{ path: "src/App.tsx", content: 'export default function App() { return <div className="hero-mesh animate-[orbFloat_12s_ease_infinite]" />; }' },
+			{
+				path: "src/index.css",
+				content: `
+@keyframes meshShift {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 100% 50%; }
+}
+.hero-mesh {
+  background-image: linear-gradient(120deg, #635BFF, #FF7A59, #00D4FF);
+  animation: meshShift 14s ease infinite;
+}
+`,
+			},
+		];
+		const animErrs = findCssAnimationProblems(brokenAnimFiles);
+		expect(animErrs.some((e) => e.includes('imports "./index.css"') || e.includes("never imported"))).toBe(true);
+		expect(animErrs.some((e) => e.includes("without background-size >= 200%"))).toBe(true);
+		expect(animErrs.some((e) => e.includes("without defining @keyframes orbFloat"))).toBe(true);
+
+		const validAnimFiles = [
+			{ path: "src/main.tsx", content: 'import "./index.css"; import App from "./App";' },
+			{ path: "src/App.tsx", content: 'export default function App() { return <div className="hero-mesh animate-[orbFloat_12s_ease_infinite]" />; }' },
+			{
+				path: "src/index.css",
+				content: `
+@keyframes meshShift {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 100% 50%; }
+}
+@keyframes orbFloat {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(24px, -16px, 0) scale(1.06); }
+}
+.hero-mesh {
+  background-image: linear-gradient(120deg, #635BFF, #FF7A59, #00D4FF);
+  background-size: 250% 250%;
+  animation: meshShift 14s ease infinite;
+}
+`,
+			},
+		];
+		expect(findCssAnimationProblems(validAnimFiles)).toEqual([]);
 	});
 });

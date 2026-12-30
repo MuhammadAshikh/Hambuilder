@@ -49,6 +49,7 @@ import { createD1RunStore, type RunCheckpointStore } from "./run-store";
 import {
 	declaredPackageNames,
 	findBackendIntegrationProblems,
+	findCssAnimationProblems,
 	findImportProblems,
 	findMissingJsxPropProblems,
 	findNestedShellProblems,
@@ -1845,7 +1846,7 @@ async function finalizeAndCommit(
 		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
 		const projectMap = new Map<string, string>();
 		const existingToLoad = input.existingPaths.filter(
-			(p) => !safeDeletePaths.includes(p) && !filesByPath.has(p) && (p.endsWith(".sql") || isSourceFilePath(p)),
+			(p) => !safeDeletePaths.includes(p) && !filesByPath.has(p) && (p.endsWith(".sql") || p.endsWith(".css") || isSourceFilePath(p)),
 		);
 		await Promise.all(
 			existingToLoad.map(async (p) => {
@@ -1861,6 +1862,7 @@ async function finalizeAndCommit(
 		const nestedShellErrors = [
 			...findNestedShellProblems(projectFiles, knownPaths),
 			...findMissingJsxPropProblems(projectFiles, knownPaths),
+			...findCssAnimationProblems(projectFiles),
 		];
 		return { syntaxErrors, placeholderErrs, importErrs, unrendered, backendErrors, nestedShellErrors, projectFiles };
 	};

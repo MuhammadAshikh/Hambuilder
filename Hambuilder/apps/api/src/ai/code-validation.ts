@@ -971,14 +971,31 @@ function findSqlInsertValueProblems(
 const MEMBERSHIP_REJECT_RE = /\b(?:not a member|membership required|not belong to this workspace|workspace membership not found)\b/i;
 const MEMBERSHIP_TABLE_WRITE_RE =
 	/\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE)\s+[`"[]?(?:members|workspace_members|org_members|organization_members|team_members)\b/i;
+const PLAIN_MEMBERSHIP_INSERT_RE =
+	/\bINSERT\s+INTO\s+[`"[]?(?:members|workspace_members|org_members|organization_members|team_members)\b([\s\S]{0,360})/gi;
 
 function findUnprovisionedMembershipProblems(files: { path: string; content: string }[]): string[] {
 	const serverFiles = files.filter((f) => f.path.startsWith("src/server/") && f.path !== "src/server/auth.ts");
 	if (serverFiles.length === 0) return [];
-	const hasProvisionWrite = serverFiles.some((f) => MEMBERSHIP_TABLE_WRITE_RE.test(f.content));
-	if (hasProvisionWrite) return [];
-
 	const errors: string[] = [];
+
+	// Concurrent API calls on initial page load frequently invoke membership provisioning in parallel;
+	// non-idempotent plain INSERT INTO fails the second call with UNIQUE constraint failed.
+	for (const file of serverFiles) {
+		for (const match of file.content.matchAll(PLAIN_MEMBERSHIP_INSERT_RE)) {
+			const tail = match[1] ?? "";
+			if (!/\bON\s+CONFLICT\b/i.test(tail)) {
+				errors.push(
+					`${file.path}: uses non-idempotent INSERT INTO on a membership table. Use INSERT OR IGNORE INTO ... (or ON CONFLICT DO NOTHING) followed by SELECT so concurrent startup requests never fail with UNIQUE constraint failed.`,
+				);
+				break;
+			}
+		}
+	}
+
+	const hasProvisionWrite = serverFiles.some((f) => MEMBERSHIP_TABLE_WRITE_RE.test(f.content));
+	if (hasProvisionWrite) return errors;
+
 	for (const file of serverFiles) {
 		if (MEMBERSHIP_REJECT_RE.test(file.content)) {
 			errors.push(
@@ -1280,6 +1297,17 @@ export function findNestedShellProblems(
 						`${path}: renders ${appShellPath} (which already renders Sidebar/Header chrome) AND also imports duplicate chrome (${extraChromeDeps.join(", ")}). Remove extra Sidebar, TopHeader, Header, Footer, WorkspaceSwitcher, and FilterDisplayBar wrappers from ${path} so only AppShell renders chrome and children take 100% of main height.`,
 					);
 				}
+				const sharedOverlays = deps.filter(
+					(dep) =>
+						/(?:CommandPalette|CommandMenu|SearchModal|ShortcutHelp|ShortcutsModal|CreateIssueDialog|CreateIssueModal)\.(?:tsx|jsx)$/i.test(
+							dep,
+						) && appShellDeps.includes(dep),
+				);
+				if (sharedOverlays.length > 0) {
+					problems.push(
+						`${path}: mounts modal/palette overlay (${sharedOverlays.join(", ")}) that is already imported by ${appShellPath}, causing two stacked dialogs to open simultaneously. Mount shared overlays in ONLY one owner (${path} OR ${appShellPath}).`,
+					);
+				}
 			}
 		}
 	}
@@ -1444,6 +1472,124 @@ export function findMissingJsxPropProblems(
 				);
 			}
 		});
+	}
+	return problems;
+}
+
+const BUILTIN_CSS_KEYFRAMES = new Set([
+	"spin",
+	"ping",
+	"pulse",
+	"bounce",
+	"none",
+	"initial",
+	"inherit",
+	"unset",
+	"revert",
+]);
+
+// Validates custom @keyframes definitions, CSS imports, and common static-gradient animation mistakes across CSS/TSX.
+export function findCssAnimationProblems(files: { path: string; content: string }[]): string[] {
+	const cssFiles = files.filter((f) => f.path.endsWith(".css"));
+	if (cssFiles.length === 0 && !files.some((f) => /\banimate-\[[A-Za-z0-9_-]+_/.test(f.content))) {
+		return [];
+	}
+
+	const definedKeyframes = new Set<string>();
+	const bgPositionKeyframes = new Set<string>();
+	const problems: string[] = [];
+
+	for (const cssFile of cssFiles) {
+		const kfRe = /@keyframes\s+([A-Za-z_][A-Za-z0-9_-]*)\s*\{/g;
+		for (const match of cssFile.content.matchAll(kfRe)) {
+			const name = match[1];
+			definedKeyframes.add(name);
+			const openIdx = (match.index ?? 0) + match[0].length - 1;
+			let depth = 0;
+			let endIdx = openIdx;
+			for (let i = openIdx; i < cssFile.content.length; i++) {
+				if (cssFile.content[i] === "{") depth++;
+				else if (cssFile.content[i] === "}") {
+					depth--;
+					if (depth === 0) {
+						endIdx = i;
+						break;
+					}
+				}
+			}
+			const body = cssFile.content.slice(openIdx, endIdx + 1);
+			if (/\bbackground-position\s*:/i.test(body)) {
+				bgPositionKeyframes.add(name);
+			}
+		}
+	}
+
+	// Ensure src/index.css is actually imported if it defines custom keyframes or custom class rules.
+	const indexCss = cssFiles.find((f) => f.path === "src/index.css");
+	if (indexCss && (/@keyframes\s+/i.test(indexCss.content) || /(?:^|\n)\.[A-Za-z_-][A-Za-z0-9_-]*\s*\{/.test(indexCss.content))) {
+		const entryImport = files.some(
+			(f) =>
+				(f.path === "src/main.tsx" || f.path === "src/main.ts" || f.path === "src/App.tsx") &&
+				/import\s+["'][^"']*index\.css["']/.test(f.content),
+		);
+		const hasEntryFile = files.some((f) => f.path === "src/main.tsx" || f.path === "src/App.tsx");
+		if (hasEntryFile && !entryImport) {
+			problems.push(
+				`src/main.tsx: src/index.css defines custom styles/@keyframes but neither src/main.tsx nor src/App.tsx imports "./index.css".`,
+			);
+		}
+	}
+
+	// Check CSS animation references & missing background-size >= 150% for background-position animations.
+	for (const cssFile of cssFiles) {
+		const scrubbed = cssFile.content.replace(/@keyframes\s+[A-Za-z_][A-Za-z0-9_-]*\s*\{[\s\S]*?\n\}/g, "");
+		const blockRe = /([^{}]+)\{([^{}]+)\}/g;
+		for (const m of scrubbed.matchAll(blockRe)) {
+			const selector = m[1].trim();
+			const decls = m[2];
+			if (!selector || selector.startsWith("@")) continue;
+			const animNames: string[] = [];
+			for (const am of decls.matchAll(/\banimation-name\s*:\s*([A-Za-z_][A-Za-z0-9_-]*)/gi)) {
+				animNames.push(am[1]);
+			}
+			for (const am of decls.matchAll(/\banimation\s*:\s*([A-Za-z_][A-Za-z0-9_-]*)\s+[\d.]+(?:s|ms)/gi)) {
+				animNames.push(am[1]);
+			}
+			for (const animName of animNames) {
+				if (!BUILTIN_CSS_KEYFRAMES.has(animName) && !definedKeyframes.has(animName)) {
+					problems.push(
+						`${cssFile.path}: CSS rule "${selector}" uses animation "${animName}" without a matching @keyframes ${animName} rule.`,
+					);
+				}
+				if (bgPositionKeyframes.has(animName)) {
+					const bgSizeMatch = /\bbackground-size\s*:\s*([^;]+)/i.exec(decls);
+					const bgSizeVal = bgSizeMatch?.[1]?.trim().toLowerCase() ?? "";
+					const hasScaledSize = /(?:1[5-9]\d|[2-9]\d\d|\d{4,})%/.test(bgSizeVal);
+					if (!hasScaledSize) {
+						problems.push(
+							`${cssFile.path}: CSS rule "${selector}" animates background-position via "${animName}" without background-size >= 200% (gradient will appear static). Add "background-size: 250% 250%;" or animate overlapping translate3d layers.`,
+						);
+					}
+				}
+			}
+		}
+	}
+
+	// Check TSX/JSX Tailwind arbitrary animation utilities `animate-[keyframeName_...]`.
+	const reportedTsx = new Set<string>();
+	for (const file of files) {
+		if (!/\.(?:tsx|jsx)$/.test(file.path)) continue;
+		for (const m of file.content.matchAll(/\banimate-\[([A-Za-z_][^\s\]]+)\]/g)) {
+			const spec = m[1];
+			const name = spec.split(/_(?=\d|linear|ease|infinite|alternate|forwards|both|none|steps?\()/i)[0] ?? "";
+			if (!name || BUILTIN_CSS_KEYFRAMES.has(name) || definedKeyframes.has(name)) continue;
+			const key = `${file.path}:${name}`;
+			if (reportedTsx.has(key)) continue;
+			reportedTsx.add(key);
+			problems.push(
+				`${file.path}: uses Tailwind class "animate-[${name}_...]" without defining @keyframes ${name} in src/index.css.`,
+			);
+		}
 	}
 	return problems;
 }
