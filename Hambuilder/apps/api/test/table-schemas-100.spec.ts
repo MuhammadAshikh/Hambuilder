@@ -868,5 +868,23 @@ export function registerAppRoutes(app: any) {
 			},
 		];
 		expect(findBackendIntegrationProblems(fixedFiles)).toEqual([]);
+
+		// Seed migration INSERT referencing a column missing from earlier schema migration must fail validation.
+		const seedMismatchFiles = [
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{ path: "src/server/routes.ts", content: 'export function registerAppRoutes(app: any) {}' },
+			{
+				path: "migrations/0003_workspace_schema.sql",
+				content: "CREATE TABLE issues (id TEXT PRIMARY KEY NOT NULL, identifier TEXT NOT NULL, assignee_id TEXT);",
+			},
+			{
+				path: "migrations/0004_seed.sql",
+				content: "INSERT INTO issues (id, identifier, assignee_member_id) VALUES ('i1', 'ENG-1', 'm1');",
+			},
+		];
+		const seedErrors = findBackendIntegrationProblems(seedMismatchFiles);
+		expect(seedErrors.some((e) => e.includes('migrations/0004_seed.sql: SQL query references unknown column "assignee_member_id" on table "issues"'))).toBe(
+			true,
+		);
 	});
 });

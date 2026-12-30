@@ -2322,13 +2322,17 @@ async function planArchitectureDomainOnce(
 	const domainReqSet = new Set(domain.requirementIds);
 	const scopedItems = (requirements.requirementItems ?? []).filter((r) => domainReqSet.has(r.id));
 	const isSplitSubdomain = (domain.depth ?? 0) > 0 || domain.domainKey.endsWith("_a") || domain.domainKey.endsWith("_b");
+	const hasPriorContracts = (priorPlanned?.routes.length ?? 0) > 0 || (priorPlanned?.tables.length ?? 0) > 0;
+	const isFrontendLayerDomain = domain.layer === "ui" || domain.layer === "pages" || domain.layer === "entry";
 	const system = [
 		"You are Hambuilder's software architect. Produce detailed dataModel, apiContracts, and moduleGroups ONLY for the requested domain.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Protected files (never touch): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		ctx.mode === "frontend"
 			? "FRONTEND-ONLY MODE: Return dataModel: [] and apiContracts: []. Do NOT design SQL tables, migrations, or /api routes; model local React state and client data modules cleanly."
-			: "",
+			: isFrontendLayerDomain && hasPriorContracts
+				? "UI/PAGES DOMAIN BOUNDARY: The shared/API domain already defined dataModel and apiContracts in priorPlanned. Return dataModel: [] and apiContracts: [] in this UI domain (do NOT re-emit or alter authRequired on existing routes) and focus ONLY on frontend moduleGroups!"
+				: "",
 		`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so file planning never truncates.`,
 		"Be strictly concise so the full JSON fits comfortably in one response: keep each requestShape/responseShape <= 120 chars using compact TypeScript shapes (no verbose sample payloads), summary <= 80 chars, and moduleGroup description <= 120 chars.",
 		isSplitSubdomain
@@ -2540,7 +2544,7 @@ async function generateArchitectureBlueprint(
 								: "UI/UX DE-EMPHASIZED BY USER: Keep designTokens brief and allocate domains primarily to the technical concerns requested by the user."
 							: "",
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
-						"SINGLE CANONICAL ARCHITECTURE RULE: Assign navigation shell (one Sidebar, one Top Header, one Footer, global Modals/Overlays) to ONE UI/shell domain, data/state/hooks to ONE shared/foundation domain, and keep pages/views strictly as inner workspace panes without duplicating stores, hooks, headers, or command menus across domains.",
+						"SINGLE CANONICAL ARCHITECTURE RULE: Assign navigation shell (one Sidebar, one Top Header, one Footer, global Modals/Overlays) to ONE UI/shell domain, ALL dataModel tables and ALL apiContracts to ONE shared/API domain (`layer: 'shared'`), and keep all other UI/pages domains strictly focused on frontend moduleGroups (`dataModel: []`, `apiContracts: []`) so routes and schemas never duplicate or conflict on `authRequired`. In `authAndSecurity.rules`, explicitly state any intentionally public GET endpoints (`authRequired: false`) vs authenticated routes (`authRequired: true`).",
 						`Respond ONLY with compact valid JSON: ${ARCH_BLUEPRINT_SCHEMA_DESC}.`,
 					]
 						.filter(Boolean)
@@ -2869,8 +2873,13 @@ export async function planArchitecture(
 	type ArchManifest = { domains: ArchitectureDomainSpec[] };
 	let manifest = await options.loadPhase?.<ArchManifest>("arch_manifest");
 	if (!manifest) {
+		const archLayerRank: Record<string, number> = { shared: 0, ui: 1, pages: 2, entry: 3 };
+		const sortedDomains = [...blueprint.domains]
+			.map((d, idx) => ({ d: { ...d, depth: d.depth ?? 0 }, idx }))
+			.sort((a, b) => (archLayerRank[a.d.layer] ?? 2) - (archLayerRank[b.d.layer] ?? 2) || a.idx - b.idx)
+			.map((x) => x.d);
 		manifest = {
-			domains: blueprint.domains.map((d) => ({ ...d, depth: d.depth ?? 0 })),
+			domains: sortedDomains,
 		};
 		await options.savePhase?.({
 			phaseKey: "arch_manifest",
@@ -2907,8 +2916,10 @@ export async function planArchitecture(
 				});
 				continue;
 			}
+			// Run shared API/schema domains one at a time before any UI/pages domains so backend tables and route auth rules never collide.
+			if (pending.length > 0 && (pending[0].domain.layer === "shared" || domain.layer === "shared")) break;
 			pending.push({ domain, index: i });
-			const archWaveCap = detailByKey.size === 0 ? 1 : ARCH_WAVE_CONCURRENCY;
+			const archWaveCap = detailByKey.size === 0 || domain.layer === "shared" ? 1 : ARCH_WAVE_CONCURRENCY;
 			if (pending.length >= archWaveCap) break;
 		}
 		if (pending.length === 0) break;
@@ -2916,7 +2927,13 @@ export async function planArchitecture(
 		const completedBeforeWave = Array.from(detailByKey.values());
 		const priorPlanned = {
 			tables: [...new Set(completedBeforeWave.flatMap((d) => d.dataModel.map((t) => t.table.trim())))],
-			routes: [...new Set(completedBeforeWave.flatMap((d) => d.apiContracts.map((r) => `${r.method} ${r.path}`)))],
+			routes: [
+				...new Set(
+					completedBeforeWave.flatMap((d) =>
+						d.apiContracts.map((r) => `${r.method} ${r.path} [authRequired=${r.authRequired}]`),
+					),
+				),
+			],
 			targetPaths: [
 				...new Set(completedBeforeWave.flatMap((d) => d.moduleGroups.flatMap((m) => m.targetPaths))),
 			],
@@ -4102,6 +4119,25 @@ export function validateAndOrderPlan(input: {
 	const waveMap = new Map<string, number>();
 	for (const file of allFiles) {
 		waveMap.set(file.path, file.action === "delete" ? 4 : defaultWaveForPath(file.path));
+	}
+	// If multiple SQL migrations are planned in one build (e.g. 0003 schema + 0004 seed), stagger later
+	// migrations into sequential waves and shift consumers after them so seed migrations see finalized schemas.
+	const plannedMigrations = writeFiles
+		.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
+		.map((f) => f.path)
+		.sort((a, b) => a.localeCompare(b));
+	if (plannedMigrations.length > 1) {
+		const extraMigShift = Math.min(plannedMigrations.length - 1, 3);
+		for (let i = 1; i < plannedMigrations.length; i++) {
+			waveMap.set(plannedMigrations[i], Math.min(i, 3));
+		}
+		for (const file of writeFiles) {
+			if (file.path.startsWith("migrations/")) continue;
+			const baseW = waveMap.get(file.path) ?? 0;
+			if (baseW > 0) {
+				waveMap.set(file.path, Math.min(baseW + extraMigShift, 8));
+			}
+		}
 	}
 
 	// Propagate topological constraints so a consumer always lands in a later wave than its planned dependencies.

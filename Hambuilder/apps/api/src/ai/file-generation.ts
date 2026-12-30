@@ -586,6 +586,14 @@ export async function repairImportProblems(
 	const packageJson = files.find((file) => file.path === "package.json")?.content ?? (await input.readExisting("package.json"));
 	const declared = declaredPackageNames(packageJson);
 	const filesByPath = new Map(files.map((file) => [file.path, file.content]));
+	await Promise.all(
+		input.existingPaths
+			.filter((path) => !deletePaths.includes(path) && !filesByPath.has(path) && /\.(?:ts|tsx|js|jsx|mjs)$/i.test(path))
+			.map(async (path) => {
+				const existing = await input.readExisting(path);
+				if (existing !== null) filesByPath.set(path, existing);
+			}),
+	);
 	const problems = new Map<string, string[]>();
 	for (const file of files) {
 		const found = findImportProblems(file, knownPaths, declared, filesByPath);

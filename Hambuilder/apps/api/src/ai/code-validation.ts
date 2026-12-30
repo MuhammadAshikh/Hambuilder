@@ -629,10 +629,16 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 		[...tableColumns.keys()].filter((name) => !RESERVED_TABLE_NAMES.includes(name as never)),
 	);
 
-	// 4. Verify explicit server SQL queries do not reference nonexistent columns on migration tables.
+	// 4. Verify explicit SQL queries in worker/server files and seed/migration scripts do not reference nonexistent columns.
 	if (tableColumns.size > 0) {
 		for (const file of files) {
-			if (file.path !== "src/worker.ts" && !file.path.startsWith("src/server/")) continue;
+			if (
+				file.path !== "src/worker.ts" &&
+				!file.path.startsWith("src/server/") &&
+				!(file.path.startsWith("migrations/") && file.path.endsWith(".sql"))
+			) {
+				continue;
+			}
 			errors.push(...findServerSqlColumnProblems(file, tableColumns));
 		}
 	}
@@ -743,39 +749,44 @@ function findServerSqlColumnProblems(
 	file: { path: string; content: string },
 	tableColumns: Map<string, Set<string>>,
 ): string[] {
-	const plugins = syntaxPluginsFor(file.path);
-	if (!plugins) return [];
-	let ast: ReturnType<typeof parse>;
-	try {
-		ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
-	} catch {
-		return [];
-	}
-
 	const sqlLiterals: string[] = [];
-	const visit = (node: unknown) => {
-		if (!node || typeof node !== "object") return;
-		if (Array.isArray(node)) {
-			for (const child of node) visit(child);
-			return;
+	if (file.path.endsWith(".sql")) {
+		sqlLiterals.push(file.content);
+	} else {
+		const plugins = syntaxPluginsFor(file.path);
+		if (!plugins) return [];
+		let ast: ReturnType<typeof parse>;
+		try {
+			ast = parse(file.content, { sourceType: "module", plugins, errorRecovery: true });
+		} catch {
+			return [];
 		}
-		const rec = node as Record<string, unknown>;
-		if (rec.type === "StringLiteral" && typeof rec.value === "string") {
-			if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(rec.value)) sqlLiterals.push(rec.value);
-			return;
-		}
-		if (rec.type === "TemplateLiteral" && Array.isArray(rec.quasis)) {
-			const joined = (rec.quasis as Array<{ value?: { raw?: string; cooked?: string } }>)
-				.map((q) => q.value?.cooked ?? q.value?.raw ?? "")
-				.join(" ? ");
-			if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(joined)) sqlLiterals.push(joined);
-		}
-		for (const [k, v] of Object.entries(rec)) {
-			if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
-			visit(v);
-		}
-	};
-	visit(ast.program);
+
+		const visit = (node: unknown) => {
+			if (!node || typeof node !== "object") return;
+			if (Array.isArray(node)) {
+				for (const child of node) visit(child);
+				return;
+			}
+			const rec = node as Record<string, unknown>;
+			if (rec.type === "StringLiteral" && typeof rec.value === "string") {
+				if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(rec.value)) sqlLiterals.push(rec.value);
+				return;
+			}
+			if (rec.type === "TemplateLiteral" && Array.isArray(rec.quasis)) {
+				const joined = (rec.quasis as Array<{ value?: { raw?: string; cooked?: string } }>)
+					.map((q) => q.value?.cooked ?? q.value?.raw ?? "")
+					.join(" ? ");
+				if (/\b(?:SELECT|INSERT|UPDATE)\b/i.test(joined)) sqlLiterals.push(joined);
+			}
+			for (const [k, v] of Object.entries(rec)) {
+				if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+				visit(v);
+			}
+		};
+		visit(ast.program);
+	}
+	if (sqlLiterals.length === 0) return [];
 
 	const errors: string[] = [];
 	const seenErrors = new Set<string>();

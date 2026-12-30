@@ -1455,6 +1455,15 @@ async function runWavesAndCommit(
 	}
 
 	const completedMap = await loadCompletedCheckpointFiles(db, bucket, run.id);
+	const existingSourceMap = new Map<string, string>();
+	await Promise.all(
+		input.existingPaths
+			.filter((p) => isSourceFilePath(p) && p !== "src/worker.ts")
+			.map(async (p) => {
+				const content = await input.genInput.readExisting(p);
+				if (content !== null) existingSourceMap.set(p, content);
+			}),
+	);
 	const migrationFileContents = new Map<string, string>();
 	for (const mPath of input.existingPaths.filter((p) => p.startsWith("migrations/") && p.endsWith(".sql"))) {
 		const content = await input.genInput.readExisting(mPath);
@@ -1478,7 +1487,7 @@ async function runWavesAndCommit(
 		const orderedContractFiles: { path: string; content: string }[] = [];
 		const addContractFile = (path: string) => {
 			if (seen.has(path) || path === planned.path || !/\.(?:ts|tsx|js|jsx)$/i.test(path)) return;
-			const content = completedMap.get(path);
+			const content = completedMap.get(path) ?? existingSourceMap.get(path);
 			if (!content) return;
 			seen.add(path);
 			orderedContractFiles.push({ path, content });
@@ -1486,6 +1495,9 @@ async function runWavesAndCommit(
 		for (const spec of planned.imports) {
 			const dep = resolvePlannedImport(planned.path, spec, knownPlannedPaths);
 			if (dep) addContractFile(dep);
+		}
+		for (const canonicalPath of ["src/lib/api.ts", "src/server/auth.ts", "src/auth/AuthGate.tsx"]) {
+			addContractFile(canonicalPath);
 		}
 		const isEntryOrShell =
 			planned.path === "src/App.tsx" || planned.path === "src/Home.tsx" || /AppShell\.tsx$/i.test(planned.path);
@@ -1562,7 +1574,8 @@ async function runWavesAndCommit(
 							const isServerTarget =
 								planned.path.startsWith("src/server/") ||
 								planned.path === "src/worker.ts" ||
-								planned.path === "src/index.ts";
+								planned.path === "src/index.ts" ||
+								(planned.path.startsWith("migrations/") && planned.path.endsWith(".sql") && migrationFileContents.size > 0);
 							const extraContext =
 								[isServerTarget ? buildSchemaContext() : "", buildDependencyContractContext(planned)]
 									.filter(Boolean)
@@ -1738,8 +1751,6 @@ async function finalizeAndCommit(
 		const syntaxErrors = [...findSyntaxErrors(files), ...files.flatMap((f) => findSqlMigrationProblems(f))];
 		const placeholderErrs = files.flatMap((f) => placeholderProblems(f.path, f.content));
 		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
-		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, filesByPath));
-		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
 		const projectMap = new Map<string, string>();
 		const existingToLoad = input.existingPaths.filter(
 			(p) => !safeDeletePaths.includes(p) && !filesByPath.has(p) && (p.endsWith(".sql") || isSourceFilePath(p)),
@@ -1751,6 +1762,8 @@ async function finalizeAndCommit(
 			}),
 		);
 		for (const f of files) projectMap.set(f.path, f.content);
+		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, projectMap));
+		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
 		const projectFiles = Array.from(projectMap, ([path, content]) => ({ path, content }));
 		const backendErrors = findBackendIntegrationProblems(projectFiles);
 		const nestedShellErrors = [

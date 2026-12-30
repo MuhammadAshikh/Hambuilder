@@ -2388,4 +2388,23 @@ describe("phased planner", () => {
 		expect(capturedUser).toContain("Engineering, Product, Design");
 		expect(files.map((f) => f.path)).toEqual(["migrations/0003_core.sql", "src/server/routes.ts"]);
 	});
+
+	it("staggers multiple SQL migrations into sequential waves and shifts server consumers after them", () => {
+		const ordered = validateAndOrderPlan({
+			summary: "Staggered migrations",
+			files: [
+				{ path: "migrations/0003_schema.sql", action: "create", purpose: "Tables", interface: "", imports: [] },
+				{ path: "migrations/0004_seed.sql", action: "create", purpose: "Seed", interface: "", imports: [] },
+				{ path: "src/server/routes.ts", action: "edit", purpose: "API", interface: "", imports: [] },
+				{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "", imports: [] },
+			],
+			existingPaths: ["migrations/0001_init.sql", "migrations/0002_auth.sql", "src/worker.ts", "src/server/routes.ts", "src/Home.tsx"],
+			protectedPaths: ["src/worker.ts"],
+		});
+		const byPath = new Map(ordered.files.map((f) => [f.path, f.wave]));
+		expect(byPath.get("migrations/0003_schema.sql")).toBe(0);
+		expect(byPath.get("migrations/0004_seed.sql")).toBe(1);
+		expect(byPath.get("src/server/routes.ts")).toBeGreaterThan(1);
+		expect(byPath.get("src/Home.tsx")).toBeGreaterThan(byPath.get("src/server/routes.ts")!);
+	});
 });
