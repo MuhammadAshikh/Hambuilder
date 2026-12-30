@@ -21,6 +21,7 @@ interface Env {
 	BUILD_QUEUE?: Queue<BuildQueueMessage>;
 	BACKGROUND_DO_EXECUTION?: string;
 	QUEUE_DISPATCH_ENABLED?: string;
+	MAX_CONCURRENT_SHARED_BUILDS?: string;
 	// Optional daily org/project AI token budgets ("0" or "unlimited" disables daily caps).
 	ORG_DAILY_AI_TOKENS?: string;
 	PROJECT_DAILY_AI_TOKENS?: string;

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { findBackendIntegrationProblems, findSqlMigrationProblems, formatMigrationSchemasSummary } from "../src/ai/code-validation";
+import {
+	findBackendIntegrationProblems,
+	findNestedShellProblems,
+	findSqlMigrationProblems,
+	formatMigrationSchemasSummary,
+} from "../src/ai/code-validation";
 import { type RequirementsRecord, validateArchitecturePlanConsistency } from "../src/ai/planner";
 
 type TableFixture = {
@@ -847,7 +852,7 @@ export function registerAppRoutes(app: any) {
 		expect(sqlErrors.some((e) => e.includes("actual columns: id, user_id, amount_minor, status, idempotency_key, created_at"))).toBe(true);
 
 		const schemaSummary = formatMigrationSchemasSummary(sqlMismatchFiles);
-		expect(schemaSummary).toContain("- top_ups(id, user_id, amount_minor, status, idempotency_key, created_at)");
+		expect(schemaSummary).toContain("- top_ups(id TEXT, user_id TEXT, amount_minor INTEGER, status TEXT, idempotency_key TEXT, created_at INTEGER)");
 
 		const fixedFiles = [
 			{
@@ -886,5 +891,75 @@ export function registerAppRoutes(app: any) {
 		expect(seedErrors.some((e) => e.includes('migrations/0004_seed.sql: SQL query references unknown column "assignee_member_id" on table "issues"'))).toBe(
 			true,
 		);
+
+		// SQL seed violating INTEGER type or CHECK constraints must fail static validation before saving.
+		const seedCheckMismatchFiles = [
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{ path: "src/server/routes.ts", content: "export function registerAppRoutes(app: any) {}" },
+			{
+				path: "migrations/0003_workspace_schema.sql",
+				content:
+					"CREATE TABLE issues (id TEXT PRIMARY KEY NOT NULL, identifier TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('backlog','todo','done')), priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN 0 AND 4));",
+			},
+			{
+				path: "migrations/0004_workspace_seed.sql",
+				content:
+					"INSERT INTO issues (id, identifier, status, priority) VALUES ('i1', 'ENG-1', 'todo', 'high'), ('i2', 'ENG-2', 'todo', 9);",
+			},
+		];
+		const checkErrors = findBackendIntegrationProblems(seedCheckMismatchFiles);
+		expect(checkErrors.some((e) => e.includes('inserts string literal \'high\' into INTEGER column "priority"'))).toBe(true);
+		expect(checkErrors.some((e) => e.includes('inserts 9 into "priority", violating CHECK (0..4)'))).toBe(true);
+		expect(formatMigrationSchemasSummary(seedCheckMismatchFiles)).toContain("priority INTEGER CHECK(0..4)");
+
+		// Workspace membership checks without auto-provisioning or unlinked seed claiming must fail validation.
+		const unprovisionedMembershipFiles = [
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{ path: "src/server/routes.ts", content: 'import { resolveScope } from "./workspace"; export function registerAppRoutes(app: any) { app.get("/api/issues", resolveScope); }' },
+			{
+				path: "src/server/workspace.ts",
+				content: `
+export async function resolveScope(c: any) {
+  const row = await c.env.DB.prepare("SELECT id, workspace_id FROM members WHERE user_id = ? LIMIT 1").bind("u1").first();
+  if (!row) return c.json({ error: "You are not a member of this workspace" }, 403);
+  return row;
+}
+`,
+			},
+		];
+		expect(
+			findBackendIntegrationProblems(unprovisionedMembershipFiles).some((e) =>
+				e.includes("auto-provision default membership"),
+			),
+		).toBe(true);
+
+		const provisionedMembershipFiles = [
+			unprovisionedMembershipFiles[0],
+			unprovisionedMembershipFiles[1],
+			{
+				path: "src/server/workspace.ts",
+				content: `
+export async function resolveScope(c: any) {
+  let row = await c.env.DB.prepare("SELECT id, workspace_id FROM members WHERE user_id = ? LIMIT 1").bind("u1").first();
+  if (!row) {
+    await c.env.DB.prepare("INSERT INTO members (id, workspace_id, user_id) VALUES (?, ?, ?)").bind("m1", "w1", "u1").run();
+  }
+  return row;
+}
+`,
+			},
+		];
+		expect(findBackendIntegrationProblems(provisionedMembershipFiles)).toEqual([]);
+
+		// Stacked inline <header> inside both AppShell and child page must be flagged cleanly.
+		const nestedShellErrors = findNestedShellProblems(
+			[
+				{ path: "src/Home.tsx", content: 'import { AppShell } from "./components/AppShell"; import { IssuesPage } from "./pages/IssuesPage"; export function Home() { return <AppShell><IssuesPage /></AppShell>; }' },
+				{ path: "src/components/AppShell.tsx", content: 'export function AppShell(props: any) { return <div className="flex"><header>Workspace</header><main>{props.children}</main></div>; }' },
+				{ path: "src/pages/IssuesPage.tsx", content: 'export function IssuesPage() { return <div><header>All issues</header></div>; }' },
+			],
+			new Set(["src/Home.tsx", "src/components/AppShell.tsx", "src/pages/IssuesPage.tsx"]),
+		);
+		expect(nestedShellErrors.some((e) => e.includes("renders an inline <header> bar inside src/components/AppShell.tsx"))).toBe(true);
 	});
 });

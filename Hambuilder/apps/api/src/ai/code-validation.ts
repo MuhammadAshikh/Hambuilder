@@ -624,12 +624,14 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 			? ` Available backend routes: ${[...declaredSignatureSet].slice(0, 40).join(", ")}.`
 			: "";
 
-	const tableColumns = extractMigrationTableColumns(files);
+	const tableSchemas = extractMigrationTableSchemas(files);
+	const tableColumns = tableColumnsFromSchemas(tableSchemas);
 	const tableNames = new Set(
 		[...tableColumns.keys()].filter((name) => !RESERVED_TABLE_NAMES.includes(name as never)),
 	);
 
-	// 4. Verify explicit SQL queries in worker/server files and seed/migration scripts do not reference nonexistent columns.
+	// 4. Verify explicit SQL queries in worker/server files and seed/migration scripts do not reference nonexistent columns
+	// or violate SQLite INTEGER/TEXT types and CHECK constraints in seed INSERT statements.
 	if (tableColumns.size > 0) {
 		for (const file of files) {
 			if (
@@ -640,8 +642,15 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 				continue;
 			}
 			errors.push(...findServerSqlColumnProblems(file, tableColumns));
+			if (file.path.startsWith("migrations/") && file.path.endsWith(".sql")) {
+				errors.push(...findSqlInsertValueProblems(file, tableSchemas));
+			}
 		}
 	}
+
+	// 4b. Verify workspace/organization membership checks in server routes auto-provision or claim seed membership
+	// because protected src/server/auth.ts only inserts into users/sessions on signup.
+	errors.push(...findUnprovisionedMembershipProblems(files));
 
 	// 5. If explicit backend routes are declared, verify static frontend /api/... calls target an existing route or table.
 	if (declaredRoutes.length > 0 || mountedPrefixes.length > 0) {
@@ -679,70 +688,305 @@ function unquoteSqlIdent(raw: string): string {
 	return raw.trim().replace(/^[`"\[]|[`"\]]$/g, "").trim();
 }
 
-/** Formats migration table schemas as a compact column reference for backend code generation and repair. */
+type SqlColumnSpec = {
+	name: string;
+	declaredType: string;
+	notNull: boolean;
+	hasDefault: boolean;
+	checkBetween?: [number, number];
+	checkInStrings?: Set<string>;
+	checkInNumbers?: Set<number>;
+	checkSummary?: string;
+};
+
+/** Formats migration table schemas as a compact type + CHECK reference for backend code generation and repair. */
 export function formatMigrationSchemasSummary(files: { path: string; content: string }[]): string {
-	const tableColumns = extractMigrationTableColumns(files);
-	if (tableColumns.size === 0) return "";
+	const tableSchemas = extractMigrationTableSchemas(files);
+	if (tableSchemas.size === 0) return "";
 	const lines: string[] = [
-		"Database tables and exact column names from migrations/*.sql (use ONLY these exact column names in SQL queries):",
+		"Database tables and exact column schemas from migrations/*.sql (match exact column names, types, and CHECK constraints):",
 	];
 	let chars = lines[0].length;
-	for (const [table, cols] of [...tableColumns.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-		const line = `- ${table}(${[...cols].join(", ")})`;
-		if (chars + line.length + 1 > 3600) break;
+	for (const [table, cols] of [...tableSchemas.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+		const formattedCols = [...cols.values()].map((c) => {
+			const parts = [c.name, c.declaredType || "TEXT"];
+			if (c.checkSummary) parts.push(c.checkSummary);
+			return parts.join(" ");
+		});
+		const line = `- ${table}(${formattedCols.join(", ")})`;
+		if (chars + line.length + 1 > 4000) break;
 		lines.push(line);
 		chars += line.length + 1;
 	}
 	return lines.join("\n");
 }
 
-function extractMigrationTableColumns(files: { path: string; content: string }[]): Map<string, Set<string>> {
-	const tableColumns = new Map<string, Set<string>>();
+function tableColumnsFromSchemas(tableSchemas: Map<string, Map<string, SqlColumnSpec>>): Map<string, Set<string>> {
+	const out = new Map<string, Set<string>>();
+	for (const [table, cols] of tableSchemas.entries()) {
+		out.set(table, new Set(cols.keys()));
+	}
+	return out;
+}
+
+function applyCheckCondition(colSpec: SqlColumnSpec, expr: string): void {
+	const betweenMatch = /\bBETWEEN\s+(-?\d+(?:\.\d+)?)\s+AND\s+(-?\d+(?:\.\d+)?)/i.exec(expr);
+	if (betweenMatch) {
+		const lo = Number(betweenMatch[1]);
+		const hi = Number(betweenMatch[2]);
+		if (Number.isFinite(lo) && Number.isFinite(hi)) {
+			colSpec.checkBetween = [lo, hi];
+			colSpec.checkSummary = `CHECK(${lo}..${hi})`;
+			return;
+		}
+	}
+	const inMatch = /\bIN\s*\(([^)]+)\)/i.exec(expr);
+	if (inMatch) {
+		const rawItems = splitTopLevelSqlClauses(inMatch[1]);
+		const strs = new Set<string>();
+		const nums = new Set<number>();
+		for (const rawItem of rawItems) {
+			const item = rawItem.trim();
+			if (item.startsWith("'") && item.endsWith("'") && item.length >= 2) {
+				strs.add(item.slice(1, -1).replace(/''/g, "'"));
+			} else if (/^-?\d+(?:\.\d+)?$/.test(item)) {
+				nums.add(Number(item));
+			}
+		}
+		if (strs.size > 0) {
+			colSpec.checkInStrings = strs;
+			colSpec.checkSummary = `CHECK(IN '${[...strs].slice(0, 6).join("','")}'${strs.size > 6 ? ",..." : ""})`;
+		} else if (nums.size > 0) {
+			colSpec.checkInNumbers = nums;
+			colSpec.checkSummary = `CHECK(IN ${[...nums].slice(0, 6).join(",")})`;
+		}
+	}
+}
+
+function extractMigrationTableSchemas(files: { path: string; content: string }[]): Map<string, Map<string, SqlColumnSpec>> {
+	const tableSchemas = new Map<string, Map<string, SqlColumnSpec>>();
 	const migrations = files
 		.filter((f) => f.path.startsWith("migrations/") && f.path.endsWith(".sql"))
 		.sort((a, b) => a.path.localeCompare(b.path));
 
 	for (const file of migrations) {
 		for (const rawStmt of splitSqlStatements(file.content)) {
-			const scrubbed = scrubSqlCommentsAndStrings(rawStmt).trim();
-			if (!scrubbed) continue;
+			const withoutComments = rawStmt
+				.replace(/--[^\n]*/g, " ")
+				.replace(/\/\*[\s\S]*?\*\//g, " ")
+				.trim();
+			if (!withoutComments) continue;
 			const createMatch =
 				/^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(/i.exec(
-					scrubbed,
+					withoutComments,
 				);
 			if (createMatch) {
 				const tableName = (createMatch[1] ?? createMatch[2] ?? createMatch[3] ?? createMatch[4] ?? "").trim().toLowerCase();
 				if (!tableName) continue;
-				const openIdx = scrubbed.indexOf("(");
-				const closeIdx = scrubbed.lastIndexOf(")");
+				const openIdx = withoutComments.indexOf("(");
+				const closeIdx = withoutComments.lastIndexOf(")");
 				if (openIdx === -1 || closeIdx <= openIdx) continue;
-				const cols = tableColumns.get(tableName) ?? new Set<string>();
-				for (const clause of splitTopLevelSqlClauses(scrubbed.slice(openIdx + 1, closeIdx))) {
+				const cols = tableSchemas.get(tableName) ?? new Map<string, SqlColumnSpec>();
+				const tableChecks: string[] = [];
+				for (const clause of splitTopLevelSqlClauses(withoutComments.slice(openIdx + 1, closeIdx))) {
 					const trimmed = clause.trim();
-					if (!trimmed || CONSTRAINT_CLAUSE_RE.test(trimmed)) continue;
-					const colMatch = /^(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b/.exec(trimmed);
+					if (!trimmed) continue;
+					if (CONSTRAINT_CLAUSE_RE.test(trimmed)) {
+						const tblCheck = /\bCHECK\s*\(([\s\S]+)\)/i.exec(trimmed);
+						if (tblCheck) tableChecks.push(tblCheck[1]);
+						continue;
+					}
+					const colMatch = /^(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b([\s\S]*)$/i.exec(trimmed);
 					const colName = (colMatch?.[1] ?? colMatch?.[2] ?? colMatch?.[3] ?? colMatch?.[4] ?? "").trim().toLowerCase();
-					if (colName) cols.add(colName);
+					if (!colName) continue;
+					const rest = colMatch?.[5] ?? "";
+					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|TEXT|VARCHAR\s*\([^)]*\)|CHAR\s*\([^)]*\)|REAL|FLOAT|DOUBLE|NUMERIC|DECIMAL|BLOB|BOOLEAN)\b/i.exec(
+						rest,
+					);
+					const declaredType = (typeMatch?.[1] ?? "TEXT").toUpperCase().replace(/\s*\([^)]*\)/, "");
+					const spec: SqlColumnSpec = {
+						name: colName,
+						declaredType,
+						notNull: /\bNOT\s+NULL\b/i.test(rest) && !/\bPRIMARY\s+KEY\s+AUTOINCREMENT\b/i.test(rest),
+						hasDefault: /\bDEFAULT\b/i.test(rest),
+					};
+					const inlineCheck = /\bCHECK\s*\(([^;]+)\)/i.exec(rest);
+					if (inlineCheck) {
+						applyCheckCondition(spec, inlineCheck[1]);
+					}
+					cols.set(colName, spec);
 				}
-				tableColumns.set(tableName, cols);
+				for (const checkExpr of tableChecks) {
+					const targetMatch = /^\s*(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+(?:BETWEEN|IN)\b/i.exec(
+						checkExpr,
+					);
+					const targetCol = (targetMatch?.[1] ?? targetMatch?.[2] ?? targetMatch?.[3] ?? targetMatch?.[4] ?? "").toLowerCase();
+					const spec = targetCol ? cols.get(targetCol) : undefined;
+					if (spec) applyCheckCondition(spec, checkExpr);
+				}
+				tableSchemas.set(tableName, cols);
 				continue;
 			}
 			const alterAddMatch =
-				/^\s*ALTER\s+TABLE\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+ADD\s+(?:COLUMN\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/i.exec(
-					scrubbed,
+				/^\s*ALTER\s+TABLE\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s+ADD\s+(?:COLUMN\s+)?(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))([\s\S]*)$/i.exec(
+					withoutComments,
 				);
 			if (alterAddMatch) {
 				const tableName = (alterAddMatch[1] ?? alterAddMatch[2] ?? alterAddMatch[3] ?? alterAddMatch[4] ?? "").trim().toLowerCase();
 				const colName = (alterAddMatch[5] ?? alterAddMatch[6] ?? alterAddMatch[7] ?? alterAddMatch[8] ?? "").trim().toLowerCase();
+				const rest = alterAddMatch[9] ?? "";
 				if (tableName && colName) {
-					const cols = tableColumns.get(tableName) ?? new Set<string>();
-					cols.add(colName);
-					tableColumns.set(tableName, cols);
+					const cols = tableSchemas.get(tableName) ?? new Map<string, SqlColumnSpec>();
+					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|TEXT|VARCHAR|REAL|FLOAT|NUMERIC|BLOB|BOOLEAN)\b/i.exec(rest);
+					const spec: SqlColumnSpec = {
+						name: colName,
+						declaredType: (typeMatch?.[1] ?? "TEXT").toUpperCase(),
+						notNull: /\bNOT\s+NULL\b/i.test(rest),
+						hasDefault: /\bDEFAULT\b/i.test(rest),
+					};
+					const inlineCheck = /\bCHECK\s*\(([^;]+)\)/i.exec(rest);
+					if (inlineCheck) applyCheckCondition(spec, inlineCheck[1]);
+					cols.set(colName, spec);
+					tableSchemas.set(tableName, cols);
 				}
 			}
 		}
 	}
-	return tableColumns;
+	return tableSchemas;
+}
+
+function splitSqlValueTuples(valuesClause: string): string[][] {
+	const tuples: string[][] = [];
+	let i = 0;
+	const n = valuesClause.length;
+	while (i < n) {
+		while (i < n && valuesClause[i] !== "(") i++;
+		if (i >= n) break;
+		i++; // skip '('
+		const start = i;
+		let depth = 1;
+		let inStr = false;
+		while (i < n && depth > 0) {
+			const ch = valuesClause[i];
+			if (inStr) {
+				if (ch === "'" && valuesClause[i + 1] === "'") {
+					i += 2;
+					continue;
+				}
+				if (ch === "'") inStr = false;
+			} else {
+				if (ch === "'") inStr = true;
+				else if (ch === "(") depth++;
+				else if (ch === ")") depth--;
+			}
+			i++;
+		}
+		if (depth === 0) {
+			const inner = valuesClause.slice(start, i - 1);
+			tuples.push(splitTopLevelSqlClauses(inner));
+		}
+	}
+	return tuples;
+}
+
+const INTEGER_SQL_TYPES = new Set(["INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT", "BOOLEAN"]);
+
+function findSqlInsertValueProblems(
+	file: { path: string; content: string },
+	tableSchemas: Map<string, Map<string, SqlColumnSpec>>,
+): string[] {
+	const errors: string[] = [];
+	const seen = new Set<string>();
+	const addErr = (msg: string) => {
+		if (seen.has(msg) || errors.length >= 10) return;
+		seen.add(msg);
+		errors.push(msg);
+	};
+
+	for (const rawStmt of splitSqlStatements(file.content)) {
+		const cleaned = rawStmt.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+		const match =
+			/^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\s*\(([^)]+)\)\s*VALUES\s*([\s\S]+)$/i.exec(
+				cleaned,
+			);
+		if (!match) continue;
+		const tableName = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").toLowerCase();
+		const colsMap = tableSchemas.get(tableName);
+		if (!colsMap) continue;
+		const colNames = splitTopLevelSqlClauses(match[5]).map((c) => unquoteSqlIdent(c).toLowerCase());
+		const tuples = splitSqlValueTuples(match[6]);
+		for (const tuple of tuples) {
+			if (tuple.length !== colNames.length) {
+				addErr(
+					`${file.path}: INSERT INTO "${tableName}" specifies ${colNames.length} column(s) but provides ${tuple.length} value(s).`,
+				);
+				continue;
+			}
+			for (let idx = 0; idx < colNames.length; idx++) {
+				const colSpec = colsMap.get(colNames[idx]);
+				if (!colSpec) continue;
+				const rawVal = tuple[idx].trim();
+				if (!rawVal || rawVal === "?" || rawVal.startsWith(":")) continue;
+
+				if (/^NULL$/i.test(rawVal)) {
+					if (colSpec.notNull && !colSpec.hasDefault) {
+						addErr(
+							`${file.path}: INSERT INTO "${tableName}" inserts NULL into NOT NULL column "${colSpec.name}".`,
+						);
+					}
+					continue;
+				}
+				const isStr = rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2;
+				const isNum = /^-?\d+(?:\.\d+)?$/.test(rawVal);
+
+				if (isStr) {
+					const strVal = rawVal.slice(1, -1).replace(/''/g, "'");
+					if (INTEGER_SQL_TYPES.has(colSpec.declaredType)) {
+						addErr(
+							`${file.path}: INSERT INTO "${tableName}" inserts string literal '${strVal}' into ${colSpec.declaredType} column "${colSpec.name}"${colSpec.checkSummary ? ` (${colSpec.checkSummary})` : ""}. Use a valid integer instead.`,
+						);
+					} else if (colSpec.checkInStrings && !colSpec.checkInStrings.has(strVal)) {
+						addErr(
+							`${file.path}: INSERT INTO "${tableName}" inserts '${strVal}' into "${colSpec.name}", violating ${colSpec.checkSummary ?? "CHECK constraint"}.`,
+						);
+					}
+				} else if (isNum) {
+					const numVal = Number(rawVal);
+					if (colSpec.checkBetween && (numVal < colSpec.checkBetween[0] || numVal > colSpec.checkBetween[1])) {
+						addErr(
+							`${file.path}: INSERT INTO "${tableName}" inserts ${rawVal} into "${colSpec.name}", violating CHECK (${colSpec.checkBetween[0]}..${colSpec.checkBetween[1]}).`,
+						);
+					} else if (colSpec.checkInNumbers && !colSpec.checkInNumbers.has(numVal)) {
+						addErr(
+							`${file.path}: INSERT INTO "${tableName}" inserts ${rawVal} into "${colSpec.name}", violating ${colSpec.checkSummary ?? "CHECK constraint"}.`,
+						);
+					}
+				}
+			}
+		}
+	}
+	return errors;
+}
+
+const MEMBERSHIP_REJECT_RE = /\b(?:not a member|membership required|not belong to this workspace|workspace membership not found)\b/i;
+const MEMBERSHIP_TABLE_WRITE_RE =
+	/\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE)\s+[`"[]?(?:members|workspace_members|org_members|organization_members|team_members)\b/i;
+
+function findUnprovisionedMembershipProblems(files: { path: string; content: string }[]): string[] {
+	const serverFiles = files.filter((f) => f.path.startsWith("src/server/") && f.path !== "src/server/auth.ts");
+	if (serverFiles.length === 0) return [];
+	const hasProvisionWrite = serverFiles.some((f) => MEMBERSHIP_TABLE_WRITE_RE.test(f.content));
+	if (hasProvisionWrite) return [];
+
+	const errors: string[] = [];
+	for (const file of serverFiles) {
+		if (MEMBERSHIP_REJECT_RE.test(file.content)) {
+			errors.push(
+				`${file.path}: rejects authenticated users with a workspace membership error, yet src/server/auth.ts is read-only and never inserts into members on signup. Auto-link an unlinked seeded member (user_id IS NULL) or auto-provision default membership in ${file.path} on first authenticated access.`,
+			);
+		}
+	}
+	return errors;
 }
 
 function findServerSqlColumnProblems(
@@ -1001,6 +1245,10 @@ export function findNestedShellProblems(
 	);
 	if (!rootHasShellChrome) return [];
 
+	const shellAppFile = [...filesByPath.entries()].find(
+		([p, content]) => /AppShell\.tsx$/i.test(p) && (/<header\b/i.test(content) || resolvedImportsOf(p).some((d) => HEADER_BAR_PATH_RE.test(d))),
+	);
+
 	const problems: string[] = [];
 	for (const path of filesByPath.keys()) {
 		if (PAGE_VIEW_PATH_RE.test(path)) {
@@ -1009,6 +1257,13 @@ export function findNestedShellProblems(
 				problems.push(
 					`${path}: renders duplicate navigation chrome (${chromeDeps.join(", ")}) even though the parent shell already renders the sidebar/header/footer chrome. Remove Sidebar, Header, HeaderBar, Footer, and any empty IssueDetailPanel wrapper from ${path} so it renders ONLY the inner main content.`,
 				);
+			} else if (shellAppFile && !/(?:SignIn|Login|Auth)/i.test(path)) {
+				const pageContent = filesByPath.get(path) ?? "";
+				if (/<header\b/i.test(pageContent)) {
+					problems.push(
+						`${path}: renders an inline <header> bar inside ${shellAppFile[0]}, which ALSO renders a <header> (causing stacked duplicate headers and duplicate CTA buttons). Remove the redundant <header> from ${shellAppFile[0]} (moving Sign out / mobile trigger into Sidebar or header slot) OR remove the <header> from ${path}.`,
+					);
+				}
 			}
 		} else if (path === "src/App.tsx" || path === "src/Home.tsx") {
 			const deps = resolvedImportsOf(path);

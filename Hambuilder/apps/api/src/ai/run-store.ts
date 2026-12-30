@@ -522,6 +522,8 @@ export function createDoRunStore(
 					? { fencingToken }
 					: {}),
 				...input,
+				totalPlannedFiles: c.total_planned_files > 0 ? c.total_planned_files : undefined,
+				completedFiles: Math.max(c.completed_files, run.completedFiles),
 				splitCountDelta: undefined,
 				repairCountDelta: undefined,
 			});
@@ -600,6 +602,11 @@ export function createDoRunStore(
 			}
 			const plannedCount = files.filter((f) => f.action !== "delete").length;
 			sqlStorage.exec("UPDATE do_counters SET total_planned_files = ? WHERE id = 1", plannedCount);
+			await db
+				.update(generationRun)
+				.set({ totalPlannedFiles: plannedCount, updatedAt: new Date(nowMs) })
+				.where(eq(generationRun.id, run.id))
+				.catch(() => undefined);
 		},
 
 		async loadCompletedFiles() {
@@ -646,7 +653,15 @@ export function createDoRunStore(
 			const countRow = sqlStorage
 				.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM do_files WHERE status = 'completed'")
 				.toArray();
-			sqlStorage.exec("UPDATE do_counters SET completed_files = ? WHERE id = 1", countRow[0]?.cnt ?? 0);
+			const completedCount = countRow[0]?.cnt ?? 0;
+			sqlStorage.exec("UPDATE do_counters SET completed_files = ? WHERE id = 1", completedCount);
+			if (completedCount > 0 && completedCount % 5 === 0) {
+				await db
+					.update(generationRun)
+					.set({ completedFiles: completedCount, updatedAt: new Date(nowMs) })
+					.where(eq(generationRun.id, run.id))
+					.catch(() => undefined);
+			}
 			return { sha256, blobR2Key: stored.key };
 		},
 

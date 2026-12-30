@@ -6,11 +6,13 @@ import {
 	generationRunSummarySchema,
 	structuredGenerateRequestSchema,
 } from "@hambuilder/shared-types";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { z } from "zod";
 import { cachedMetadataLookup, fetchPackageMetadata, r2MetadataCache } from "../build/dependency-sync";
+import { generationRun, projectGenerationLock } from "../db/schema";
 import { recordAuditLog } from "../security/audit";
 import { resolveEffectiveAnthropicKey } from "../secrets/byok";
 import { requireStorageBucket } from "../storage/r2";
@@ -27,7 +29,13 @@ import {
 	toGenerationRunSummary,
 } from "./checkpoint-store";
 import { buildUnexpectedGenerationErrorPayload, resolveKnownGenerationHttpError } from "./error-mapping";
-import { isBackgroundDoEnabled, isQueueDispatchEnabled, resolveDailyTokenLimits } from "./limits";
+import {
+	GENERATION_LOCK_TTL_MS,
+	isBackgroundDoEnabled,
+	isQueueDispatchEnabled,
+	resolveDailyTokenLimits,
+	resolveMaxConcurrentSharedBuilds,
+} from "./limits";
 import {
 	prepareOrchestratedGeneration,
 	prepareResumeOrchestratedGeneration,
@@ -216,6 +224,34 @@ export async function handleGenerateProject(
 	}
 }
 
+async function countActiveSharedRunningBuilds(
+	db: ReturnType<typeof drizzle>,
+	nowMs = Date.now(),
+): Promise<number> {
+	const row = await db.get<{ cnt: number }>(sql`
+		SELECT COUNT(*) AS cnt
+		FROM generation_run r
+		LEFT JOIN project_generation_lock l ON l.run_id = r.id
+		WHERE r.status = 'running'
+			AND (
+				(l.run_id IS NOT NULL AND l.locked_until > ${nowMs})
+				OR (l.run_id IS NULL AND r.updated_at > ${nowMs - GENERATION_LOCK_TTL_MS})
+			)
+	`);
+	return Number(row?.cnt ?? 0);
+}
+
+async function shouldQueueBuild(
+	db: ReturnType<typeof drizzle>,
+	env: Env,
+	isByok: boolean,
+): Promise<boolean> {
+	if (isByok) return false;
+	if (!isQueueDispatchEnabled(env) || !env.BUILD_QUEUE) return false;
+	const activeRunning = await countActiveSharedRunningBuilds(db);
+	return activeRunning >= resolveMaxConcurrentSharedBuilds(env);
+}
+
 async function dispatchRunViaDo(
 	context: RouteContext,
 	input: {
@@ -223,7 +259,7 @@ async function dispatchRunViaDo(
 		projectId: string;
 		orgId: string;
 		resumed: boolean;
-		isByok?: boolean;
+		useQueue: boolean;
 		initialProgress?: Partial<GenerationProgressEvent>;
 	},
 ): Promise<Response> {
@@ -231,7 +267,7 @@ async function dispatchRunViaDo(
 	if (!runnerNamespace) {
 		throw new Error("Background generation runner is not bound.");
 	}
-	const useQueue = !input.isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+	const useQueue = input.useQueue && Boolean(context.env.BUILD_QUEUE);
 	const runner = runnerNamespace.get(runnerNamespace.idFromName(input.runId));
 	const ipAddress = context.req.header("cf-connecting-ip") ?? null;
 	const initRes = await runner.fetch("https://runner.internal/init", {
@@ -292,7 +328,7 @@ export async function handleGenerateProjectStream(
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const useQueue = !isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+			const useQueue = await shouldQueueBuild(db, context.env, isByok);
 			const envLimits = resolveDailyTokenLimits(context.env);
 			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
 			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
@@ -316,7 +352,7 @@ export async function handleGenerateProjectStream(
 				projectId,
 				orgId: access.project.organizationId,
 				resumed: false,
-				isByok,
+				useQueue,
 			});
 		} catch (error) {
 			return mapGenerationErrorResponse(context, helpers, error, { runId: preparedRunId });
@@ -389,7 +425,7 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				return context.json(apiErrorResponseSchema.parse({ error: "AI generation is not configured." }), 503);
 			}
 			const bucket = requireStorageBucket(context.env.STORAGE);
-			const useQueue = !isByok && isQueueDispatchEnabled(context.env) && Boolean(context.env.BUILD_QUEUE);
+			const useQueue = await shouldQueueBuild(db, context.env, isByok);
 			const envLimits = resolveDailyTokenLimits(context.env);
 			const orgDailyLimit = isByok ? null : envLimits.orgDailyLimit;
 			const projectDailyLimit = isByok ? null : envLimits.projectDailyLimit;
@@ -409,7 +445,7 @@ export async function handleResumeGeneration(context: RouteContext, helpers: Rou
 				projectId,
 				orgId: access.project.organizationId,
 				resumed: true,
-				isByok,
+				useQueue,
 				initialProgress: {
 					stage: initialStage,
 					priorActiveMs: timing.accumulatedActiveMs,
@@ -548,33 +584,69 @@ export async function handleBuildQueue(batch: MessageBatch<BuildQueueMessage>, e
 	const runnerNamespace = env.GENERATION_RUNNER;
 	if (!runnerNamespace) {
 		for (const msg of batch.messages) {
-			msg.retry();
+			msg.retry({ delaySeconds: 10 });
 		}
 		return;
 	}
-	await Promise.all(
-		batch.messages.map(async (msg) => {
-			if (!msg.body || msg.body.type !== "execute") {
+	const db = drizzle(env.DB);
+	const maxConcurrent = resolveMaxConcurrentSharedBuilds(env);
+	for (const msg of batch.messages) {
+		if (!msg.body || msg.body.type !== "execute") {
+			msg.ack();
+			continue;
+		}
+		try {
+			const run = await getGenerationRun(db, msg.body.projectId, msg.body.runId);
+			if (!run || run.status !== "queued") {
 				msg.ack();
-				return;
+				continue;
 			}
-			try {
-				const runner = runnerNamespace.get(runnerNamespace.idFromName(msg.body.runId));
-				const res = await runner.fetch("https://runner.internal/execute?await=1", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify(msg.body),
-				});
-				if (!res.ok && res.status >= 500) {
-					msg.retry();
-					return;
-				}
-				msg.ack();
-			} catch {
-				msg.retry();
+			const nowMs = Date.now();
+			const activeRunning = await countActiveSharedRunningBuilds(db, nowMs);
+			if (activeRunning >= maxConcurrent) {
+				// Keep queued project lock alive while waiting for an execution slot; return fast without blocking worker/Queue scaling.
+				await db
+					.update(projectGenerationLock)
+					.set({ lockedUntil: new Date(nowMs + GENERATION_LOCK_TTL_MS), updatedAt: new Date(nowMs) })
+					.where(and(eq(projectGenerationLock.projectId, msg.body.projectId), eq(projectGenerationLock.runId, msg.body.runId)))
+					.catch(() => undefined);
+				msg.retry({ delaySeconds: 12 });
+				continue;
 			}
-		}),
-	);
+			await db
+				.update(generationRun)
+				.set({ status: "running", updatedAt: new Date(nowMs) })
+				.where(and(eq(generationRun.id, msg.body.runId), eq(generationRun.status, "queued")));
+			await db
+				.update(projectGenerationLock)
+				.set({ lockedUntil: new Date(nowMs + GENERATION_LOCK_TTL_MS), updatedAt: new Date(nowMs) })
+				.where(and(eq(projectGenerationLock.projectId, msg.body.projectId), eq(projectGenerationLock.runId, msg.body.runId)))
+				.catch(() => undefined);
+			const runner = runnerNamespace.get(runnerNamespace.idFromName(msg.body.runId));
+			const res = await runner.fetch("https://runner.internal/execute", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(msg.body),
+			});
+			if (!res.ok && res.status >= 500) {
+				await db
+					.update(generationRun)
+					.set({ status: "queued", updatedAt: new Date() })
+					.where(and(eq(generationRun.id, msg.body.runId), eq(generationRun.status, "running")))
+					.catch(() => undefined);
+				msg.retry({ delaySeconds: 5 });
+				continue;
+			}
+			msg.ack();
+		} catch {
+			await db
+				.update(generationRun)
+				.set({ status: "queued", updatedAt: new Date() })
+				.where(and(eq(generationRun.id, msg.body.runId), eq(generationRun.status, "running")))
+				.catch(() => undefined);
+			msg.retry({ delaySeconds: 5 });
+		}
+	}
 }
 
 function streamSseOperation(

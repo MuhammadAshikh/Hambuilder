@@ -1,14 +1,14 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
 import { assertCumulativeAiBudgets, reserveAiCallBudget } from "../src/ai/checkpoint-store";
 import { parseOptionalDailyTokenLimit, resolveDailyTokenLimits } from "../src/ai/limits";
 import { prepareOrchestratedGeneration } from "../src/ai/orchestrator";
 import { createDoRunStore } from "../src/ai/run-store";
 import { handleBuildQueue } from "../src/ai/routes";
-import { aiBudgetReservation, generationFile, generationPhase, generationRun, project, usageRecord, userAiKey } from "../src/db/schema";
+import { aiBudgetReservation, generationFile, generationPhase, generationRun, project, projectGenerationLock, usageRecord, userAiKey } from "../src/db/schema";
 
 const API_ORIGIN = "https://builder.test";
 const APP_ORIGIN = "http://localhost";
@@ -65,6 +65,13 @@ function parseSseBlocks(raw: string) {
 }
 
 describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", () => {
+	beforeEach(async () => {
+		const db = drizzle(env.DB);
+		await db.delete(projectGenerationLock);
+		await db.update(generationRun).set({ status: "cancelled", updatedAt: new Date() }).where(eq(generationRun.status, "running"));
+		await db.update(generationRun).set({ status: "cancelled", updatedAt: new Date() }).where(eq(generationRun.status, "queued"));
+	});
+
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
@@ -273,9 +280,24 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 		expect(deltaEvents.some((e) => e.event === "result")).toBe(true);
 	});
 
-	it("survives SSE client disconnect under queue dispatch and replays completion on reconnect", async () => {
+	it("survives SSE client disconnect under queue dispatch, throttles overflow non-blockingly, and replays completion on reconnect", async () => {
 		vi.spyOn(console, "info").mockImplementation(() => {});
-		const { cookie, projectId } = await createUserProject("Queue Disconnect Survival");
+		const { cookie, orgId, projectId } = await createUserProject("Queue Disconnect Survival");
+		const blocker = await createUserProject("Active Slot Blocker");
+		const db = drizzle(env.DB);
+		const [blockerProj] = await db.select().from(project).where(eq(project.id, blocker.projectId));
+
+		// Occupy the single concurrent slot (`MAX_CONCURRENT_SHARED_BUILDS: "1"`) with an active running build + lock.
+		const blockerPrepared = await prepareOrchestratedGeneration(db, env.STORAGE, {
+			orgId: blocker.orgId,
+			projectId: blocker.projectId,
+			userId: blockerProj.createdBy,
+			prompt: "Running build occupying slot 1",
+			requestedTemplate: "react-vite-tailwind",
+			orgDailyLimit: null,
+			projectDailyLimit: null,
+			initialStatus: "running",
+		});
 
 		vi.stubGlobal(
 			"fetch",
@@ -317,6 +339,7 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 			ANTHROPIC_API_KEY: "test-key",
 			BACKGROUND_DO_EXECUTION: "true",
 			QUEUE_DISPATCH_ENABLED: "true",
+			MAX_CONCURRENT_SHARED_BUILDS: "1",
 			BUILD_QUEUE: mockQueue,
 			ORG_DAILY_AI_TOKENS: "0",
 			PROJECT_DAILY_AI_TOKENS: "0",
@@ -344,51 +367,98 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 		expect(firstChunk.done).toBe(false);
 		await reader.cancel();
 
-		// Configure test-only ANTHROPIC_API_KEY & quota env on the DO instance in Miniflare (never persisted in DO storage)
-		// and also stub globalThis.fetch in the DO isolate for offline testing.
+		// Configure test-only ANTHROPIC_API_KEY & quota env on the DO instance in Miniflare (restored cleanly in finally).
 		const runnerStub = env.GENERATION_RUNNER!.get(env.GENERATION_RUNNER!.idFromName(queuedMsg.runId));
+		let prevEnv: { key?: unknown; org?: unknown; proj?: unknown } = {};
 		await runInDurableObject(runnerStub, (instance) => {
 			const mutableEnv = (instance as unknown as { env: Record<string, unknown> }).env;
+			prevEnv = {
+				key: mutableEnv.ANTHROPIC_API_KEY,
+				org: mutableEnv.ORG_DAILY_AI_TOKENS,
+				proj: mutableEnv.PROJECT_DAILY_AI_TOKENS,
+			};
 			mutableEnv.ANTHROPIC_API_KEY = "test-key";
 			mutableEnv.ORG_DAILY_AI_TOKENS = "0";
 			mutableEnv.PROJECT_DAILY_AI_TOKENS = "0";
 		});
 
-		// Queue consumer executes the queued run in DO even though no browser SSE is connected.
-		const ack = vi.fn();
-		const retry = vi.fn();
-		await handleBuildQueue(
-			{
-				queue: "hambuilder-build-jobs",
-				messages: [
-					{
-						id: "msg-exec-1",
-						timestamp: new Date(),
-						attempts: 1,
-						body: queuedMsg,
-						ack,
-						retry,
-					},
-				],
-				ackAll: vi.fn(),
-				retryAll: vi.fn(),
-			} as unknown as MessageBatch<BuildQueueMessage>,
-			queuedEnv,
-		);
-		expect(ack).toHaveBeenCalledTimes(1);
-		expect(retry).not.toHaveBeenCalled();
+		try {
+			// While slot 1 is still active, queue consumer retries non-blockingly with delay without starting DO execution.
+			const ackBlocked = vi.fn();
+			const retryBlocked = vi.fn();
+			await handleBuildQueue(
+				{
+					queue: "hambuilder-build-jobs",
+					messages: [
+						{
+							id: "msg-exec-1",
+							timestamp: new Date(),
+							attempts: 1,
+							body: queuedMsg,
+							ack: ackBlocked,
+							retry: retryBlocked,
+						},
+					],
+					ackAll: vi.fn(),
+					retryAll: vi.fn(),
+				} as unknown as MessageBatch<BuildQueueMessage>,
+				queuedEnv,
+			);
+			expect(retryBlocked).toHaveBeenCalledWith({ delaySeconds: 12 });
+			expect(ackBlocked).not.toHaveBeenCalled();
 
-		// Reconnecting after refresh receives replayed terminal completion event and saved version.
-		const reconnectRes = await app.request(
-			`${API_ORIGIN}/api/projects/${projectId}/generations/${queuedMsg.runId}/events`,
-			{ method: "GET", headers: { Cookie: cookie, Accept: "text/event-stream" } },
-			queuedEnv,
-		);
-		expect(reconnectRes.status).toBe(200);
-		const replayed = parseSseBlocks(await reconnectRes.text());
-		const resultEvent = replayed.find((e) => e.event === "result");
-		expect(resultEvent).toBeTruthy();
-		expect(resultEvent?.data.status).toBe(201);
+			// Free slot 1 by marking blocker completed.
+			await db
+				.update(generationRun)
+				.set({ status: "completed", updatedAt: new Date() })
+				.where(eq(generationRun.id, blockerPrepared.run.id));
+
+			// Queue consumer starts the queued run asynchronously in DO (returns/acks without blocking) even with no SSE client attached.
+			const ack = vi.fn();
+			const retry = vi.fn();
+			await handleBuildQueue(
+				{
+					queue: "hambuilder-build-jobs",
+					messages: [
+						{
+							id: "msg-exec-1",
+							timestamp: new Date(),
+							attempts: 2,
+							body: queuedMsg,
+							ack,
+							retry,
+						},
+					],
+					ackAll: vi.fn(),
+					retryAll: vi.fn(),
+				} as unknown as MessageBatch<BuildQueueMessage>,
+				queuedEnv,
+			);
+			expect(ack).toHaveBeenCalledTimes(1);
+			expect(retry).not.toHaveBeenCalled();
+
+			// Reconnecting after refresh streams remaining events or replays terminal completion and saved version.
+			const reconnectRes = await app.request(
+				`${API_ORIGIN}/api/projects/${projectId}/generations/${queuedMsg.runId}/events`,
+				{ method: "GET", headers: { Cookie: cookie, Accept: "text/event-stream" } },
+				queuedEnv,
+			);
+			expect(reconnectRes.status).toBe(200);
+			const replayed = parseSseBlocks(await reconnectRes.text());
+			const resultEvent = replayed.find((e) => e.event === "result");
+			expect(resultEvent).toBeTruthy();
+			expect(resultEvent?.data.status).toBe(201);
+		} finally {
+			await runInDurableObject(runnerStub, (instance) => {
+				const mutableEnv = (instance as unknown as { env: Record<string, unknown> }).env;
+				if (prevEnv.key === undefined) delete mutableEnv.ANTHROPIC_API_KEY;
+				else mutableEnv.ANTHROPIC_API_KEY = prevEnv.key;
+				if (prevEnv.org === undefined) delete mutableEnv.ORG_DAILY_AI_TOKENS;
+				else mutableEnv.ORG_DAILY_AI_TOKENS = prevEnv.org;
+				if (prevEnv.proj === undefined) delete mutableEnv.PROJECT_DAILY_AI_TOKENS;
+				else mutableEnv.PROJECT_DAILY_AI_TOKENS = prevEnv.proj;
+			});
+		}
 
 		const versionsRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${projectId}/versions`, {
 			headers: { Cookie: cookie },
@@ -397,7 +467,6 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 		expect(versions).toHaveLength(1);
 
 		// Verify DO-isolated state bypassed shared D1 intermediate file/reservation churn on completion.
-		const db = drizzle(env.DB);
 		const phaseRows = await db.select().from(generationPhase).where(eq(generationPhase.runId, queuedMsg.runId));
 		const fileRows = await db.select().from(generationFile).where(eq(generationFile.runId, queuedMsg.runId));
 		const reservationRows = await db
@@ -409,6 +478,72 @@ describe("GenerationRunnerDO, queue dispatch, and configurable daily quotas", ()
 		expect(fileRows).toHaveLength(0);
 		expect(reservationRows).toHaveLength(0);
 		expect(usageRows.length).toBeGreaterThanOrEqual(1);
+	});
+
+	it("starts multiple concurrent builds directly in independent DOs without queuing below the shared slot limit", async () => {
+		vi.spyOn(console, "info").mockImplementation(() => {});
+		const projA = await createUserProject("Concurrent App A");
+		const projB = await createUserProject("Concurrent App B");
+		const queuedMessages: BuildQueueMessage[] = [];
+		const mockQueue = {
+			send: vi.fn(async (msg: BuildQueueMessage) => {
+				queuedMessages.push(msg);
+			}),
+			sendBatch: vi.fn(),
+		} as unknown as Queue<BuildQueueMessage>;
+
+		const concurrentEnv: Env = {
+			...env,
+			ANTHROPIC_API_KEY: "test-key",
+			BACKGROUND_DO_EXECUTION: "true",
+			QUEUE_DISPATCH_ENABLED: "true",
+			BUILD_QUEUE: mockQueue,
+			ORG_DAILY_AI_TOKENS: "0",
+			PROJECT_DAILY_AI_TOKENS: "0",
+		};
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				const text = JSON.stringify({
+					summary: "Simple app",
+					upserts: [{ path: "src/App.tsx", content: "export default function App() { return <h1>OK</h1>; }\n" }],
+					deletePaths: [],
+				});
+				const sse = [
+					`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 50, output_tokens: 1 } } })}\n\n`,
+					`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text } })}\n\n`,
+					`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 30 } })}\n\n`,
+					`event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+				].join("");
+				return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+			}),
+		);
+
+		const [resA, resB] = await Promise.all([
+			app.request(
+				`${API_ORIGIN}/api/projects/${projA.projectId}/generate/stream`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: projA.cookie },
+					body: JSON.stringify({ prompt: "Simple heading A", templateId: "react-vite-tailwind" }),
+				},
+				concurrentEnv,
+			),
+			app.request(
+				`${API_ORIGIN}/api/projects/${projB.projectId}/generate/stream`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: projB.cookie },
+					body: JSON.stringify({ prompt: "Simple heading B", templateId: "react-vite-tailwind" }),
+				},
+				concurrentEnv,
+			),
+		]);
+		expect(resA.status).toBe(200);
+		expect(resB.status).toBe(200);
+		expect(queuedMessages).toHaveLength(0);
+		await Promise.all([resA.body?.cancel(), resB.body?.cancel()]);
 	});
 
 	it("flushes DO phase and file checkpoints to D1 only when stopping incomplete", async () => {

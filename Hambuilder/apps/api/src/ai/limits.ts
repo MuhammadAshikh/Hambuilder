@@ -47,6 +47,17 @@ export const GENERATION_LOCK_TTL_MS = 90_000;
 export const GENERATION_LOCK_RENEW_INTERVAL_MS = 30_000;
 export const GENERATION_CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
 export const AI_BUDGET_RESERVATION_TTL_MS = 10 * 60 * 1000;
+export const MAX_CONCURRENT_SHARED_BUILDS = 3;
+
+export function resolveMaxConcurrentSharedBuilds(env: { MAX_CONCURRENT_SHARED_BUILDS?: string }): number {
+	const raw = env.MAX_CONCURRENT_SHARED_BUILDS?.trim();
+	if (!raw) return MAX_CONCURRENT_SHARED_BUILDS;
+	const parsed = Number(raw);
+	if (Number.isFinite(parsed) && parsed >= 1) {
+		return Math.min(25, Math.floor(parsed));
+	}
+	return MAX_CONCURRENT_SHARED_BUILDS;
+}
 
 export function parseOptionalDailyTokenLimit(raw: string | undefined, fallback: number): number | null {
 	const normalized = raw?.trim().toLowerCase();
