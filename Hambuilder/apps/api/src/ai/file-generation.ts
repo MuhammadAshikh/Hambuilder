@@ -469,7 +469,7 @@ export async function writeFile(
 			? `Current content of ${file.path} (edit it and keep unrelated parts unchanged):\n<current>\n${current}\n</current>`
 			: "This is a new file.",
 		file.path.endsWith(".sql")
-			? "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations)."
+			? "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations). For seed INSERT migrations, use compact multi-row INSERT VALUES syntax and keep JSON/text payload excerpts brief (<= 140 chars per row, 2-5 sample log/webhook event rows) while seeding all requested core entities cleanly."
 			: "",
 		file.path === "src/Home.tsx" || file.path === "src/App.tsx"
 			? `Keep ${file.path} a clean, concise shell/tab orchestrator (< 240 lines): import dedicated view/panel modules rather than inlining multi-screen JSX blocks directly inside ${file.path}.`
@@ -481,14 +481,15 @@ export async function writeFile(
 	]
 		.filter(Boolean)
 		.join("\n\n");
+	// Keep .sql migrations out of isLeafAsset so multi-table seed migrations receive the full FILE_MAX_TOKENS ceiling.
 	const isLeafAsset =
-		/\.(css|json|sql|md|html)$/i.test(file.path) ||
+		/\.(css|json|md|html)$/i.test(file.path) ||
 		/(?:^|\/)(?:types?|constants?|schema|validators?)\.(?:ts|tsx)$/i.test(file.path);
 	// Keep repairs at "medium" effort so extended thinking does not consume FILE_MAX_TOKENS or cumulative output budgets.
 	const effort: "low" | "medium" | "high" = isLeafAsset && !repairErrors ? "low" : "medium";
 	const maxTokens = isLeafAsset && !repairErrors ? 16_000 : FILE_MAX_TOKENS;
 
-	const { text, truncated } = await callModel(apiKey, {
+	let { text, truncated } = await callModel(apiKey, {
 		system,
 		cachedContext,
 		user: userContent(user, includeImages ? input.images : undefined),
@@ -510,6 +511,32 @@ export async function writeFile(
 				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying ${file.path} (${info.attempt}/${info.maxAttempts - 1}).`,
 			}),
 	});
+	if (truncated && file.path.endsWith(".sql") && !repairErrors && !signal.aborted) {
+		input.onActivity?.({
+			kind: "retry",
+			path: file.path,
+			attempt: 1,
+			maxAttempts: 2,
+			message: `${file.path} exceeded output space; retrying with compact multi-row SQL formatting.`,
+		});
+		const compactUser = `${user}\n\nCRITICAL RETRY CONSTRAINT: Your previous SQL exceeded output token space. Use compact multi-row INSERT INTO tbl (...) VALUES (...),(...); syntax with ZERO comments, short <=90-char JSON/text excerpts, and <=5 rows for auxiliary log/event tables while keeping all requested core domain rows.`;
+		const retryRes = await callModel(apiKey, {
+			system,
+			cachedContext,
+			user: userContent(compactUser, includeImages ? input.images : undefined),
+			effort: "low",
+			maxTokens: FILE_MAX_TOKENS,
+			timeoutMs: FILE_TIMEOUT_MS,
+			label: `${file.path}:compact`,
+			signal,
+			beforeCall: input.beforeCall,
+			onUsage: input.onUsage,
+			onRetryAttempt: input.onRetryAttempt,
+			reserveCall: input.reserveCall,
+		});
+		text = retryRes.text;
+		truncated = retryRes.truncated;
+	}
 	if (truncated) {
 		throw new AiGenerationError(`${file.path} is too large for one pass. Split it into smaller files and retry.`, "truncated");
 	}
@@ -719,8 +746,10 @@ export async function findUnrenderedComponents(
 		.filter((item) => !entries.includes(item.path) && item.path !== "src/main.tsx" && !(input.protectedPaths ?? []).includes(item.path))
 		.filter((item) => knownPaths.has(item.path) && !reached.has(item.path))
 		.filter((item) => {
-			if (!appAlreadyMountedShell) return true;
 			const base = item.path.split("/").pop() ?? "";
+			if (/^AuthGate\.(?:tsx|jsx)$/i.test(base) && item.path !== "src/auth/AuthGate.tsx") return false;
+			if (/^Command(?:Palette|Menu)\.(?:tsx|jsx)$/i.test(base) && reachedHasPalette) return false;
+			if (!appAlreadyMountedShell) return true;
 			// When App/Home already mounts an AppShell/Sidebar, never force-wire orphaned duplicate chrome bars into App.tsx.
 			if (DUPLICATE_CHROME_BASENAME_RE.test(base)) {
 				return /command/i.test(base) && !reachedHasPalette;

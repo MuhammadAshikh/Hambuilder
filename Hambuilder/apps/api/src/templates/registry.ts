@@ -391,6 +391,17 @@ export function registerAppRoutes(app: Hono<AppEnv>) {
 		content: String.raw`// Protected: the one place the UI calls the API. Sends JSON or FormData and throws ApiError on failure.
 export type User = { id: string; email: string; name: string };
 
+export function asArray<T = unknown>(value: unknown): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (Array.isArray(rec.items)) return rec.items as T[];
+    if (Array.isArray(rec.rows)) return rec.rows as T[];
+    if (Array.isArray(rec.data)) return rec.data as T[];
+  }
+  return [];
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly fieldErrors: Record<string, string>;

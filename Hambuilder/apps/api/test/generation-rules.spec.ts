@@ -62,13 +62,15 @@ describe("generation rules by project mode and UI/UX priority", () => {
 		expect(cleanBackend).toEqual([]);
 
 		const files = [
-			{ path: "src/Home.tsx", content: 'import { AppSidebar } from "./components/shell/AppSidebar"; export function Home() { return <div className="bg-[#0F1012]"><AppSidebar /></div>; }' },
+			{ path: "src/Home.tsx", content: 'import { AppSidebar } from "./components/shell/AppSidebar"; export function Home() { return <div className="bg-[#0F1012] hover:bg-white/[0.03]"><AppSidebar /></div>; }' },
 			{ path: "src/components/shell/AppSidebar.tsx", content: 'import { Sidebar } from "./Sidebar"; export function AppSidebar() { return <div className="bg-[#08090A]"><Sidebar /></div>; }' },
 			{ path: "src/components/shell/Sidebar.tsx", content: 'export function Sidebar() { return <aside className="bg-[#08090A]" />; }' },
+			{ path: "src/components/auth/AuthGate.tsx", content: 'export function AuthGate() { return <div className="bg-[#0F1012]" />; }' },
 			{ path: "src/auth/AuthGate.tsx", content: '<main className="from-slate-50"><div className="bg-white border-slate-200 text-slate-900" /></main>' },
 		];
 		const shellProblems = findNestedShellProblems(files, new Set(files.map((f) => f.path)));
 		expect(shellProblems.some((m) => m.includes("AuthGate.tsx") && m.includes("dark-theme"))).toBe(true);
+		expect(shellProblems.some((m) => m.includes("src/components/auth/AuthGate.tsx: duplicates src/auth/AuthGate.tsx"))).toBe(true);
 		expect(shellProblems.some((m) => m.includes("duplicates src/components/shell/Sidebar.tsx"))).toBe(true);
 
 		const lightCanvasFiles = [

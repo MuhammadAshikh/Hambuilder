@@ -298,8 +298,10 @@ export function findImportProblems(
 					);
 				}
 			} else if (!summary.hasStarReexport && !summary.names.has(binding.importedName)) {
+				const available = [...summary.names];
+				const availHint = available.length > 0 ? ` Available exports: ${available.slice(0, 20).join(", ")}.` : "";
 				problems.push(
-					`${file.path}: imports "${binding.importedName}" from "${binding.specifier}" (${resolved}), which does not export "${binding.importedName}". Fix the import in ${file.path} or export "${binding.importedName}" from ${resolved}.`,
+					`${file.path}: imports "${binding.importedName}" from "${binding.specifier}" (${resolved}), which does not export "${binding.importedName}". Fix the import in ${file.path} or export "${binding.importedName}" from ${resolved}.${availHint}`,
 				);
 			}
 		}
@@ -1360,12 +1362,23 @@ export function findNestedShellProblems(
 			/(?:bg-\[#0[0-9a-f]{5}\]|bg-\[#1[0-4][0-9a-f]{4}\]|bg-(?:slate|zinc|neutral|gray)-9[05]0)/i.test(c),
 		).length;
 		const homeOrShell = (filesByPath.get("src/Home.tsx") ?? "") + "\n" + (filesByPath.get("src/App.tsx") ?? "");
-		const usesLightPrimaryCanvas = /\b(?:bg-white|bg-\[#FFF(?:FFF)?\]|bg-\[#F[A-F0-9]{5}\])\b/i.test(homeOrShell);
+		// Match solid light canvas tokens (`bg-white`, `#FFF...`, `#F...`) without matching dark-mode alpha hover tokens like `bg-white/[0.03]` or `bg-white/5`.
+		const usesLightPrimaryCanvas = /(?:^|[\s"'`])(?:bg-white(?=[\s"'`])|bg-\[#FFF(?:FFF)?\]|bg-\[#F[A-F0-9]{5}\])/.test(homeOrShell);
 		if (darkUiCount >= 2 && !usesLightPrimaryCanvas) {
 			problems.push(
 				`src/auth/AuthGate.tsx: uses light starter card classes (bg-white / border-slate-200) inside a dark-theme application. Restyle src/auth/AuthGate.tsx to match the app's dark background, elevated panel, border, and high-contrast text tokens while preserving /api/auth/me, /api/auth/login, /api/auth/signup, /api/auth/logout, and defensive data?.user ?? data parsing.`,
 			);
 		}
+	}
+
+	// Flag any duplicate AuthGate file created outside canonical src/auth/AuthGate.tsx (src/App.tsx always imports src/auth/AuthGate.tsx).
+	const dupAuthGates = [...filesByPath.keys()].filter(
+		(p) => p !== "src/auth/AuthGate.tsx" && /(?:^|\/)AuthGate\.(?:tsx|jsx)$/i.test(p),
+	);
+	for (const dupAuth of dupAuthGates) {
+		problems.push(
+			`${dupAuth}: duplicates src/auth/AuthGate.tsx, while src/App.tsx imports src/auth/AuthGate.tsx. Move sign-in UI styling into src/auth/AuthGate.tsx and stop importing or duplicating ${dupAuth}.`,
+		);
 	}
 
 	// Check duplicate active shell role modules (e.g. AppSidebar + Sidebar, AppHeader + Header, CommandMenu + CommandPalette).
