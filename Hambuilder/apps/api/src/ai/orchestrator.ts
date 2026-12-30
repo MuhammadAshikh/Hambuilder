@@ -1212,7 +1212,7 @@ async function executeGenerationRun(
 				const hasRemainingEntryGroup = pendingFileGroups
 					.slice(wStart)
 					.some((item) => item.group.layer === "entry");
-				const entrySlotReserve = firstLayer !== "entry" && hasRemainingEntryGroup ? 2 : 0;
+				const entrySlotReserve = firstLayer !== "entry" && hasRemainingEntryGroup ? 3 : 0;
 				const remainingGroupsInStage = Math.max(1, pendingFileGroups.length - (wStart - wave.length) - (entrySlotReserve > 0 ? 1 : 0));
 				activePhaseKey = wave.length === 1 ? `files_${wave[0].group.groupKey}` : "files";
 				await emitStage("planning_files", {
@@ -1910,7 +1910,11 @@ async function finalizeAndCommit(
 			// 1. Repair syntax, placeholder, and duplicate-shell errors in affected files only.
 			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs, ...check.nestedShellErrors];
 			if (codeErrors.length > 0) {
-				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))];
+				const priorityScore = (p: string) =>
+					p === "src/App.tsx" ? 0 : p === "src/auth/AuthGate.tsx" ? 1 : p === "src/Home.tsx" ? 2 : p.startsWith("src/server/") ? 3 : 4;
+				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))].sort(
+					(a, b) => priorityScore(a) - priorityScore(b),
+				);
 				for (let idx = 0; idx < brokenPaths.length; idx++) {
 					const path = brokenPaths[idx];
 					if (input.protectedPaths.includes(path)) continue;

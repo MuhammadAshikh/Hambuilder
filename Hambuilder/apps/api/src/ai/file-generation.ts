@@ -623,59 +623,71 @@ export async function repairImportProblems(
 	const packageJson = files.find((file) => file.path === "package.json")?.content ?? (await input.readExisting("package.json"));
 	const declared = declaredPackageNames(packageJson);
 	const filesByPath = new Map(files.map((file) => [file.path, file.content]));
+	const existingFilesByPath = new Map<string, string>();
 	await Promise.all(
 		input.existingPaths
 			.filter((path) => !deletePaths.includes(path) && !filesByPath.has(path) && /\.(?:ts|tsx|js|jsx|mjs)$/i.test(path))
 			.map(async (path) => {
 				const existing = await input.readExisting(path);
-				if (existing !== null) filesByPath.set(path, existing);
+				if (existing !== null) {
+					filesByPath.set(path, existing);
+					existingFilesByPath.set(path, existing);
+				}
 			}),
 	);
-	const problems = new Map<string, string[]>();
-	for (const file of files) {
-		const found = findImportProblems(file, knownPaths, declared, filesByPath);
-		if (found.length > 0) problems.set(file.path, found);
-	}
-	if (problems.size === 0) return files;
 
-	const repairTargets = [...problems.keys()].slice(0, 8);
-	const repairedContents = new Map<string, string>();
-	let nextIdx = 0;
-	const workers = Array.from(
-		{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, repairTargets.length) },
-		async () => {
-			while (nextIdx < repairTargets.length) {
-				const path = repairTargets[nextIdx++];
-				const file = files.find((item) => item.path === path);
-				const found = problems.get(path);
-				if (!file || !found) continue;
-				input.onActivity?.({ kind: "repair", path: file.path });
-				const planned = plan.files.find((item) => item.path === file.path) ?? {
-					path: file.path,
-					action: "edit" as const,
-					purpose: "",
-					interface: "",
-				};
-				const hasUnlistedPkg = found.some((m) => m.includes("not listed in package.json dependencies"));
-				const pkgGuidance = hasUnlistedPkg
-					? "\nDependency auto-sync already ran and could not pin missing package(s) (common with @radix-ui/* React 19 peer conflicts or server-only SDKs). Remove those unpinned package imports and replace them cleanly with pure React + Tailwind CSS (createPortal/state) or already-declared packages in package.json."
-					: "";
-				const content = await writeFile(apiKey, input, plan, planned, file.content, signal, `${found.join("\n")}${pkgGuidance}`);
-				repairedContents.set(file.path, content);
-			}
-		},
-	);
-	await Promise.all(workers);
-	const repaired = files.map((file) => {
-		const updated = repairedContents.get(file.path);
-		return updated !== undefined ? { path: file.path, content: updated } : file;
-	});
-	const repairedByPath = new Map(repaired.map((file) => [file.path, file.content]));
-	const remaining = repaired.flatMap((file) => findImportProblems(file, knownPaths, declared, repairedByPath));
+	let currentFiles = [...files];
+	for (let pass = 0; pass < 2; pass++) {
+		const passMap = new Map<string, string>(existingFilesByPath);
+		for (const f of currentFiles) passMap.set(f.path, f.content);
+		const problems = new Map<string, string[]>();
+		for (const file of currentFiles) {
+			const found = findImportProblems(file, knownPaths, declared, passMap);
+			if (found.length > 0) problems.set(file.path, found);
+		}
+		if (problems.size === 0) return currentFiles;
+
+		const repairTargets = [...problems.keys()].slice(0, pass === 0 ? 14 : 6);
+		const repairedContents = new Map<string, string>();
+		let nextIdx = 0;
+		const workers = Array.from(
+			{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, repairTargets.length) },
+			async () => {
+				while (nextIdx < repairTargets.length) {
+					const path = repairTargets[nextIdx++];
+					const file = currentFiles.find((item) => item.path === path);
+					const found = problems.get(path);
+					if (!file || !found) continue;
+					input.onActivity?.({ kind: "repair", path: file.path });
+					const planned = plan.files.find((item) => item.path === file.path) ?? {
+						path: file.path,
+						action: "edit" as const,
+						purpose: "",
+						interface: "",
+					};
+					const hasUnlistedPkg = found.some((m) => m.includes("not listed in package.json dependencies"));
+					const pkgGuidance = hasUnlistedPkg
+						? "\nDependency auto-sync already ran and could not pin missing package(s) (common with @radix-ui/* React 19 peer conflicts or server-only SDKs). Remove those unpinned package imports and replace them cleanly with pure React + Tailwind CSS (createPortal/state) or already-declared packages in package.json."
+						: "";
+					const content = await writeFile(apiKey, input, plan, planned, file.content, signal, `${found.join("\n")}${pkgGuidance}`);
+					repairedContents.set(file.path, content);
+				}
+			},
+		);
+		await Promise.all(workers);
+		currentFiles = currentFiles.map((file) => {
+			const updated = repairedContents.get(file.path);
+			return updated !== undefined ? { path: file.path, content: updated } : file;
+		});
+	}
+
+	const finalMap = new Map<string, string>(existingFilesByPath);
+	for (const f of currentFiles) finalMap.set(f.path, f.content);
+	const remaining = currentFiles.flatMap((file) => findImportProblems(file, knownPaths, declared, finalMap));
 	if (remaining.length > 0) {
 		console.warn(JSON.stringify({ event: "app_import_problems_remaining", count: remaining.length, first: remaining[0] }));
 	}
-	return repaired;
+	return currentFiles;
 }
 
 function resolveProjectImport(from: string, spec: string, known: Set<string>): string | null {

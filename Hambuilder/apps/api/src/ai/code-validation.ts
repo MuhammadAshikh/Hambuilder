@@ -750,10 +750,10 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 				const parts = rawPath.slice("/api/".length).split("/").filter(Boolean);
 				const seg = parts[0]?.toLowerCase() ?? "";
 				if (declaredRoutes.some((pattern) => routePatternMatches(pattern, rawPath))) {
-					// When schema tables exist, non-nested single-resource GET/POST paths that do not map to any table break in live preview.
-					if (tableNames.size > 0 && parts.length === 1 && seg && !canResolvePreviewTable(seg)) {
+					// When schema tables exist, endpoints whose root path segment does not map to any table break in live preview.
+					if (tableNames.size > 0 && seg && !canResolvePreviewTable(seg)) {
 						errors.push(
-							`${file.path}: calls "${rawPath}" which has no matching SQLite table for live preview (available tables: ${[...tableNames].slice(0, 15).join(", ")}). Name the endpoint after the exact table (/api/<table_name>) so preview and production match.`,
+							`${file.path}: calls "${rawPath}" whose root segment "${seg}" has no matching SQLite table for live preview (available tables: ${[...tableNames].slice(0, 15).join(", ")}). Fetch directly from exact table endpoints (/api/<table_name>) and compute aggregates client-side so preview and production match.`,
 						);
 					}
 					continue;
@@ -1139,6 +1139,22 @@ function findServerSqlColumnProblems(
 
 	const errors: string[] = [];
 	const seenErrors = new Set<string>();
+	const allowedTables = new Set<string>([
+		...tableColumns.keys(),
+		...RESERVED_TABLE_NAMES,
+		"sqlite_master",
+		"sqlite_schema",
+		"sqlite_temp_master",
+		"sqlite_sequence",
+	]);
+	const reportMissingTable = (tableName: string) => {
+		const key = `missing_table:${tableName}`;
+		if (seenErrors.has(key)) return;
+		seenErrors.add(key);
+		errors.push(
+			`${file.path}: SQL query references nonexistent table "${tableName}" (existing schema tables: ${[...tableColumns.keys()].join(", ")}). Query ONLY tables defined in migrations/*.sql.`,
+		);
+	};
 	const report = (tableName: string, badCol: string, validCols: Set<string>) => {
 		const key = `${tableName}:${badCol}`;
 		if (seenErrors.has(key)) return;
@@ -1151,6 +1167,17 @@ function findServerSqlColumnProblems(
 	for (const rawSql of sqlLiterals) {
 		for (const stmt of splitSqlStatements(rawSql)) {
 			const normalized = stmt.replace(/--[^\n]*/g, " ").replace(/\s+/g, " ").trim();
+			const scrubbed = normalized.replace(/'(?:[^']|'')*'/g, "''");
+
+			// 0. Ensure every table referenced in FROM / JOIN / INTO / UPDATE exists in migrations/*.sql (catches hallucinated `workspaces` etc.).
+			for (const tblMatch of scrubbed.matchAll(
+				/\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b/gi,
+			)) {
+				const tbl = (tblMatch[1] ?? tblMatch[2] ?? tblMatch[3] ?? tblMatch[4] ?? "").toLowerCase();
+				if (tbl && !tbl.startsWith("sqlite_") && !tbl.startsWith("pragma_") && !allowedTables.has(tbl)) {
+					reportMissingTable(tbl);
+				}
+			}
 
 			// 1. INSERT INTO <table> (<col1>, <col2>, ...)
 			const insertMatch =
@@ -1378,6 +1405,24 @@ export function findNestedShellProblems(
 	for (const dupAuth of dupAuthGates) {
 		problems.push(
 			`${dupAuth}: duplicates src/auth/AuthGate.tsx, while src/App.tsx imports src/auth/AuthGate.tsx. Move sign-in UI styling into src/auth/AuthGate.tsx and stop importing or duplicating ${dupAuth}.`,
+		);
+	}
+
+	// Detect combined Marketing/Showcase + Dashboard apps where starter src/App.tsx still blocks unauthenticated visitors behind <AuthGate>.
+	const appTsx = filesByPath.get("src/App.tsx") ?? "";
+	const hasPublicShowcaseFile = [...filesByPath.keys()].some((p) =>
+		/(?:ShowcasePage|MarketingPage|LandingPage|HeroBanner|HeroSection|CheckoutSimulator)\.(?:tsx|jsx)$/i.test(p),
+	);
+	const homeTsx = filesByPath.get("src/Home.tsx") ?? "";
+	const hasPublicToggle = /Open Dashboard|Try live checkout/i.test(`${homeTsx}\n${[...filesByPath.values()].join("\n").slice(0, 6000)}`);
+	if (
+		appTsx &&
+		(hasPublicShowcaseFile || hasPublicToggle) &&
+		/<AuthGate\b[^>]*>[\s\S]*?<Home\b/.test(appTsx) &&
+		!/(?:mode|showDashboard|dashboardOpen|view)\b/.test(appTsx)
+	) {
+		problems.push(
+			`src/App.tsx: wraps the entire app inside <AuthGate> even though public Marketing/Showcase views exist ("Open Dashboard" should unlock Dashboard behind AuthGate). Edit src/App.tsx to render the unauthenticated full-bleed Marketing showcase first and wrap ONLY Dashboard mode inside <AuthGate>.`,
 		);
 	}
 

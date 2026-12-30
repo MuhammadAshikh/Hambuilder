@@ -89,6 +89,38 @@ describe("generation rules by project mode and UI/UX priority", () => {
 		expect(rules).toContain("NO global session middleware before registerAppRoutes(app)");
 	});
 
+	it("flags nonexistent SQL tables, synthetic multi-segment analytics routes, and AuthGate-blocked Marketing entrypoints", () => {
+		const sqlAndRouteErrors = findBackendIntegrationProblems([
+			{
+				path: "migrations/0003_payments.sql",
+				content: "CREATE TABLE payments (id TEXT PRIMARY KEY NOT NULL, amount INTEGER NOT NULL);",
+			},
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{
+				path: "src/server/routes.ts",
+				content:
+					'import { requireUser } from "./auth"; export function registerAppRoutes(app: any) { app.get("/api/dashboard/volume/30d", requireUser, async (c: any) => { const w = await c.env.DB.prepare("SELECT id FROM workspaces LIMIT 1").first(); return c.json(w); }); }',
+			},
+			{
+				path: "src/Home.tsx",
+				content: 'import { call } from "./lib/api"; export function Home() { void call("/api/dashboard/volume/30d"); return null; }',
+			},
+		]);
+		expect(sqlAndRouteErrors.some((m) => m.includes('nonexistent table "workspaces"'))).toBe(true);
+		expect(sqlAndRouteErrors.some((m) => m.includes("/api/dashboard/volume/30d"))).toBe(true);
+
+		const showcaseFiles = [
+			{
+				path: "src/App.tsx",
+				content: 'import { AuthGate } from "./auth/AuthGate"; import { Home } from "./Home"; export default function App() { return <AuthGate>{(user, signOut) => <Home user={user} onSignOut={signOut} />}</AuthGate>; }',
+			},
+			{ path: "src/components/showcase/Hero.tsx", content: "export function Hero() { return <section />; }" },
+			{ path: "src/Home.tsx", content: 'export function Home() { return <button>Open Dashboard</button>; }' },
+		];
+		const appGateIssues = findNestedShellProblems(showcaseFiles, new Set(showcaseFiles.map((f) => f.path)));
+		expect(appGateIssues.some((m) => m.includes("src/App.tsx: wraps the entire app inside <AuthGate>"))).toBe(true);
+	});
+
 	it("respects explicit user requests to defocus UI/UX and focus elsewhere", () => {
 		const defocusPrompts = [
 			"Defocus UI and focus on database ledger invariants",

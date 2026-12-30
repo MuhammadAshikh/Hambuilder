@@ -402,6 +402,8 @@ export function asArray<T = unknown>(value: unknown): T[] {
   return [];
 }
 
+export const normalizeList = asArray;
+
 export class ApiError extends Error {
   readonly status: number;
   readonly fieldErrors: Record<string, string>;
