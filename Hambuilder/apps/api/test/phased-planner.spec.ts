@@ -8,6 +8,7 @@ import {
 	planArchitecture,
 	planBackendFiles,
 	planFileGroupAdaptive,
+	resolveArchitectureModuleGroupCycles,
 	scopedPlanForFile,
 	splitBackendGroup,
 	splitRequirementChunk,
@@ -613,6 +614,27 @@ describe("phased planner", () => {
 				reqs,
 			),
 		).toThrow(/circular/i);
+
+		const repairedGroups = resolveArchitectureModuleGroupCycles([
+			{ groupKey: "marketing-page-shell", layer: "pages", description: "Shell", targetPaths: ["src/pages/Showcase.tsx"], dependsOn: ["marketing-hero-simulator"] },
+			{ groupKey: "marketing-hero-simulator", layer: "ui", description: "Hero", targetPaths: ["src/components/Hero.tsx"], dependsOn: ["marketing-page-shell"] },
+		]);
+		const acyclic = validateArchitecturePlanConsistency(
+			{
+				summary: "Resolved Cycle",
+				designTokens: "",
+				dataModel: [],
+				apiContracts: [],
+				authAndSecurity: { authRequired: false, rules: [], secretNames: [] },
+				sharedTypes: [],
+				moduleGroups: repairedGroups,
+			},
+			reqs,
+		);
+		expect(acyclic.moduleGroups.find((g) => g.groupKey === "marketing-hero-simulator")?.dependsOn).toEqual([]);
+		expect(acyclic.moduleGroups.find((g) => g.groupKey === "marketing-page-shell")?.dependsOn).toEqual([
+			"marketing-hero-simulator",
+		]);
 
 		expect(() =>
 			validateArchitecturePlanConsistency(

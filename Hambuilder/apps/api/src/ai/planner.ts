@@ -1886,6 +1886,77 @@ function stripInlinePrimaryKey(colSpec: string): string {
 	return /\bNOT\s+NULL\b/i.test(cleaned) ? cleaned : `${cleaned} NOT NULL`.trim();
 }
 
+const ARCH_LAYER_RANK: Record<ArchitecturePlan["moduleGroups"][number]["layer"], number> = {
+	shared: 0,
+	ui: 1,
+	pages: 2,
+	entry: 3,
+};
+
+// Deterministically breaks conceptual mutual/cyclic dependsOn edges between moduleGroups (e.g. page-shell <-> widget)
+// so downstream dependency-ordered file planning proceeds as a strict DAG, while real file import cycles use resolvePlannedFileCycles.
+export function resolveArchitectureModuleGroupCycles(
+	groups: ArchitecturePlan["moduleGroups"],
+	onActivity?: PlannerCallContext["onActivity"],
+): ArchitecturePlan["moduleGroups"] {
+	const knownKeys = new Set(groups.map((g) => g.groupKey));
+	const byKey = new Map<string, ArchitecturePlan["moduleGroups"][number]>();
+	const current = groups.map((g) => {
+		const cleanedDeps = (g.dependsOn ?? []).filter((dep) => dep !== g.groupKey && knownKeys.has(dep));
+		const next = { ...g, dependsOn: [...new Set(cleanedDeps)] };
+		byKey.set(next.groupKey, next);
+		return next;
+	});
+
+	const resolvedCycles: string[] = [];
+	let guard = current.length * 4 + 4;
+	while (guard-- > 0) {
+		const graph = new Map<string, string[]>();
+		for (const g of current) {
+			graph.set(g.groupKey, [...(g.dependsOn ?? [])]);
+		}
+		const cycle = detectCycleInGraph(graph);
+		if (!cycle || cycle.length < 2) break;
+
+		resolvedCycles.push(cycle.join(" -> "));
+		// Pick the edge (u -> v) along the cycle most likely to be inverted:
+		// 1) lower architectural layer pointing to higher layer (e.g. ui -> pages),
+		// 2) edge pointing back into a *-shell/*-layout group,
+		// 3) backward edge in declaration order.
+		let bestIdx = 0;
+		let bestScore = -1;
+		const indexOfKey = new Map(current.map((g, i) => [g.groupKey, i]));
+		for (let i = 0; i < cycle.length - 1; i++) {
+			const uKey = cycle[i];
+			const vKey = cycle[i + 1];
+			const u = byKey.get(uKey);
+			const v = byKey.get(vKey);
+			if (!u || !v) continue;
+			let score = 0;
+			if (ARCH_LAYER_RANK[u.layer] < ARCH_LAYER_RANK[v.layer]) score += 100;
+			if (/(?:^|-)(?:shell|layout|page-shell)$/i.test(vKey) && !/(?:^|-)(?:shell|layout|page-shell)$/i.test(uKey)) score += 30;
+			if ((indexOfKey.get(uKey) ?? 0) > (indexOfKey.get(vKey) ?? 0)) score += 10;
+			if (score > bestScore) {
+				bestScore = score;
+				bestIdx = i;
+			}
+		}
+
+		const dropFrom = byKey.get(cycle[bestIdx]);
+		const dropTo = cycle[bestIdx + 1];
+		if (!dropFrom) break;
+		dropFrom.dependsOn = (dropFrom.dependsOn ?? []).filter((d) => d !== dropTo);
+	}
+
+	if (resolvedCycles.length > 0) {
+		onActivity?.({
+			kind: "repair",
+			message: `Resolved circular architecture module group dependency (${resolvedCycles[0]})`,
+		});
+	}
+	return current;
+}
+
 export function validateArchitecturePlanConsistency(
 	plan: ArchitecturePlan,
 	requirements: RequirementsRecord,
@@ -2341,6 +2412,7 @@ async function planArchitectureDomainOnce(
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Place frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx—NEVER emit src/client/, src/ui/, or src/shared/ paths, and never assign overlapping component file paths or duplicate basenames across different domains.",
 		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
 		"Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
+		"For moduleGroups[].dependsOn, keep dependencies strictly one-way (shared <- ui <- pages <- entry); child widgets must NEVER also depend on their parent page shell in dependsOn (only one direction, never circular).",
 		...generationRules(ctx.mode, ctx.prompt),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	]
@@ -2852,7 +2924,14 @@ export async function planArchitecture(
 		});
 		const initial = await generateArchitectureBlueprint(apiKey, ctx, requirements, options, coordinator);
 		if (initial.fullPlan) {
-			const validated = validateArchitecturePlanConsistency(initial.fullPlan, requirements, ctx.mode);
+			const validated = validateArchitecturePlanConsistency(
+				{
+					...initial.fullPlan,
+					moduleGroups: resolveArchitectureModuleGroupCycles(initial.fullPlan.moduleGroups, ctx.onActivity),
+				},
+				requirements,
+				ctx.mode,
+			);
 			const detected =
 				ctx.mode === "frontend" ? [] : analyzeBackendCapabilities(requirements, validated, ctx.prompt);
 			return { ...validated, ...(detected.length ? { unsupportedCapabilities: detected } : {}) };
@@ -3043,7 +3122,10 @@ export async function planArchitecture(
 			apiContracts: collectedDetails.flatMap((d) => d.apiContracts),
 			authAndSecurity: blueprint.authAndSecurity,
 			sharedTypes: blueprint.sharedTypes,
-			moduleGroups: collectedDetails.flatMap((d) => d.moduleGroups),
+			moduleGroups: resolveArchitectureModuleGroupCycles(
+				collectedDetails.flatMap((d) => d.moduleGroups),
+				ctx.onActivity,
+			),
 			integrationRules: blueprint.integrationRules,
 			unsupportedCapabilities:
 				ctx.mode === "frontend"
