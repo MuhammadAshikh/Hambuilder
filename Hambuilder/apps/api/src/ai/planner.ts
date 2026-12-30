@@ -2343,6 +2343,10 @@ async function planArchitectureDomainOnce(
 		.filter(Boolean)
 		.join("\n");
 
+	const siblingTargetPaths = blueprint.domains
+		.filter((d) => d.domainKey !== domain.domainKey && !domain.domainKey.startsWith(`${d.domainKey}_`))
+		.flatMap((d) => d.targetPaths)
+		.filter((p) => !domain.targetPaths.includes(p));
 	const baseUserParts = [
 		`Global architecture blueprint:\n${JSON.stringify({
 			summary: blueprint.summary,
@@ -2350,6 +2354,7 @@ async function planArchitectureDomainOnce(
 			authAndSecurity: blueprint.authAndSecurity,
 			sharedTypes: blueprint.sharedTypes,
 			integrationRules: blueprint.integrationRules,
+			...(siblingTargetPaths.length > 0 ? { reservedOtherDomainPaths: [...new Set(siblingTargetPaths)].slice(0, 40) } : {}),
 		})}`,
 		priorPlanned &&
 		(priorPlanned.tables.length > 0 || priorPlanned.routes.length > 0 || (priorPlanned.targetPaths?.length ?? 0) > 0)
@@ -3768,6 +3773,15 @@ async function planFileGroupOnce(
 			return `- ${f.path}: ${sig.length > 220 ? `${sig.slice(0, 217)}...` : sig}`;
 		})
 		.join("\n");
+	const backendPathSet = new Set(backendFiles.map((f) => f.path));
+	const reservedSiblingPaths = [
+		...new Set(
+			architecture.moduleGroups
+				.filter((m) => m.groupKey !== group.groupKey)
+				.flatMap((m) => m.targetPaths)
+				.filter((p) => !backendPathSet.has(p) && !group.targetPaths.includes(p)),
+		),
+	];
 	const priorFilesSummary = (fileBudget?.priorFiles ?? [])
 		.slice(0, 75)
 		.map((f) => {
@@ -3779,6 +3793,9 @@ async function planFileGroupOnce(
 		`Module group: ${group.groupKey} (layer: ${group.layer})`,
 		`Group goal: ${group.description}`,
 		group.targetPaths.length ? `Target paths in this group: ${group.targetPaths.join(", ")}` : "",
+		reservedSiblingPaths.length
+			? `Paths reserved for other groups (DO NOT create competing duplicates): ${reservedSiblingPaths.join(", ")}`
+			: "",
 		`Design tokens: ${architecture.designTokens}`,
 		`Auth & security: ${JSON.stringify(architecture.authAndSecurity)}`,
 		`Shared types: ${JSON.stringify(architecture.sharedTypes)}`,

@@ -113,4 +113,35 @@ describe("findUnrenderedComponents", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+
+	it("skips orphaned duplicate Header/CommandMenu files when App.tsx already mounts AppShell chrome", async () => {
+		const dupPlan = {
+			summary: "Linear UI",
+			files: [
+				{ path: "src/App.tsx", action: "edit", purpose: "", interface: "" },
+				{ path: "src/components/shell/AppShell.tsx", action: "create", purpose: "", interface: "" },
+				{ path: "src/components/shell/TopHeader.tsx", action: "create", purpose: "", interface: "" },
+				{ path: "src/components/shell/Header.tsx", action: "create", purpose: "", interface: "" },
+				{ path: "src/components/overlays/CommandPalette.tsx", action: "create", purpose: "", interface: "" },
+				{ path: "src/components/overlays/CommandMenu.tsx", action: "create", purpose: "", interface: "" },
+			],
+		} as never;
+		const files = [
+			{
+				path: "src/App.tsx",
+				content: 'import { AppShell } from "./components/shell/AppShell";\nexport default function App() { return <AppShell />; }',
+			},
+			{
+				path: "src/components/shell/AppShell.tsx",
+				content:
+					'import { TopHeader } from "./TopHeader";\nimport { CommandPalette } from "../overlays/CommandPalette";\nexport function AppShell() { return null; }',
+			},
+			{ path: "src/components/shell/TopHeader.tsx", content: "export function TopHeader() { return null; }" },
+			{ path: "src/components/shell/Header.tsx", content: "export function Header() { return null; }" },
+			{ path: "src/components/overlays/CommandPalette.tsx", content: "export function CommandPalette() { return null; }" },
+			{ path: "src/components/overlays/CommandMenu.tsx", content: "export function CommandMenu() { return null; }" },
+		];
+		const known = new Set(files.map((f) => f.path));
+		expect(await findUnrenderedComponents(inputWith(), dupPlan, files, known)).toEqual([]);
+	});
 });

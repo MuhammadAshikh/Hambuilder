@@ -231,6 +231,11 @@ export function findImportProblems(
 			const resolved = resolveLocalModulePath(file.path, binding.specifier, knownPaths);
 			if (!resolved || !isSourceFilePath(resolved) || resolved.endsWith(".d.ts")) continue;
 			const summary = getExports(resolved);
+			if (/[^\x00-\x7F]/.test(binding.importedName)) {
+				problems.push(
+					`${file.path}: import specifier "${binding.importedName}" from "${binding.specifier}" contains non-ASCII characters. Replace with a valid ASCII English identifier.`,
+				);
+			}
 			if (!summary) continue;
 			if (binding.kind === "default") {
 				if (!summary.hasDefault) {
@@ -241,6 +246,15 @@ export function findImportProblems(
 			} else if (!summary.hasStarReexport && !summary.names.has(binding.importedName)) {
 				problems.push(
 					`${file.path}: imports "${binding.importedName}" from "${binding.specifier}" (${resolved}), which does not export "${binding.importedName}". Fix the import in ${file.path} or export "${binding.importedName}" from ${resolved}.`,
+				);
+			}
+		}
+	}
+	for (const binding of collectLocalValueImports(file)) {
+		if (!binding.specifier.startsWith("./") && !binding.specifier.startsWith("../") && !binding.specifier.startsWith("@/")) {
+			if (/[^\x00-\x7F]/.test(binding.importedName)) {
+				problems.push(
+					`${file.path}: imports non-ASCII identifier "${binding.importedName}" from "${binding.specifier}". Replace with the valid ASCII English export name (e.g. Minus, Search, Check).`,
 				);
 			}
 		}
@@ -892,11 +906,12 @@ export function formatTypeScriptContractSummary(
 }
 
 const SHELL_CHROME_PATH_RE = /(?:^|\/)(?:Sidebar|HeaderBar|AppHeader|TopHeader|TopBar|FooterBar|Footer)\.(?:tsx|jsx)$/i;
+const HEADER_BAR_PATH_RE = /(?:^|\/)(?:Header|HeaderBar|AppHeader|TopHeader|TopBar|FilterDisplayBar|FilterSubBar)\.(?:tsx|jsx)$/i;
 const SHELL_ROOT_PATH_RE = /^(?:src\/(?:App|Home)\.tsx|src\/components\/.*AppShell\.tsx)$/;
 const PAGE_VIEW_PATH_RE = /^src\/(?:pages|views)\/.*\.(?:tsx|jsx)$/;
 
 // Flags pages rendered inside an existing AppShell/App that also import their own Sidebar/Header/Footer,
-// preventing nested double-sidebar / triple-header layouts.
+// and root files that directly mount multiple competing Headers/FilterBars alongside AppShell.
 export function findNestedShellProblems(
 	files: { path: string; content: string }[],
 	knownPaths: ReadonlySet<string>,
@@ -923,12 +938,22 @@ export function findNestedShellProblems(
 
 	const problems: string[] = [];
 	for (const path of filesByPath.keys()) {
-		if (!PAGE_VIEW_PATH_RE.test(path)) continue;
-		const chromeDeps = resolvedImportsOf(path).filter((dep) => SHELL_CHROME_PATH_RE.test(dep));
-		if (chromeDeps.length > 0) {
-			problems.push(
-				`${path}: renders duplicate navigation chrome (${chromeDeps.join(", ")}) even though the parent shell already renders the sidebar/header/footer chrome. Remove Sidebar, Header, HeaderBar, Footer, and any empty IssueDetailPanel wrapper from ${path} so it renders ONLY the inner main content.`,
-			);
+		if (PAGE_VIEW_PATH_RE.test(path)) {
+			const chromeDeps = resolvedImportsOf(path).filter((dep) => SHELL_CHROME_PATH_RE.test(dep));
+			if (chromeDeps.length > 0) {
+				problems.push(
+					`${path}: renders duplicate navigation chrome (${chromeDeps.join(", ")}) even though the parent shell already renders the sidebar/header/footer chrome. Remove Sidebar, Header, HeaderBar, Footer, and any empty IssueDetailPanel wrapper from ${path} so it renders ONLY the inner main content.`,
+				);
+			}
+		} else if (path === "src/App.tsx" || path === "src/Home.tsx") {
+			const deps = resolvedImportsOf(path);
+			const usesAppShell = deps.some((dep) => /AppShell\.tsx$/i.test(dep));
+			const extraHeaderDeps = deps.filter((dep) => HEADER_BAR_PATH_RE.test(dep));
+			if (usesAppShell && extraHeaderDeps.length > 0) {
+				problems.push(
+					`${path}: renders AppShell AND extra header/filter bars (${extraHeaderDeps.join(", ")}), stacking duplicate toolbars. Keep the header/filter bar solely inside AppShell and remove extra Header/FilterDisplayBar mounts from ${path}.`,
+				);
+			}
 		}
 	}
 	return problems;

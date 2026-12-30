@@ -1489,7 +1489,12 @@ async function runWavesAndCommit(
 				addContractFile(f.path);
 			}
 		}
-		const summary = formatTypeScriptContractSummary(orderedContractFiles.slice(0, 14));
+		for (const f of ordered.files) {
+			if (f.wave < planned.wave) {
+				addContractFile(f.path);
+			}
+		}
+		const summary = formatTypeScriptContractSummary(orderedContractFiles.slice(0, 18));
 		return summary
 			? `Generated upstream TypeScript exports & component/hook signatures (MATCH these exact export names, prop names, and field names):\n${summary}`
 			: "";

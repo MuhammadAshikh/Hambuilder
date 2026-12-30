@@ -645,6 +645,32 @@ function resolveProjectImport(from: string, spec: string, known: Set<string>): s
 	return null;
 }
 
+const DUPLICATE_CHROME_BASENAME_RE =
+	/^(?:Sidebar|Header|TopHeader|HeaderBar|AppHeader|Footer|AppShell|FilterBar|FilterPanel|FilterDisplayBar|FilterSubBar|CommandMenu|CommandPalette)\.(?:tsx|jsx)$/i;
+
+function computeReachedFiles(
+	entries: string[],
+	knownPaths: Set<string>,
+	loadContent: (path: string) => Promise<string | null>,
+): Promise<Set<string>> {
+	return (async () => {
+		const reached = new Set<string>();
+		const queue = entries.filter((entry) => knownPaths.has(entry));
+		while (queue.length > 0) {
+			const path = queue.shift() as string;
+			if (reached.has(path)) continue;
+			reached.add(path);
+			const text = await loadContent(path);
+			if (!text) continue;
+			for (const { specifier } of importSpecifiersOf(text)) {
+				const target = resolveProjectImport(path, specifier, knownPaths);
+				if (target && !reached.has(target)) queue.push(target);
+			}
+		}
+		return reached;
+	})();
+}
+
 // Finds new components that no entry screen reaches through imports, so the user would never see them.
 export async function findUnrenderedComponents(
 	input: GenerationInput,
@@ -658,23 +684,26 @@ export async function findUnrenderedComponents(
 		return contents.get(path) ?? null;
 	};
 	const entries = input.mode === "frontend" ? ["src/App.tsx"] : ["src/App.tsx", "src/Home.tsx"];
-	const reached = new Set<string>();
-	const queue = entries.filter((entry) => knownPaths.has(entry));
-	while (queue.length > 0) {
-		const path = queue.shift() as string;
-		if (reached.has(path)) continue;
-		reached.add(path);
-		const text = await loadContent(path);
-		if (!text) continue;
-		for (const { specifier } of importSpecifiersOf(text)) {
-			const target = resolveProjectImport(path, specifier, knownPaths);
-			if (target && !reached.has(target)) queue.push(target);
-		}
-	}
+	const reached = await computeReachedFiles(entries, knownPaths, loadContent);
+	const appAlreadyMountedShell = [...reached].some((p) => /\/(?:AppShell|Sidebar)\.(?:tsx|jsx)$/i.test(p));
+	const reachedHasHeader = [...reached].some((p) => /\/(?:Header|TopHeader|HeaderBar|AppHeader|FilterDisplayBar)\.(?:tsx|jsx)$/i.test(p));
+	const reachedHasPalette = [...reached].some((p) => /\/(?:CommandPalette|CommandMenu)\.(?:tsx|jsx)$/i.test(p));
+
 	return plan.files
 		.filter((item) => item.action === "create" && /^src\/.+\.tsx$/.test(item.path))
 		.filter((item) => !entries.includes(item.path) && item.path !== "src/main.tsx" && !(input.protectedPaths ?? []).includes(item.path))
 		.filter((item) => knownPaths.has(item.path) && !reached.has(item.path))
+		.filter((item) => {
+			if (!appAlreadyMountedShell) return true;
+			const base = item.path.split("/").pop() ?? "";
+			// When App/Home already mounts an active AppShell, do not force-wire orphaned competing headers/sidebars/menus onto it.
+			if (DUPLICATE_CHROME_BASENAME_RE.test(base)) {
+				if (/command/i.test(base) && !reachedHasPalette) return true;
+				if (/header|filter/i.test(base) && !reachedHasHeader) return true;
+				return false;
+			}
+			return true;
+		})
 		.map((item) => item.path);
 }
 

@@ -231,5 +231,33 @@ describe("one import parser", () => {
 		const problems = findNestedShellProblems(files, known);
 		expect(problems).toHaveLength(1);
 		expect(problems[0]).toContain("src/pages/IssuesPage.tsx: renders duplicate navigation chrome");
+
+		const stackedRootFiles = [
+			{
+				path: "src/App.tsx",
+				content:
+					'import { AppShell } from "./components/shell/AppShell";\nimport { Header } from "./components/shell/Header";\nimport { FilterDisplayBar } from "./components/workspace/FilterDisplayBar";\nexport default function App() { return <AppShell><Header /><FilterDisplayBar /></AppShell>; }',
+			},
+			{ path: "src/components/shell/AppShell.tsx", content: 'import { Sidebar } from "./Sidebar";\nexport function AppShell() { return null; }' },
+			{ path: "src/components/shell/Sidebar.tsx", content: "export function Sidebar() { return null; }" },
+			{ path: "src/components/shell/Header.tsx", content: "export function Header() { return null; }" },
+			{ path: "src/components/workspace/FilterDisplayBar.tsx", content: "export function FilterDisplayBar() { return null; }" },
+		];
+		const stackedProblems = findNestedShellProblems(stackedRootFiles, new Set(stackedRootFiles.map((f) => f.path)));
+		expect(stackedProblems).toHaveLength(1);
+		expect(stackedProblems[0]).toContain("renders AppShell AND extra header/filter bars");
+	});
+
+	it("flags non-ASCII import specifiers (e.g. Cyrillic Минус from lucide-react) immediately", () => {
+		const problems = findImportProblems(
+			{
+				path: "src/lib/icons.ts",
+				content: 'import { Search, Минус } from "lucide-react";',
+			},
+			new Set(["src/lib/icons.ts"]),
+			new Set(["lucide-react"]),
+		);
+		expect(problems).toHaveLength(1);
+		expect(problems[0]).toContain("non-ASCII identifier");
 	});
 });
