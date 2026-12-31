@@ -4,6 +4,7 @@ import {
 	type AiCallReserveHook,
 	ANTHROPIC_MODEL,
 	AiGenerationError,
+	type DatabaseDialect,
 	generationRules,
 	selectDesignDirection,
 	shouldPrioritizeUiUx,
@@ -71,6 +72,43 @@ export const requirementItemSchema = z.object({
 
 export type RequirementItem = z.infer<typeof requirementItemSchema>;
 
+export const requiredPageSchema = z.union([
+	z.object({
+		route: z.string().trim().min(1).max(120),
+		title: z.string().trim().min(1).max(80),
+		layout: z.enum(["public", "auth", "dashboard", "detail"]).optional(),
+		purpose: z
+			.string()
+			.trim()
+			.max(240)
+			.nullish()
+			.transform((v) => v ?? ""),
+	}),
+	z
+		.string()
+		.trim()
+		.min(1)
+		.max(240)
+		.transform((raw) => {
+			const parts = raw.split(/\s+[-–—:]\s+/, 2);
+			const first = parts[0]?.trim() ?? raw;
+			const isRoute = first.startsWith("/");
+			const route = isRoute
+				? first
+				: `/${first
+						.toLowerCase()
+						.replace(/[^a-z0-9]+/g, "-")
+						.replace(/^-|-$/g, "") || "home"}`;
+			return {
+				route,
+				title: (isRoute ? parts[1] ?? first.slice(1) : first).slice(0, 80) || "Page",
+				purpose: (parts[1] ?? raw).slice(0, 240),
+			};
+		}),
+]);
+
+export type RequiredPageSpec = z.infer<typeof requiredPageSchema>;
+
 export const requirementsRecordSchema = z.object({
 	appTitle: z.string().trim().min(1).max(160),
 	summary: z.string().trim().min(1).max(4000),
@@ -81,6 +119,8 @@ export const requirementsRecordSchema = z.object({
 	authRequired: z.boolean().default(false),
 	storageRequired: z.boolean().default(false),
 	visualRequirements: z.array(z.string().trim().min(1).max(800)).max(40).default([]),
+	requiredPages: z.array(requiredPageSchema).max(24).optional(),
+	motionRequirements: z.array(z.string().trim().min(1).max(300)).max(24).optional(),
 	constraints: z.array(z.string().trim().min(1).max(1200)).max(120).default([]),
 	requirementItems: z.array(requirementItemSchema).max(240).optional(),
 	crossGroupDependencies: z.array(z.string().trim().min(1).max(800)).max(80).optional(),
@@ -230,6 +270,8 @@ const requirementsGroupResponseSchema = z.object({
 		.nullish()
 		.transform((b) => b ?? false),
 	visualRequirements: strictStringListSchema(800, 35),
+	requiredPages: z.array(requiredPageSchema).max(20).optional().default([]),
+	motionRequirements: strictStringListSchema(300, 20),
 	crossGroupDependencies: strictStringListSchema(800, 60),
 	globalConstraints: strictStringListSchema(1200, 80),
 });
@@ -245,6 +287,8 @@ export type RequirementsGroupArtifact = {
 	authRequired: boolean;
 	storageRequired: boolean;
 	visualRequirements: string[];
+	requiredPages?: RequiredPageSpec[];
+	motionRequirements?: string[];
 	crossGroupDependencies: string[];
 	globalConstraints: string[];
 };
@@ -521,6 +565,7 @@ export type PlannerCallContext = {
 	prompt: string;
 	templateId: StarterTemplateId;
 	templateName: string;
+	databaseDialect?: DatabaseDialect;
 	mode: GenerationMode;
 	existingPaths: string[];
 	protectedPaths: string[];
@@ -1000,6 +1045,8 @@ export function mergeAndVerifyRequirements(
 	const rolesRaw: string[] = [];
 	const entitiesRaw: string[] = [];
 	const visualRaw: string[] = [];
+	const pagesByRoute = new Map<string, RequiredPageSpec>();
+	const motionRaw: string[] = [];
 	let authRequired = false;
 	let storageRequired = false;
 	const forceFrontendOnly = hasFrontendOnlyOptOut(prompt);
@@ -1012,6 +1059,13 @@ export function mergeAndVerifyRequirements(
 		rolesRaw.push(...data.userRoles);
 		entitiesRaw.push(...data.dataEntities);
 		visualRaw.push(...data.visualRequirements);
+		for (const page of data.requiredPages ?? []) {
+			const normRoute = page.route.trim().toLowerCase() || "/";
+			if (!pagesByRoute.has(normRoute) && pagesByRoute.size < 24) {
+				pagesByRoute.set(normRoute, page);
+			}
+		}
+		motionRaw.push(...(data.motionRequirements ?? []));
 		globalConstraintsRaw.push(...data.globalConstraints);
 		crossDepsRaw.push(...data.crossGroupDependencies);
 
@@ -1070,6 +1124,8 @@ export function mergeAndVerifyRequirements(
 		const tag = item.subcategory ? `${item.category}:${item.subcategory}` : item.category;
 		return `[${item.id}] (${tag}) ${item.text}`;
 	});
+	const mergedPages = [...pagesByRoute.values()];
+	const mergedMotion = dedupeStrings(motionRaw, 24);
 	const baseRecord: RequirementsRecord = {
 		appTitle: appTitle.slice(0, 160),
 		summary,
@@ -1082,6 +1138,8 @@ export function mergeAndVerifyRequirements(
 		authRequired,
 		storageRequired,
 		visualRequirements: dedupeStrings(visualRaw, 40),
+		...(mergedPages.length ? { requiredPages: mergedPages } : {}),
+		...(mergedMotion.length ? { motionRequirements: mergedMotion } : {}),
 		constraints: dedupeStrings(constraintsRaw, 120),
 		requirementItems: mergedItems.length ? mergedItems : undefined,
 		...(crossGroupDependencies.length ? { crossGroupDependencies } : {}),
@@ -1189,6 +1247,8 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 			authRequired: compact.data.authRequired,
 			storageRequired: compact.data.storageRequired,
 			visualRequirements: compact.data.visualRequirements,
+			...(compact.data.requiredPages.length ? { requiredPages: compact.data.requiredPages } : {}),
+			...(compact.data.motionRequirements.length ? { motionRequirements: compact.data.motionRequirements } : {}),
 			crossGroupDependencies: compact.data.crossGroupDependencies,
 			globalConstraints: compact.data.globalConstraints,
 		};
@@ -1211,6 +1271,8 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 			authRequired: legacy.data.authRequired,
 			storageRequired: legacy.data.storageRequired,
 			visualRequirements: legacy.data.visualRequirements,
+			...(legacy.data.requiredPages?.length ? { requiredPages: legacy.data.requiredPages } : {}),
+			...(legacy.data.motionRequirements?.length ? { motionRequirements: legacy.data.motionRequirements } : {}),
 			crossGroupDependencies: legacy.data.crossGroupDependencies ?? [],
 			globalConstraints: legacy.data.globalConstraints ?? legacy.data.constraints,
 		};
@@ -1244,7 +1306,7 @@ function parseGroupOrLegacyResponse(text: string, group: RequirementChunkSpec, c
 }
 
 const REQUIREMENTS_GROUP_SCHEMA_DESC =
-	'{"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.';
+	'{"appTitle": string, "groupSummary": string, "requirements": [{"category": "functional"|"security"|"business"|"backend"|"ui"|"constraint", "text": string, "dependsOn": string[]}], "userRoles": string[], "dataEntities": string[], "authRequired": boolean, "storageRequired": boolean, "visualRequirements": string[], "requiredPages": [{"route": string, "title": string, "layout": "public"|"auth"|"dashboard"|"detail", "purpose": string}], "motionRequirements": string[], "crossGroupDependencies": string[], "globalConstraints": string[]}.';
 
 async function extractRequirementsGroupOnce(
 	apiKey: string,
@@ -1263,25 +1325,26 @@ async function extractRequirementsGroupOnce(
 		`Target mode: ${ctx.mode}. Target template: ${ctx.templateName}.`,
 		singleChunk
 			? "Analyze the full prompt concisely. Keep each requirement to one clear sentence (<= 220 chars)."
-			: `Analyze ONLY group ${index + 1} of ${totalGroups} (${group.title}). Do NOT duplicate other groups unless explicitly referenced as a cross-group dependency.`,
+			: "Analyze ONLY the assigned target prompt section concisely (<= 220 chars per requirement). Do NOT duplicate other sections unless explicitly referenced as a cross-group dependency.",
 		"Capture every functional rule, security control, business rule, backend/data rule, and negative constraint ('never'/'do not').",
 		"Allowed category values ONLY: functional, security, business, backend, ui, constraint.",
+		"MULTI-PAGE EXTRACTION: Always enumerate every required screen, sub-page, view tab, detail route, settings/analytics/billing page, or public landing view implied by this prompt section in `requiredPages` (so zero secondary pages get dropped or merged into stub screens later).",
 		ctx.mode === "frontend"
 			? "FRONTEND-ONLY MODE: Do NOT invent backend API routes, auth flows, or SQL tables. Set authRequired: false and storageRequired: false, and capture all data/persistence requirements as local client state or optional localStorage."
-			: "",
+			: "BUILT-IN CLOUD ALIGNMENT: When the app persists user data, accounts, payments, workspaces, uploads, or multi-screen CRM/SaaS records, map each entity cleanly in `dataEntities` and set `authRequired` / `storageRequired` accurately for built-in D1 + Hono + Auth + R2.",
 		"If screenshots or mockups are attached, capture their layout, color palette, navigation, and components in visualRequirements.",
 		ctx.templateId !== "hono-api"
 			? shouldPrioritizeUiUx(ctx.prompt)
-				? "UI/UX PRIORITY: Always populate concrete visualRequirements (purposeful domain palette, typography feel, navigation/layout hierarchy, responsive behavior, and key loading/empty/error UX states) even if the user prompt focuses briefly on features."
-				: "UI/UX DE-EMPHASIZED BY USER: Keep visualRequirements minimal and focus requirement detail on the technical/non-UI domain specified by the user."
+				? "UI/UX & MOTION PRIORITY: Always populate concrete visualRequirements (domain palette, typography, navigation hierarchy, responsive states) AND `motionRequirements` (page-enter transitions, staggered card/row reveal, sliding nav/tab indicator, drawer/modal spring entrance, skeleton shimmer, interactive hover depth, and animated hero canvas/aurora motion where public/marketing views exist) so top-tier animations are planned from the first prompt."
+				: "UI/UX DE-EMPHASIZED BY USER: Keep visualRequirements and motionRequirements minimal and focus requirement detail on the technical/non-UI domain specified by the user."
 			: "",
 		`Respond ONLY with valid JSON: ${REQUIREMENTS_GROUP_SCHEMA_DESC}`,
 	]
 		.filter(Boolean)
 		.join("\n");
 
+	const cachedContext = !singleChunk && outline ? `Application section outline (context only): ${outline}` : undefined;
 	const baseUserParts = [
-		singleChunk ? "" : outline ? `Application section outline (context only): ${outline}` : "",
 		singleChunk ? "" : globalHint ? `Previously identified constraints/entities (context only): ${globalHint}` : "",
 		singleChunk ? chunkText : `Target section (${group.title}, group ${index + 1}/${totalGroups}):\n${chunkText}`,
 	];
@@ -1300,6 +1363,8 @@ async function extractRequirementsGroupOnce(
 				effort: "low",
 				label: singleChunk ? "analyze_requirements" : `analyze_requirements:${group.groupKey}`,
 				system,
+				cachedContext,
+				cachePolicy: singleChunk ? "none" : "shared",
 				user: userContent(userText, index === 0 && !correctionNote ? ctx.images : undefined),
 				maxTokens: REQUIREMENTS_GROUP_MAX_TOKENS,
 				timeoutMs: PLAN_TIMEOUT_MS,
@@ -2235,6 +2300,8 @@ function buildCompactRequirementsDigest(requirements: RequirementsRecord): strin
 		storageRequired: requirements.storageRequired,
 		userRoles: requirements.userRoles,
 		dataEntities: requirements.dataEntities,
+		...(requirements.requiredPages?.length ? { requiredPages: requirements.requiredPages } : {}),
+		...(requirements.motionRequirements?.length ? { motionRequirements: requirements.motionRequirements } : {}),
 		globalConstraints: requirements.globalConstraints ?? requirements.constraints,
 		crossGroupDependencies: requirements.crossGroupDependencies ?? [],
 		requirementsList: (items || fallback).slice(0, 14000),
@@ -2395,25 +2462,28 @@ async function planArchitectureDomainOnce(
 	const isSplitSubdomain = (domain.depth ?? 0) > 0 || domain.domainKey.endsWith("_a") || domain.domainKey.endsWith("_b");
 	const hasPriorContracts = (priorPlanned?.routes.length ?? 0) > 0 || (priorPlanned?.tables.length ?? 0) > 0;
 	const isFrontendLayerDomain = domain.layer === "ui" || domain.layer === "pages" || domain.layer === "entry";
+	const dialect: DatabaseDialect =
+		ctx.databaseDialect ?? (ctx.templateId === "fullstack-postgres" ? "hyperdrive-postgres" : "d1");
+	const isPostgres = dialect === "hyperdrive-postgres";
+	// Keep system + cachedContext strictly identical across all domains so wave retries & UI domains hit prompt cache.
 	const system = [
 		"You are Hambuilder's software architect. Produce detailed dataModel, apiContracts, and moduleGroups ONLY for the requested domain.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Protected files (never touch): ${ctx.protectedPaths.join(", ") || "none"}.`,
 		ctx.mode === "frontend"
 			? "FRONTEND-ONLY MODE: Return dataModel: [] and apiContracts: []. Do NOT design SQL tables, migrations, or /api routes; model local React state and client data modules cleanly."
-			: isFrontendLayerDomain && hasPriorContracts
-				? "UI/PAGES DOMAIN BOUNDARY: The shared/API domain already defined dataModel and apiContracts in priorPlanned. Return dataModel: [] and apiContracts: [] in this UI domain (do NOT re-emit or alter authRequired on existing routes) and focus ONLY on frontend moduleGroups!"
-				: "",
+			: "",
 		`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so file planning never truncates.`,
 		"Be strictly concise so the full JSON fits comfortably in one response: keep each requestShape/responseShape <= 120 chars using compact TypeScript shapes (no verbose sample payloads), summary <= 80 chars, and moduleGroup description <= 120 chars.",
-		isSplitSubdomain
-			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
-			: "",
 		"Preserve exact table names, shared types, auth rules, and integration rules from the global blueprint. Place frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx—NEVER emit src/client/, src/ui/, or src/shared/ paths, and never assign overlapping component file paths or duplicate basenames across different domains.",
-		`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
-		"Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
+		isPostgres
+			? `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, pg_*, hb_schema_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`
+			: `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or separate extension tables such as user_profiles instead).`,
+		isPostgres
+			? "Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use native PostgreSQL types (INTEGER GENERATED ALWAYS AS IDENTITY / SERIAL, TEXT, INTEGER, BIGINT, NUMERIC, TIMESTAMPTZ, BOOLEAN, JSONB, UUID), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly."
+			: "Table & column schema conventions: avoid SQL reserved keyword table names (use orders, user_groups instead of order, group), use pure SQLite types (TEXT, INTEGER, REAL, BLOB), and define at most ONE PRIMARY KEY per table matching existing priorPlanned tables cleanly.",
 		"For moduleGroups[].dependsOn, keep dependencies strictly one-way (shared <- ui <- pages <- entry); child widgets must NEVER also depend on their parent page shell in dependsOn (only one direction, never circular).",
-		...generationRules(ctx.mode, ctx.prompt),
+		...generationRules(ctx.mode, ctx.prompt, dialect),
 		`Respond ONLY with compact valid JSON: ${ARCH_DOMAIN_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
@@ -2423,15 +2493,33 @@ async function planArchitectureDomainOnce(
 		.filter((d) => d.domainKey !== domain.domainKey && !domain.domainKey.startsWith(`${d.domainKey}_`))
 		.flatMap((d) => d.targetPaths)
 		.filter((p) => !domain.targetPaths.includes(p));
-	const baseUserParts = [
+	const cachedContext = [
 		`Global architecture blueprint:\n${JSON.stringify({
 			summary: blueprint.summary,
 			designTokens: blueprint.designTokens,
 			authAndSecurity: blueprint.authAndSecurity,
 			sharedTypes: blueprint.sharedTypes,
 			integrationRules: blueprint.integrationRules,
-			...(siblingTargetPaths.length > 0 ? { reservedOtherDomainPaths: [...new Set(siblingTargetPaths)].slice(0, 40) } : {}),
 		})}`,
+		`Global constraints:\n${JSON.stringify(requirements.globalConstraints ?? requirements.constraints)}`,
+	].join("\n\n");
+
+	const domainScopeNotes = [
+		ctx.mode !== "frontend" && isFrontendLayerDomain && hasPriorContracts
+			? "UI/PAGES DOMAIN BOUNDARY: The shared/API domain already defined dataModel and apiContracts in priorPlanned. Return dataModel: [] and apiContracts: [] in this UI domain (do NOT re-emit or alter authRequired on existing routes) and focus ONLY on frontend moduleGroups."
+			: "",
+		isSplitSubdomain
+			? "SUB-DOMAIN SLICE: design ONLY the tables, routes, and moduleGroups uniquely required by the target domain and its assigned requirementIds; NEVER repeat tables or endpoints already covered in earlier domains."
+			: "",
+	]
+		.filter(Boolean)
+		.join("\n");
+
+	const baseUserParts = [
+		domainScopeNotes,
+		siblingTargetPaths.length > 0
+			? `Paths reserved for other domains (never duplicate): ${JSON.stringify([...new Set(siblingTargetPaths)].slice(0, 40))}`
+			: "",
 		priorPlanned &&
 		(priorPlanned.tables.length > 0 || priorPlanned.routes.length > 0 || (priorPlanned.targetPaths?.length ?? 0) > 0)
 			? `Already planned in earlier domains (do NOT re-emit or duplicate these paths under another folder): ${JSON.stringify({
@@ -2444,7 +2532,6 @@ async function planArchitectureDomainOnce(
 		`Domain requirements:\n${JSON.stringify(
 			scopedItems.length > 0 ? scopedItems : requirements.mustPreserveRequirements.slice(0, 25),
 		)}`,
-		`Global constraints:\n${JSON.stringify(requirements.globalConstraints ?? requirements.constraints)}`,
 	].filter(Boolean);
 
 	const stageKey = `plan_architecture:${domain.domainKey}`;
@@ -2461,6 +2548,8 @@ async function planArchitectureDomainOnce(
 				effort: "low",
 				label: stageKey,
 				system,
+				cachedContext,
+				cachePolicy: total > 1 ? "shared" : "none",
 				user: userContent(user, (domain.layer === "ui" || domain.layer === "pages") && !correctionNote ? ctx.images : undefined),
 				maxTokens: ARCH_DOMAIN_MAX_TOKENS,
 				timeoutMs: PLAN_TIMEOUT_MS,
@@ -2577,6 +2666,10 @@ async function generateArchitectureBlueprint(
 	const preferDirect =
 		options.complexity !== "complex" && reqCount <= 15 && ctx.prompt.length <= 3000;
 
+	const dialect: DatabaseDialect =
+		ctx.databaseDialect ?? (ctx.templateId === "fullstack-postgres" ? "hyperdrive-postgres" : "d1");
+	const isPostgres = dialect === "hyperdrive-postgres";
+
 	const callBlueprint = async (
 		mode: "direct" | "skeleton" | "minimal",
 		reqSubset?: string,
@@ -2592,10 +2685,14 @@ async function generateArchitectureBlueprint(
 							: "",
 						`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
-						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
-						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
+						isPostgres
+							? `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, pg_*, hb_schema_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`
+							: `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						isPostgres
+							? "Use native PostgreSQL types (INTEGER GENERATED ALWAYS AS IDENTITY / SERIAL, TEXT, INTEGER, BIGINT, NUMERIC, TIMESTAMPTZ, BOOLEAN, JSONB, UUID), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table."
+							: "Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						`Keep each moduleGroup at or below ${MAX_FILES_PER_PLAN_PHASE} files so downstream file planning never truncates.`,
-						...generationRules(ctx.mode, ctx.prompt),
+						...generationRules(ctx.mode, ctx.prompt, dialect),
 						'Respond ONLY with valid JSON: {"summary": string, "designTokens": string, "dataModel": [{"table": string, "columns": string[], "relations": string[]}], "apiContracts": [{"method": "GET"|"POST"|"PATCH"|"PUT"|"DELETE", "path": string, "authRequired": boolean, "summary": string, "requestShape": string, "responseShape": string}], "authAndSecurity": {"authRequired": boolean, "rules": string[], "secretNames": string[]}, "sharedTypes": [{"path": string, "exports": string[], "description": string}], "moduleGroups": [{"groupKey": string, "layer": "shared"|"ui"|"pages"|"entry", "description": string, "targetPaths": string[]}]} OR compact domains blueprint.',
 					].join("\n")
 				: [
@@ -2605,14 +2702,18 @@ async function generateArchitectureBlueprint(
 							? "FRONTEND-ONLY MODE: Set authAndSecurity.authRequired: false and reserve all domains for client state, mock data, shared UI primitives, workspace views, overlays, and src/App.tsx entry."
 							: "",
 						`Protected files (never modify or delete): ${ctx.protectedPaths.join(", ") || "none"}.`,
-						`Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
-						"Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
+						isPostgres
+							? `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, pg_*, hb_schema_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`
+							: `Reserved platform tables (managed automatically — NEVER define or list them in dataModel: ${RESERVED_TABLE_NAMES.join(", ")}, sqlite_*, _cf_*, d1_migrations; use user_id TEXT foreign keys or create separate app tables such as user_profiles).`,
+						isPostgres
+							? "Use native PostgreSQL types (INTEGER GENERATED ALWAYS AS IDENTITY / SERIAL, TEXT, INTEGER, BIGINT, NUMERIC, TIMESTAMPTZ, BOOLEAN, JSONB, UUID), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table."
+							: "Use valid SQLite types (TEXT, INTEGER, REAL, BLOB), plural/safe table names (avoid order/group/user/key), and at most ONE PRIMARY KEY per table.",
 						"Keep domain descriptions concise (<= 120 chars), list <= 6 primary entry/module paths per domain in targetPaths, and keep sharedTypes <= 8 concise entries.",
-						"COHESIVE MODULE & MULTI-MODE ALLOCATION: NEVER create separate micro-files for tiny UI primitives (`Badge.tsx`, `Icon.tsx`, `Text.tsx`, `Row.tsx`, `Surface.tsx`, `MonoKey.tsx`) OR split domain interfaces into 4-6 separate `src/types/*.ts` files—put shared primitives into ONE `src/components/ui/Primitives.tsx`, put ALL shared TypeScript types into ONE `src/types/api.ts` (never separate domain.ts/payments.ts/customers.ts/webhooks.ts/workspace.ts), and keep shell components singular (`AppShell.tsx` + `Sidebar.tsx` + `Header.tsx` + `CommandPalette.tsx` — NEVER both `AppSidebar` and `Sidebar` or `src/components/shell/AppShell` + `src/components/AppShell`). Combine each major feature view into 1 focused module (`OverviewView.tsx`, `PaymentsView.tsx`, `BalancesView.tsx`, `CustomersView.tsx`, `ProductsBillingView.tsx`, `DevelopersWebhooksView.tsx`, `IssuesWorkspace.tsx` for List+Board+Filters, `IssueDetailPanel.tsx`, `InboxView.tsx`, `ProjectsTeamsView.tsx`) so EVERY requested view/panel fits comfortably in ~24–34 total files AND `src/Home.tsx` stays thin (<220 lines) instead of inlining dropped screens!",
-						"CANONICAL PATHS ONLY: Place all frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx for frontend-only). NEVER emit src/client/, src/ui/, or src/shared/ path prefixes.",
+						"COHESIVE MODULE & MULTI-PAGE ALLOCATION: Every screen/route listed in `requiredPages` MUST map cleanly into `domains[].targetPaths` (under `src/pages/*` or focused views in `src/components/*`) AND include `src/index.css` for the motion & theme layer — NEVER merge requested secondary pages into stub placeholders or orphan files! NEVER create separate micro-files for tiny UI primitives (`Badge.tsx`, `Icon.tsx`, `Text.tsx`, `Row.tsx`, `Surface.tsx`, `MonoKey.tsx`) OR split domain interfaces into 4-6 separate `src/types/*.ts` files—put shared primitives into ONE `src/components/ui/Primitives.tsx`, put ALL shared TypeScript types into ONE `src/types/api.ts` (never separate domain.ts/payments.ts/customers.ts/webhooks.ts/workspace.ts), and keep shell components singular (`AppShell.tsx` + `Sidebar.tsx` + `Header.tsx` + `CommandPalette.tsx` — NEVER both `AppSidebar` and `Sidebar` or `src/components/shell/AppShell` + `src/components/AppShell`). Combine each major feature view into 1 focused module (`OverviewView.tsx`, `PaymentsView.tsx`, `BalancesView.tsx`, `CustomersView.tsx`, `ProductsBillingView.tsx`, `DevelopersWebhooksView.tsx`, `IssuesWorkspace.tsx` for List+Board+Filters, `IssueDetailPanel.tsx`, `InboxView.tsx`, `ProjectsTeamsView.tsx`) so EVERY requested view/panel fits comfortably in ~24–34 total files AND `src/Home.tsx` stays thin (<220 lines) instead of inlining dropped screens!",
+						"CANONICAL PATHS ONLY: Place all frontend files strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, src/index.css, and src/Home.tsx (or src/App.tsx for frontend-only). NEVER emit src/client/, src/ui/, or src/shared/ path prefixes.",
 						ctx.templateId !== "hono-api"
 							? shouldPrioritizeUiUx(ctx.prompt)
-								? `UI/UX PRIORITY: Define cohesive, domain-specific designTokens (background/surface/accent hex palette, typography scale, spacing/radius rhythm, navigation structure) and organize UI domains for polished, responsive user workflows. ${selectDesignDirection(ctx.prompt)}`
+								? `UI/UX & MOTION PRIORITY: Define cohesive, domain-specific designTokens (background/surface/accent hex palette, typography scale, spacing/radius rhythm, multi-page navigation layout, and GPU motion tokens) and allocate domains so animations (src/index.css @keyframes + page transitions + tactile interactions) and every required page are built in pass 1. ${selectDesignDirection(ctx.prompt)}`
 								: "UI/UX DE-EMPHASIZED BY USER: Keep designTokens brief and allocate domains primarily to the technical concerns requested by the user."
 							: "",
 						"Assign all REQ-xxx IDs across domains cleanly with zero circular dependsOn references.",
@@ -2668,6 +2769,10 @@ async function generateArchitectureBlueprint(
 			appTitle: requirements.appTitle,
 			summary: requirements.summary.slice(0, 600),
 			authRequired: requirements.authRequired,
+			...(requirements.requiredPages?.length && isPrimary ? { requiredPages: requirements.requiredPages } : {}),
+			...(requirements.motionRequirements?.length && isPrimary
+				? { motionRequirements: requirements.motionRequirements.slice(0, 12) }
+				: {}),
 			globalConstraints: (requirements.globalConstraints ?? requirements.constraints).slice(0, 20),
 			scope,
 			...(isPrimary
@@ -3324,11 +3429,18 @@ async function planBackendGroupOnce(
 	const isFullstackWorker =
 		ctx.mode !== "frontend" &&
 		(ctx.protectedPaths.includes("src/worker.ts") || ctx.existingPaths.includes("src/server/routes.ts"));
+	const dialect: DatabaseDialect =
+		ctx.databaseDialect ?? (ctx.templateId === "fullstack-postgres" ? "hyperdrive-postgres" : "d1");
+	const isPostgres = dialect === "hyperdrive-postgres";
 	const roleRule =
 		group.kind === "migrations"
-			? `Plan AT MOST 2 SQLite/D1 migration files total (0003_*_schema.sql for tables/indexes/FKs and 0004_*_seed.sql for ALL seed rows—NEVER create a third 0005 seed file). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and COMPLETE seed rows matching EVERY requested entity count/category from the prompt (e.g. all 20-25 issues across ALL 3 teams, 4 members, 3 projects, comments, sub-issues, cycles, labels—NEVER abbreviate to 4-5 rows!) whose literal types & CHECK constraints strictly match the schema (use integers 0..4 for INTEGER priority columns, never strings like 'high').`
+			? isPostgres
+				? "Plan AT MOST 2 PostgreSQL migration files total (0003_*_schema.sql for tables/indexes/FKs and 0004_*_seed.sql for ALL seed rows—NEVER create a third 0005 seed file). Define at most ONE PRIMARY KEY per table (INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, SERIAL PRIMARY KEY, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use native PostgreSQL types (TEXT, INTEGER, BIGINT, DOUBLE PRECISION, NUMERIC, BOOLEAN, TIMESTAMPTZ, JSONB, UUID — never SQLite AUTOINCREMENT or MySQL AUTO_INCREMENT), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, use INSERT INTO ... ON CONFLICT DO NOTHING/UPDATE for idempotent seeds (never SQLite INSERT OR IGNORE), avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and COMPLETE seed rows matching EVERY requested entity count/category from the prompt (e.g. all 20-25 issues across ALL 3 teams, 4 members, 3 projects, comments, sub-issues, cycles, labels—NEVER abbreviate to 4-5 rows!) whose literal types & CHECK constraints strictly match the schema."
+				: "Plan AT MOST 2 SQLite/D1 migration files total (0003_*_schema.sql for tables/indexes/FKs and 0004_*_seed.sql for ALL seed rows—NEVER create a third 0005 seed file). Define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or composite PRIMARY KEY (a, b) for junction tables), use pure SQLite types (TEXT, INTEGER, REAL, BLOB — never SERIAL/AUTO_INCREMENT/ENUM), include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL, avoid SQL keyword table names (orders instead of order), and include indexes, foreign keys, and COMPLETE seed rows matching EVERY requested entity count/category from the prompt (e.g. all 20-25 issues across ALL 3 teams, 4 members, 3 projects, comments, sub-issues, cycles, labels—NEVER abbreviate to 4-5 rows!) whose literal types & CHECK constraints strictly match the schema (use integers 0..4 for INTEGER priority columns, never strings like 'high')."
 			: group.kind === "routes"
-				? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, D1 .bind() parameters, and idempotent auto-provisioning/linking of default workspace/member rows for newly registered users in scope helpers (since protected src/server/auth.ts never inserts into app tables on signup).`
+				? isPostgres
+					? `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, Cloud Pro PostgreSQL via { pgQuery, pgOne, pgExec, pgTx } from ./pg using positional $1, $2 parameters (NEVER use c.env.DB.prepare, .bind(), or '?' placeholders!), and idempotent auto-provisioning/linking of default workspace/member rows for newly registered users in scope helpers (since protected src/server/auth.ts never inserts into app tables on signup).`
+					: `Plan ONLY modular server route/validation files under src/server/ (e.g. src/server/${group.groupKey.replace(/^routes_/, "")}_routes.ts or src/server/<domain>.ts${routeGroupCount > 1 ? "; keep file paths unique to this group and co-locate validation helpers inside your domain file so parallel route groups never collide" : " or src/server/validators.ts"}). Group cohesive domain endpoints into 1-${perRouteGroupMaxFiles} focused files (at most ${perRouteGroupMaxFiles} files in this group so backend stays concise across ${routeGroupCount} route group(s) and leaves file budget for frontend modules). Keep imports strictly acyclic (put shared types/helpers in leaf modules; NEVER create mutual imports between route modules). Enforce zod validation, requireUser, D1 .bind() parameters, and idempotent auto-provisioning/linking of default workspace/member rows for newly registered users in scope helpers (since protected src/server/auth.ts never inserts into app tables on signup).`
 				: group.kind === "entry"
 					? isFullstackWorker
 						? `Plan ONLY ONE entry file: src/server/routes.ts exporting registerAppRoutes(app). Do NOT create src/index.ts (src/worker.ts already imports ./server/routes). Do NOT repeat any sub-router files listed in routeModules (import and mount every module from routeModules inside registerAppRoutes(app) via imports[]). IMPORTANT: protected src/worker.ts has NO global session middleware before registerAppRoutes(app) — NEVER add app.use('/api/*', ...) in src/server/routes.ts checking c.get('user') before requireUser runs (attach requireUser from ./auth on protected routes/routers instead). Keep interface concise (<= 500 chars: registerAppRoutes signature and mounted base paths only).`
@@ -3813,21 +3925,18 @@ async function planFileGroupOnce(
 		fileBudget && remainingGroups > 1
 			? Math.max(1, Math.min(MAX_FILES_PER_PLAN_PHASE, Math.ceil(remainingFiles / remainingGroups)))
 			: Math.min(MAX_FILES_PER_PLAN_PHASE, remainingFiles);
+	// Keep system + cachedContext byte-identical across all file-planning groups to maximize cache read hits.
 	const system = [
 		"You are Hambuilder's frontend & shared-module planner. Plan detailed file specs ONLY for the requested module group.",
 		`Target template: ${ctx.templateName}. Mode: ${ctx.mode}.`,
 		`Existing project files: ${ctx.existingPaths.join(", ") || "none"}.`,
 		`Protected files (never plan): ${ctx.protectedPaths.join(", ") || "none"}.`,
-		`Plan cohesive feature modules cleanly (target build file budget: ${remainingFiles} remaining files across ${remainingGroups} remaining group(s); plan at most ${perGroupMax} files in this group). Put ALL shared types in ONE file ('src/types/api.ts')—NEVER create separate src/types/payments.ts, customers.ts, webhooks.ts, domain.ts, or workspace.ts files! Consolidate each complete screen/tab (table + drawer + add modal OR KPIs + Recharts + table OR List + Board + Filter) into 1–2 cohesive files rather than 3–4 sub-files so ALL requested screens (e.g. Stripe Payments/Balances/Customers/Products/Billing/Developers/Webhooks OR Linear List/Board/IssueDetail/Inbox/Projects/Teams/Views) get dedicated files and 'src/Home.tsx' stays thin (<240 lines). Place all frontend code strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx)—NEVER emit src/server/, migrations/, src/client/, src/ui/, or src/shared/ paths here! NEVER create a duplicate file or competing version of any path or role already listed in prior planned files (never create AppSidebar alongside Sidebar, two AppShell files, AppHeader alongside Header, CommandMenu alongside CommandPalette, Icons alongside Icon, or useKeyboardShortcuts alongside useShortcuts)—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.`,
-		group.layer === "pages"
-			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
-			: "",
-		group.layer === "entry"
-			? ctx.mode === "frontend"
-				? "ENTRY GROUP REQUIREMENT: Plan \"src/App.tsx\" (default export) so it directly renders the primary shell/workspace, active view switcher, detail/inbox/projects panels, and global overlays/providers using the prior planned files, plus \"index.html\" if font links or title are needed."
-				: "ENTRY GROUP REQUIREMENT: Plan \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/views cleanly with zero stub placeholder screens or generic read-only fallback tables and direct state navigation, never duplicating headers/ModeSwitcher), update \"package.json\" if packages like \"recharts\" are needed, and if the prompt combines BOTH a public Marketing showcase AND a Dashboard, you MUST ALWAYS include action:'edit' for BOTH \"src/App.tsx\" AND \"src/Home.tsx\" so \"src/App.tsx\" renders the unauthenticated full-bleed Marketing showcase first (outside <AuthGate> and <AppShell>) and mounts <AuthGate> ONLY inside Dashboard mode; otherwise ALWAYS include action:'edit' for \"src/auth/AuthGate.tsx\" when dark mode or custom brand theme is requested so SignInScreen matches designTokens while keeping /api/auth/* calls and defensive `data?.user ?? data` parsing."
-			: "",
-		...generationRules(ctx.mode, ctx.prompt),
+		"Plan cohesive feature modules cleanly respecting the remaining file budget given in the user prompt. Put ALL shared types in ONE file ('src/types/api.ts')—NEVER create separate src/types/payments.ts, customers.ts, webhooks.ts, domain.ts, or workspace.ts files! Consolidate each complete screen/tab (table + drawer + add modal OR KPIs + Recharts + table OR List + Board + Filter) into 1–2 cohesive files rather than 3–4 sub-files so ALL requested screens (e.g. Stripe Payments/Balances/Customers/Products/Billing/Developers/Webhooks OR Linear List/Board/IssueDetail/Inbox/Projects/Teams/Views) get dedicated files and 'src/Home.tsx' stays thin (<240 lines). Place all frontend code strictly under src/components/, src/pages/, src/hooks/, src/state/, src/types/, src/lib/, and src/Home.tsx (or src/App.tsx)—NEVER emit src/server/, migrations/, src/client/, src/ui/, or src/shared/ paths here! NEVER create a duplicate file or competing version of any path or role already listed in prior planned files (never create AppSidebar alongside Sidebar, two AppShell files, AppHeader alongside Header, CommandMenu alongside CommandPalette, Icons alongside Icon, or useKeyboardShortcuts alongside useShortcuts)—import and reuse existing/prior paths directly. Keep each file purpose concise (<= 140 chars), module imports strictly acyclic, and exact exports/props in interface with project-relative imports in imports.",
+		...generationRules(
+			ctx.mode,
+			ctx.prompt,
+			ctx.databaseDialect ?? (ctx.templateId === "fullstack-postgres" ? "hyperdrive-postgres" : "d1"),
+		),
 		`Respond ONLY with valid JSON: ${PHASE_FILES_SCHEMA_DESC}.`,
 	]
 		.filter(Boolean)
@@ -3898,17 +4007,11 @@ async function planFileGroupOnce(
 			return `- ${f.path}${sig ? `: ${sig.length > 160 ? `${sig.slice(0, 157)}...` : sig}` : ""}`;
 		})
 		.join("\n");
-	const baseUserParts = [
-		`Module group: ${group.groupKey} (layer: ${group.layer})`,
-		`Group goal: ${group.description}`,
-		group.targetPaths.length ? `Target paths in this group: ${group.targetPaths.join(", ")}` : "",
-		reservedSiblingPaths.length
-			? `Paths reserved for other groups (DO NOT create competing duplicates): ${reservedSiblingPaths.join(", ")}`
-			: "",
+
+	const cachedContext = [
 		`Design tokens: ${architecture.designTokens}`,
 		`Auth & security: ${JSON.stringify(architecture.authAndSecurity)}`,
 		`Shared types: ${JSON.stringify(architecture.sharedTypes)}`,
-		formattedContracts,
 		architecture.integrationRules?.length
 			? `Integration rules: ${JSON.stringify(architecture.integrationRules)}`
 			: "",
@@ -3916,9 +4019,40 @@ async function planFileGroupOnce(
 			? `Unsupported capabilities (do NOT fake): ${JSON.stringify(architecture.unsupportedCapabilities)}`
 			: "",
 		backendSummary ? `Backend files:\n${backendSummary}` : "",
+		requirements.requiredPages?.length
+			? `Required pages/routes to cover cleanly without stubs or omissions:\n${JSON.stringify(requirements.requiredPages)}`
+			: "",
+		requirements.motionRequirements?.length
+			? `Motion & animation goals:\n${requirements.motionRequirements.map((m) => `- ${m}`).join("\n")}`
+			: "",
+		globalConstraintsList.length ? `Global constraints:\n${globalConstraintsList.join("\n")}` : "",
+	]
+		.filter(Boolean)
+		.join("\n\n");
+
+	const layerRule =
+		group.layer === "pages"
+			? "PAGES LAYER RULE: Pages and view modules render ONLY inner workspace content inside the shared shell. NEVER plan a second Sidebar, Top Header/HeaderBar, Footer, AppShell, duplicate mock dataset, duplicate command palette, or duplicate shortcut hook when one already exists in prior planned files."
+			: group.layer === "entry"
+				? ctx.mode === "frontend"
+					? "ENTRY GROUP REQUIREMENT: Plan \"src/index.css\" (starting with `@import \"tailwindcss\";` + reusable @keyframes `pageEnter`, `staggerFadeUp`, `drawerSlideIn`, `shimmer` + `@media (prefers-reduced-motion: reduce)`), \"src/App.tsx\" (default export importing \"./index.css\" and rendering the primary multi-page shell/router, all planned pages inside animated `<div key={activeRoute} className=\"page-enter\">` containers, detail/inbox/projects panels, and global overlays), plus \"index.html\" if Google Font links or title are needed."
+					: "ENTRY GROUP REQUIREMENT: Plan \"src/index.css\" (starting with `@import \"tailwindcss\";` + reusable @keyframes `pageEnter`, `staggerFadeUp`, `drawerSlideIn`, `shimmer` + `@media (prefers-reduced-motion: reduce)`), \"src/Home.tsx\" (named export Home wiring ALL sidebar nav tabs/pages cleanly with zero stub placeholder screens, animated view transitions, and direct router/state navigation, never duplicating headers/ModeSwitcher), update \"src/App.tsx\" to import \"./index.css\" cleanly, update \"package.json\" if packages like \"recharts\" are needed, and if the prompt combines BOTH a public Marketing showcase AND a Dashboard, you MUST ALWAYS include action:'edit' for BOTH \"src/App.tsx\" AND \"src/Home.tsx\" so \"src/App.tsx\" renders the unauthenticated full-bleed Marketing showcase first (outside <AuthGate> and <AppShell>) and mounts <AuthGate> ONLY inside Dashboard mode; otherwise ALWAYS include action:'edit' for \"src/auth/AuthGate.tsx\" when dark mode or custom brand theme is requested so SignInScreen matches designTokens while keeping /api/auth/* calls and defensive `data?.user ?? data` parsing."
+				: group.layer === "ui"
+					? "UI LAYER REQUIREMENT: If \"src/index.css\" is not already planned in an earlier group, include \"src/index.css\" with `@import \"tailwindcss\";`, cohesive `@keyframes` animations (`pageEnter`, `staggerFadeUp`, `drawerSlideIn`, `shimmer`), and `@media (prefers-reduced-motion: reduce)`."
+					: "";
+
+	const baseUserParts = [
+		`Group file budget: plan at most ${perGroupMax} files in this group (${remainingFiles} remaining files across ${remainingGroups} remaining group(s)).`,
+		layerRule,
+		`Module group: ${group.groupKey} (layer: ${group.layer})`,
+		`Group goal: ${group.description}`,
+		group.targetPaths.length ? `Target paths in this group: ${group.targetPaths.join(", ")}` : "",
+		reservedSiblingPaths.length
+			? `Paths reserved for other groups (DO NOT create competing duplicates): ${reservedSiblingPaths.join(", ")}`
+			: "",
+		formattedContracts,
 		priorFilesSummary ? `Already planned files in earlier groups (REUSE these exact paths—never recreate duplicate components under new filenames):\n${priorFilesSummary}` : "",
 		`Group & cross-cutting security/business requirements:\n${scopedRequirements.join("\n")}`,
-		globalConstraintsList.length ? `Global constraints:\n${globalConstraintsList.join("\n")}` : "",
 	].filter(Boolean);
 
 	const stageKey = `plan_files:${group.groupKey}`;
@@ -3936,6 +4070,8 @@ async function planFileGroupOnce(
 				effort: "low",
 				label: stageKey,
 				system,
+				cachedContext,
+				cachePolicy: architecture.moduleGroups.length > 1 ? "shared" : "none",
 				user: userContent(user, (group.layer === "ui" || group.layer === "pages") && !correctionNote ? ctx.images : undefined),
 				maxTokens: PHASE_PLAN_MAX_TOKENS,
 				timeoutMs: PLAN_TIMEOUT_MS,

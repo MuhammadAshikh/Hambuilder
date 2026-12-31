@@ -1383,10 +1383,16 @@ describe("phased planner", () => {
 			"fetch",
 			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
 				fileAttempt++;
-				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+				const body = JSON.parse(String(init?.body)) as {
+					system?: string | Array<{ text?: string }>;
+					messages: Array<{ content: string }>;
+				};
+				const sysText = Array.isArray(body.system)
+					? body.system.map((b) => b.text ?? "").join("\n")
+					: (body.system ?? "");
 				const user = body.messages[0]?.content ?? "";
 				if (fileAttempt === 1) {
-					filePromptCaptured = user;
+					filePromptCaptured = `${sysText}\n${user}`;
 					return modelJson({ wrongKey: [] });
 				}
 				return modelJson({
@@ -1505,8 +1511,14 @@ describe("phased planner", () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-				const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
-				capturedUiPrompt = body.messages[0]?.content ?? "";
+				const body = JSON.parse(String(init?.body)) as {
+					system?: string | Array<{ text?: string }>;
+					messages: Array<{ content: string }>;
+				};
+				const sysText = Array.isArray(body.system)
+					? body.system.map((b) => b.text ?? "").join("\n")
+					: (body.system ?? "");
+				capturedUiPrompt = `${sysText}\n${body.messages[0]?.content ?? ""}`;
 				return modelJson({
 					files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "Home", imports: [] }],
 				});

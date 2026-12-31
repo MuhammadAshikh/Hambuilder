@@ -9,6 +9,7 @@ export const CATALOG_VERSIONS: Readonly<Record<string, string>> = {
 	"react-router-dom": "7.5.0",
 	"lucide-react": "0.577.0",
 	hono: "4.12.9",
+	postgres: "4.4.0",
 	zod: "4.3.6",
 };
 

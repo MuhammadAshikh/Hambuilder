@@ -412,13 +412,14 @@ function splitTopLevelSqlClauses(body: string): string[] {
 	return clauses;
 }
 
-// Validates SQLite/D1 DDL migrations so incompatible types, multiple primary keys, bad AUTOINCREMENT usage,
-// unsafe reserved/internal table mutations, and missing ALTER DEFAULTs are caught and repaired before saving.
+// Validates D1/SQLite OR Cloud Pro PostgreSQL DDL migrations so incompatible types, multiple primary keys,
+// bad AUTOINCREMENT usage, unsafe reserved/internal table mutations, and missing ALTER DEFAULTs are caught.
 export function findSqlMigrationProblems(
 	file: { path: string; content: string },
-	options?: { allowReservedTables?: boolean },
+	options?: { allowReservedTables?: boolean; dialect?: "d1" | "hyperdrive-postgres" },
 ): string[] {
 	if (!file.path.startsWith("migrations/") || !file.path.endsWith(".sql")) return [];
+	const isPostgres = options?.dialect === "hyperdrive-postgres";
 	const errors: string[] = [];
 	if (!hasBalancedParentheses(file.content)) {
 		errors.push(`${file.path}: unbalanced parentheses in SQL statement.`);
@@ -429,21 +430,36 @@ export function findSqlMigrationProblems(
 		const scrubbed = scrubSqlCommentsAndStrings(rawStmt).trim();
 		if (!scrubbed) continue;
 
-		// Disallow Postgres / MySQL DDL constructs that fail on Cloudflare D1 / SQLite.
-		if (/\bAUTO_INCREMENT\b/i.test(scrubbed)) {
-			errors.push(`${file.path}: use SQLite "INTEGER PRIMARY KEY AUTOINCREMENT" instead of MySQL "AUTO_INCREMENT".`);
-		}
-		if (/\b(?:BIG|SMALL)?SERIAL\b/i.test(scrubbed)) {
-			errors.push(`${file.path}: use "INTEGER PRIMARY KEY AUTOINCREMENT" instead of Postgres SERIAL.`);
-		}
-		if (/\bENUM\s*\(/i.test(scrubbed)) {
-			errors.push(`${file.path}: SQLite does not support ENUM(...); use TEXT with CHECK (col IN (...)).`);
-		}
-		if (/\bALTER\s+TABLE\b[\s\S]*\bMODIFY\s+COLUMN\b/i.test(scrubbed)) {
-			errors.push(`${file.path}: SQLite does not support ALTER TABLE ... MODIFY COLUMN.`);
-		}
-		if (/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b/i.test(scrubbed) || /\bENGINE\s*=\s*\w+/i.test(scrubbed) || /\bCREATE\s+EXTENSION\b/i.test(scrubbed)) {
-			errors.push(`${file.path}: unsupported non-SQLite DDL clause detected.`);
+		if (isPostgres) {
+			if (/\bAUTOINCREMENT\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: Cloud Pro uses PostgreSQL — use "INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY" or "SERIAL PRIMARY KEY" instead of SQLite "AUTOINCREMENT".`);
+			}
+			if (/\bINSERT\s+OR\s+(?:IGNORE|REPLACE)\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: Cloud Pro uses PostgreSQL — replace SQLite "INSERT OR IGNORE/REPLACE" with PostgreSQL "INSERT INTO ... ON CONFLICT DO NOTHING/UPDATE".`);
+			}
+			if (/\bdatetime\s*\(\s*\)/i.test(rawStmt) || /\bdatetime\s*\(\s*'now'\s*\)/i.test(rawStmt)) {
+				errors.push(`${file.path}: Cloud Pro uses PostgreSQL — replace SQLite datetime('now') with PostgreSQL NOW() or CURRENT_TIMESTAMP.`);
+			}
+			if (/\bAUTO_INCREMENT\b/i.test(scrubbed) || /\bENGINE\s*=\s*\w+/i.test(scrubbed)) {
+				errors.push(`${file.path}: Cloud Pro uses PostgreSQL DDL (never MySQL AUTO_INCREMENT or ENGINE=).`);
+			}
+		} else {
+			// Disallow Postgres / MySQL DDL constructs that fail on Cloudflare D1 / SQLite.
+			if (/\bAUTO_INCREMENT\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: use SQLite "INTEGER PRIMARY KEY AUTOINCREMENT" instead of MySQL "AUTO_INCREMENT".`);
+			}
+			if (/\b(?:BIG|SMALL)?SERIAL\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: use "INTEGER PRIMARY KEY AUTOINCREMENT" instead of Postgres SERIAL.`);
+			}
+			if (/\bENUM\s*\(/i.test(scrubbed)) {
+				errors.push(`${file.path}: SQLite does not support ENUM(...); use TEXT with CHECK (col IN (...)).`);
+			}
+			if (/\bALTER\s+TABLE\b[\s\S]*\bMODIFY\s+COLUMN\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: SQLite does not support ALTER TABLE ... MODIFY COLUMN.`);
+			}
+			if (/\bON\s+UPDATE\s+CURRENT_TIMESTAMP\b/i.test(scrubbed) || /\bENGINE\s*=\s*\w+/i.test(scrubbed) || /\bCREATE\s+EXTENSION\b/i.test(scrubbed)) {
+				errors.push(`${file.path}: unsupported non-SQLite DDL clause detected.`);
+			}
 		}
 
 		// Check CREATE TABLE structure.
@@ -462,8 +478,8 @@ export function findSqlMigrationProblems(
 					`${file.path}: "${tableName}" is an unquoted SQL keyword; rename it (e.g. "${tableName}s") or quote "${tableName}".`,
 				);
 			}
-			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
-				errors.push(`${file.path}: migration cannot create or modify internal SQLite/D1 table "${tableName}".`);
+			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || normTable.startsWith("pg_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
+				errors.push(`${file.path}: migration cannot create or modify internal database table "${tableName}".`);
 			} else if (!options?.allowReservedTables && RESERVED_PLATFORM_TABLES.has(normTable)) {
 				errors.push(
 					`${file.path}: migration cannot redefine reserved platform table "${tableName}". Use a custom table such as user_profiles or ALTER TABLE if needed.`,
@@ -479,7 +495,7 @@ export function findSqlMigrationProblems(
 				for (const clause of clauses) {
 					const hasPk = /\bPRIMARY\s+KEY\b/i.test(clause);
 					if (hasPk) pkCount++;
-					if (/\bAUTOINCREMENT\b/i.test(clause) && !/\bINTEGER\s+PRIMARY\s+KEY\b/i.test(clause)) {
+					if (!isPostgres && /\bAUTOINCREMENT\b/i.test(clause) && !/\bINTEGER\s+PRIMARY\s+KEY\b/i.test(clause)) {
 						errors.push(
 							`${file.path}: table "${tableName}" uses AUTOINCREMENT without "INTEGER PRIMARY KEY" (not allowed in SQLite).`,
 						);
@@ -508,7 +524,7 @@ export function findSqlMigrationProblems(
 				""
 			).trim();
 			const normTable = tableName.toLowerCase();
-			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
+			if (normTable.startsWith("sqlite_") || normTable.startsWith("_cf_") || normTable.startsWith("pg_") || INTERNAL_SQLITE_TABLES.has(normTable)) {
 				errors.push(`${file.path}: migration cannot alter or drop internal table "${tableName}".`);
 			} else if (!options?.allowReservedTables && /^\s*DROP\s+TABLE\b/i.test(scrubbed) && RESERVED_PLATFORM_TABLES.has(normTable)) {
 				errors.push(`${file.path}: migration cannot drop reserved platform table "${tableName}".`);
@@ -519,7 +535,7 @@ export function findSqlMigrationProblems(
 				!/\bDEFAULT\b|\bGENERATED\s+ALWAYS\b/i.test(scrubbed)
 			) {
 				errors.push(
-					`${file.path}: ALTER TABLE "${tableName}" ADD COLUMN with NOT NULL requires a DEFAULT value in SQLite.`,
+					`${file.path}: ALTER TABLE "${tableName}" ADD COLUMN with NOT NULL requires a DEFAULT value.`,
 				);
 			}
 		}
@@ -548,9 +564,16 @@ function routePatternMatches(pattern: string, requestPath: string): boolean {
  * Checks fullstack backend route wiring (no orphaned route modules in src/server/* or src/index.ts
  * left unmounted by src/server/routes.ts) and verifies static frontend /api/* calls match backend routes.
  */
-export function findBackendIntegrationProblems(files: { path: string; content: string }[]): string[] {
+export function findBackendIntegrationProblems(
+	files: { path: string; content: string }[],
+	options?: { dialect?: "d1" | "hyperdrive-postgres" },
+): string[] {
 	const byPath = new Map(files.map((f) => [f.path, f.content]));
 	if (!byPath.has("src/worker.ts")) return [];
+	const isPostgres =
+		options?.dialect === "hyperdrive-postgres" ||
+		byPath.has("src/server/pg.ts") ||
+		/"hyperdrive"\s*:/.test(byPath.get("wrangler.jsonc") ?? "");
 
 	const errors: string[] = [];
 	const knownPaths = new Set(byPath.keys());
@@ -623,7 +646,7 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 	}
 	const availableRoutesHint =
 		declaredSignatureSet.size > 0
-			? ` Available backend routes: ${[...declaredSignatureSet].slice(0, 40).join(", ")}.`
+			? ` Available backend routes: ${[...declaredSignatureSet].slice(0, 14).join(", ")}.`
 			: "";
 
 	const tableSchemas = extractMigrationTableSchemas(files);
@@ -646,6 +669,25 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 			errors.push(...findServerSqlColumnProblems(file, tableColumns));
 			if (file.path.startsWith("migrations/") && file.path.endsWith(".sql")) {
 				errors.push(...findSqlInsertValueProblems(file, tableSchemas));
+			}
+		}
+	}
+
+	// 4a-pg. Enforce Cloud Pro PostgreSQL helper contract in src/server/*.ts when Hyperdrive/Postgres is active.
+	if (isPostgres) {
+		for (const file of files) {
+			if (!file.path.startsWith("src/server/") || file.path === "src/server/pg.ts" || file.path === "src/server/auth.ts") {
+				continue;
+			}
+			if (/\bc\.env\.DB\b|\benv\.DB\b|\bDB\s*\.\s*prepare\s*\(/.test(file.content)) {
+				errors.push(
+					`${file.path}: uses D1 "c.env.DB", but Cloud Pro uses PostgreSQL. Import { pgQuery, pgOne, pgExec, pgTx } from "./pg" with positional $1, $2 parameters.`,
+				);
+			}
+			if (/\b(?:pgQuery|pgOne|pgExec)\s*(?:<[^>()\n]*>)?\([^)]*\?\s*(?:,|'|"|`|\bAND\b|\bOR\b|\bLIMIT\b|\bOFFSET\b)/i.test(file.content)) {
+				errors.push(
+					`${file.path}: uses SQLite "?" placeholders inside pgQuery/pgOne/pgExec instead of PostgreSQL "$1, $2" positional parameters.`,
+				);
 			}
 		}
 	}
@@ -742,6 +784,19 @@ export function findBackendIntegrationProblems(files: { path: string; content: s
 				file.path === "src/lib/api.ts"
 			) {
 				continue;
+			}
+			// Built-in cloud alignment: require frontend /api/* calls to route through src/lib/api.ts call() when present
+			// (skip AuthGate backward-compat or binary/download /api/files/ fetches).
+			if (apiClientFile && file.path !== "src/auth/AuthGate.tsx") {
+				const rawFetchRe = /\bfetch\(\s*(['"`])(\/api\/[^'"`?]+)(?:\?[^'"`]*)?\1/g;
+				for (const fm of file.content.matchAll(rawFetchRe)) {
+					const fetchedPath = fm[2];
+					if (fetchedPath.startsWith("/api/files")) continue;
+					errors.push(
+						`${file.path}: calls raw fetch("${fetchedPath}") instead of call() from "./lib/api". Import { call, asArray } from "./lib/api" so credentials, Content-Type, and ApiError handling work identically in preview and deployed Worker.`,
+					);
+					break;
+				}
 			}
 			for (const match of file.content.matchAll(FRONTEND_API_CALL_RE)) {
 				const rawPath = match[1].replace(/\/+$/, "") || "/";
@@ -888,15 +943,17 @@ function extractMigrationTableSchemas(files: { path: string; content: string }[]
 					const colName = (colMatch?.[1] ?? colMatch?.[2] ?? colMatch?.[3] ?? colMatch?.[4] ?? "").trim().toLowerCase();
 					if (!colName) continue;
 					const rest = colMatch?.[5] ?? "";
-					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|TEXT|VARCHAR\s*\([^)]*\)|CHAR\s*\([^)]*\)|REAL|FLOAT|DOUBLE|NUMERIC|DECIMAL|BLOB|BOOLEAN)\b/i.exec(
+					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|SERIAL|BIGSERIAL|SMALLSERIAL|TEXT|VARCHAR\s*\([^)]*\)|CHAR\s*\([^)]*\)|REAL|FLOAT|DOUBLE(?:\s+PRECISION)?|NUMERIC(?:\s*\([^)]*\))?|DECIMAL(?:\s*\([^)]*\))?|BLOB|BYTEA|BOOLEAN|BOOL|TIMESTAMPTZ|TIMESTAMP|DATE|UUID|JSONB|JSON)\b/i.exec(
 						rest,
 					);
 					const declaredType = (typeMatch?.[1] ?? "TEXT").toUpperCase().replace(/\s*\([^)]*\)/, "");
 					const spec: SqlColumnSpec = {
 						name: colName,
 						declaredType,
-						notNull: /\bNOT\s+NULL\b/i.test(rest) && !/\bPRIMARY\s+KEY\s+AUTOINCREMENT\b/i.test(rest),
-						hasDefault: /\bDEFAULT\b/i.test(rest),
+						notNull:
+							/\bNOT\s+NULL\b/i.test(rest) &&
+							!/\bPRIMARY\s+KEY\s+AUTOINCREMENT\b|\bGENERATED\s+ALWAYS\s+AS\s+IDENTITY\b|\bSERIAL\b/i.test(rest),
+						hasDefault: /\bDEFAULT\b|\bSERIAL\b|\bGENERATED\s+ALWAYS\b/i.test(rest),
 					};
 					const inlineCheck = /\bCHECK\s*\(([^;]+)\)/i.exec(rest);
 					if (inlineCheck) {
@@ -925,12 +982,12 @@ function extractMigrationTableSchemas(files: { path: string; content: string }[]
 				const rest = alterAddMatch[9] ?? "";
 				if (tableName && colName) {
 					const cols = tableSchemas.get(tableName) ?? new Map<string, SqlColumnSpec>();
-					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|TEXT|VARCHAR|REAL|FLOAT|NUMERIC|BLOB|BOOLEAN)\b/i.exec(rest);
+					const typeMatch = /^\s*(INTEGER|INT|BIGINT|SMALLINT|TINYINT|SERIAL|BIGSERIAL|TEXT|VARCHAR|REAL|FLOAT|DOUBLE(?:\s+PRECISION)?|NUMERIC|DECIMAL|BLOB|BYTEA|BOOLEAN|BOOL|TIMESTAMPTZ|TIMESTAMP|DATE|UUID|JSONB|JSON)\b/i.exec(rest);
 					const spec: SqlColumnSpec = {
 						name: colName,
 						declaredType: (typeMatch?.[1] ?? "TEXT").toUpperCase(),
 						notNull: /\bNOT\s+NULL\b/i.test(rest),
-						hasDefault: /\bDEFAULT\b/i.test(rest),
+						hasDefault: /\bDEFAULT\b|\bSERIAL\b|\bGENERATED\s+ALWAYS\b/i.test(rest),
 					};
 					const inlineCheck = /\bCHECK\s*\(([^;]+)\)/i.exec(rest);
 					if (inlineCheck) applyCheckCondition(spec, inlineCheck[1]);
@@ -1146,6 +1203,9 @@ function findServerSqlColumnProblems(
 		"sqlite_schema",
 		"sqlite_temp_master",
 		"sqlite_sequence",
+		"pg_tables",
+		"pg_catalog",
+		"information_schema",
 	]);
 	const reportMissingTable = (tableName: string) => {
 		const key = `missing_table:${tableName}`;
@@ -1174,7 +1234,7 @@ function findServerSqlColumnProblems(
 				/\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))\b/gi,
 			)) {
 				const tbl = (tblMatch[1] ?? tblMatch[2] ?? tblMatch[3] ?? tblMatch[4] ?? "").toLowerCase();
-				if (tbl && !tbl.startsWith("sqlite_") && !tbl.startsWith("pragma_") && !allowedTables.has(tbl)) {
+				if (tbl && !tbl.startsWith("sqlite_") && !tbl.startsWith("pragma_") && !tbl.startsWith("pg_") && !allowedTables.has(tbl)) {
 					reportMissingTable(tbl);
 				}
 			}
@@ -1431,6 +1491,20 @@ export function findNestedShellProblems(
 	for (const path of filesByPath.keys()) {
 		if (!isSourceFilePath(path)) continue;
 		for (const dep of resolvedImportsOf(path)) allImportedTargets.add(dep);
+	}
+	// Multi-page preview safety: flag bare <a href="/page"> internal anchors lacking click prevention (break MemoryRouter / state views in srcdoc preview).
+	for (const [path, content] of filesByPath.entries()) {
+		if (!/^src\/.*\.(?:tsx|jsx)$/i.test(path)) continue;
+		const anchorRe = /<a\b([^>]*\bhref=["'](\/[^"'#?][^"']*)["'][^>]*)>/gi;
+		for (const am of content.matchAll(anchorRe)) {
+			const attrs = am[1];
+			const href = am[2];
+			if (href.startsWith("/api/") || /\bdownload\b|\btarget=["']_blank["']|\bonClick\s*=/i.test(attrs)) continue;
+			problems.push(
+				`${path}: renders bare <a href="${href}"> without <Link> or an onClick preventDefault handler, which fails to update MemoryRouter/React state inside preview iframes. Replace with react-router-dom <Link to="${href}"> or a <button> handler.`,
+			);
+			break;
+		}
 	}
 	for (const { label, pattern } of DUPLICATE_CHROME_ROLE_PATTERNS) {
 		const activeMatches = [...filesByPath.keys()].filter((p) => pattern.test(p) && allImportedTargets.has(p));
@@ -1839,6 +1913,17 @@ export function findCssAnimationProblems(files: { path: string; content: string 
 		}
 	}
 
+	// Ensure CSS stylesheets do not include external @import url(...) alongside Tailwind CSS
+	// (the Cloudflare deploy stylesheet compiler in src/build/tailwind.ts only resolves "tailwindcss").
+	for (const cssFile of cssFiles) {
+		const extImport = /@import\s+(?:url\(\s*["']?https?:|["']https?:)/i.exec(cssFile.content);
+		if (extImport) {
+			problems.push(
+				`${cssFile.path}: mixes external CSS @import with Tailwind CSS, which fails the deployed Tailwind compiler. Move Google Fonts links into index.html <link> tags instead.`,
+			);
+		}
+	}
+
 	// Ensure src/index.css is actually imported if it defines custom keyframes or custom class rules.
 	const indexCss = cssFiles.find((f) => f.path === "src/index.css");
 	if (indexCss && (/@keyframes\s+/i.test(indexCss.content) || /(?:^|\n)\.[A-Za-z_-][A-Za-z0-9_-]*\s*\{/.test(indexCss.content))) {
@@ -1907,4 +1992,127 @@ export function findCssAnimationProblems(files: { path: string; content: string 
 		}
 	}
 	return problems;
+}
+
+export type IntegrationCheckSummary = {
+	syntaxErrors: string[];
+	placeholderErrs: string[];
+	importErrs: string[];
+	unrendered: string[];
+	backendErrors: string[];
+	nestedShellErrors: string[];
+};
+
+export type PrioritizedRepairTarget = {
+	path: string;
+	tier: 0 | 1;
+	reasons: string[];
+};
+
+/** Extracts the leading project file path from a validator diagnostic formatted as `<path>: ...` or `<path> ...`. */
+export function extractDiagnosticPath(message: string): string | null {
+	const match = /^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?=[:\s]|$)/.exec(message.trim());
+	return match ? match[1] : null;
+}
+
+/**
+ * Coalesces all validation errors by file path and ranks targets by severity tier
+ * (Tier 0 = fatal runtime/ESM/auth/SQL blockers; Tier 1 = shell, AuthGate, JSX props, CSS, placeholders).
+ */
+export function prioritizeRepairTargets(
+	check: Omit<IntegrationCheckSummary, "unrendered">,
+	protectedPaths: readonly string[] = [],
+): PrioritizedRepairTarget[] {
+	const protectedSet = new Set(protectedPaths);
+	const byPath = new Map<string, { tier: 0 | 1; reasons: string[] }>();
+
+	const addDiagnostic = (msg: string, tier: 0 | 1) => {
+		const path = extractDiagnosticPath(msg);
+		if (!path || protectedSet.has(path)) return;
+		const existing = byPath.get(path);
+		if (existing) {
+			if (tier < existing.tier) existing.tier = tier;
+			if (!existing.reasons.includes(msg)) existing.reasons.push(msg);
+		} else {
+			byPath.set(path, { tier, reasons: [msg] });
+		}
+	};
+
+	for (const msg of check.syntaxErrors) addDiagnostic(msg, 0);
+	for (const msg of check.importErrs) addDiagnostic(msg, 0);
+	for (const msg of check.backendErrors) addDiagnostic(msg, 0);
+	for (const msg of check.nestedShellErrors) {
+		const tier: 0 | 1 = /references "React\.\*" at runtime/i.test(msg) ? 0 : 1;
+		addDiagnostic(msg, tier);
+	}
+	for (const msg of check.placeholderErrs) addDiagnostic(msg, 1);
+
+	const pathOrder = (p: string): number => {
+		if (p === "src/App.tsx") return 0;
+		if (p === "src/auth/AuthGate.tsx") return 1;
+		if (p === "src/Home.tsx") return 2;
+		if (p.startsWith("src/server/") || p === "src/worker.ts") return 3;
+		if (p.startsWith("migrations/")) return 4;
+		return 5;
+	};
+
+	return Array.from(byPath, ([path, info]) => ({ path, tier: info.tier, reasons: info.reasons })).sort(
+		(a, b) => a.tier - b.tier || pathOrder(a.path) - pathOrder(b.path) || a.path.localeCompare(b.path),
+	);
+}
+
+/**
+ * Deduplicates and bounds diagnostic error lists before sending them to AI repair calls,
+ * keeping token usage lean while preserving affected file paths and root causes.
+ */
+export function trimDiagnosticMessages(
+	messages: readonly string[],
+	maxItems = 8,
+	maxTotalChars = 1600,
+): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	let totalChars = 0;
+
+	for (const raw of messages) {
+		const normalized = raw.replace(/\s+/g, " ").trim();
+		if (!normalized) continue;
+		const capped = normalized.length > 900 ? `${normalized.slice(0, 860)}…${normalized.slice(-36)}` : normalized;
+		if (seen.has(capped)) continue;
+		if (out.length > 0 && (out.length >= maxItems || totalChars + capped.length + 1 > maxTotalChars)) {
+			break;
+		}
+		seen.add(capped);
+		out.push(capped);
+		totalChars += capped.length + 1;
+	}
+	return out;
+}
+
+/**
+ * Identifies guaranteed-crash runtime/backend blockers that must block publishing a broken revision
+ * if still unresolved after repair attempts complete.
+ */
+export function findFatalBuildBlockers(check: IntegrationCheckSummary): string[] {
+	const fatal: string[] = [...check.syntaxErrors];
+	for (const msg of check.importErrs) {
+		if (
+			/\bcannot find module\b|\bdoes not export\b|\bhas no default export\b|\bnon-ASCII\b/i.test(msg)
+		) {
+			fatal.push(msg);
+		}
+	}
+	for (const msg of check.backendErrors) {
+		if (
+			/\bBEFORE requireUser runs\b|\bnonexistent table\b|\bnot imported or mounted in registerAppRoutes\b/i.test(msg)
+		) {
+			fatal.push(msg);
+		}
+	}
+	for (const msg of check.nestedShellErrors) {
+		if (/references "React\.\*" at runtime/i.test(msg)) {
+			fatal.push(msg);
+		}
+	}
+	return fatal;
 }

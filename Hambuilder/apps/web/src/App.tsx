@@ -81,6 +81,7 @@ function LandingShell({
 function App() {
 	const queryClient = useQueryClient();
 	const [heroPrompt, setHeroPrompt] = useState("");
+	const [cloudTier, setCloudTier] = useState<"normal" | "pro">("normal");
 	const [authRequired, setAuthRequired] = useState(false);
 	const buildAfterAuth = useRef(false);
 	const [studioProjectId, setStudioProjectId] = useState<string | null>(() => {
@@ -132,14 +133,22 @@ function App() {
 				organizationId,
 				name: deriveProjectTitle(promptText),
 				description: "Created from Askanz prompt studio",
+				cloudTier,
 			});
 			await queryClient.invalidateQueries({ queryKey: ["projects"] });
 			return { projectId: created.id, promptText };
 		},
+		onMutate: () => {
+			setHeroPrompt("");
+		},
 		onSuccess: ({ projectId, promptText }) => {
+			setHeroPrompt("");
 			setStudioInitialPrompt(promptText);
 			setStudioAutoRun(true);
 			setStudioProjectId(projectId);
+		},
+		onError: (_error, promptText) => {
+			setHeroPrompt((current) => (current === "" ? promptText : current));
 		},
 	});
 
@@ -274,6 +283,7 @@ function App() {
 						setStudioProjectId(id);
 					}}
 					onBack={() => {
+						setStudioInitialPrompt(undefined);
 						setStudioAutoRun(false);
 						setStudioProjectId(null);
 					}}
@@ -337,8 +347,38 @@ function App() {
 							placeholder="Describe an app…"
 							className="block w-full resize-none bg-transparent px-3 py-2 text-sm leading-6 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 						/>
-						<div className="mt-2 flex items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
-							<PromptLengthHint value={heroPrompt} />
+						<div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+							<div className="flex flex-wrap items-center gap-2">
+								<div
+									role="group"
+									aria-label="Cloud tier"
+									className="inline-flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900/90 p-0.5 text-[11px]"
+								>
+									{(
+										[
+											{ id: "normal", label: "Normal Cloud (D1)" },
+											{ id: "pro", label: "Cloud Pro (PostgreSQL)" },
+										] as const
+									).map((tier) => (
+										<button
+											key={tier.id}
+											type="button"
+											aria-pressed={cloudTier === tier.id}
+											onClick={() => setCloudTier(tier.id)}
+											className={`rounded-md px-2 py-1 font-medium transition ${
+												cloudTier === tier.id
+													? tier.id === "pro"
+														? "bg-emerald-600 text-white"
+														: "bg-indigo-600 text-white"
+													: "text-zinc-400 hover:text-zinc-200"
+											}`}
+										>
+											{tier.label}
+										</button>
+									))}
+								</div>
+								<PromptLengthHint value={heroPrompt} />
+							</div>
 							<Button
 								type="submit"
 								disabled={quickStartProject.isPending || heroPrompt.trim() === "" || promptLengthOver(heroPrompt)}

@@ -234,3 +234,52 @@ export function nextMigrationPath(existingPaths: string[], name: string): string
 	return `migrations/${String(next).padStart(4, "0")}_${name}.sql`;
 }
 
+export const PG_USER_TABLE_FILTER = `schemaname = 'public' AND tablename <> '${MIGRATION_TRACKING_TABLE.replace(/'/g, "''")}'`;
+
+// PostgreSQL row & pagination query builder ($1, $2, ... parameters; casts columns to TEXT for search).
+export function buildPgTableRowsQuery(input: {
+	table: string;
+	columns: string[];
+	primaryKey: string | null;
+	limit: number;
+	offset: number;
+	search?: string;
+	sort?: string;
+	direction?: "asc" | "desc";
+}): { sql: string; params: unknown[]; countSql: string } {
+	const quoted = quoteIdentifier(input.table);
+	const term = input.search?.trim() ?? "";
+	const params: unknown[] = [];
+	let where = "";
+	if (term && input.columns.length > 0) {
+		const escaped = term.replace(/[\\%_]/g, (character) => `\\${character}`);
+		const pattern = `%${escaped}%`;
+		const conditions = input.columns.map((column, index) => {
+			params.push(pattern);
+			return `CAST(${quoteIdentifier(column)} AS TEXT) LIKE $${index + 1} ESCAPE '\\'`;
+		});
+		where = ` WHERE ${conditions.join(" OR ")}`;
+	}
+	const sortColumn = input.sort && input.columns.includes(input.sort) ? input.sort : input.primaryKey;
+	const order = sortColumn
+		? ` ORDER BY ${quoteIdentifier(sortColumn)} ${input.direction === "desc" ? "DESC" : "ASC"}`
+		: "";
+	return {
+		sql: `SELECT * FROM ${quoted}${where}${order} LIMIT ${input.limit} OFFSET ${input.offset}`,
+		params,
+		countSql: `SELECT COUNT(*)::int AS count FROM ${quoted}${where}`,
+	};
+}
+
+export function pgRowKeyClause(table: UserTableInfo, rowKey: string): { sql: string; params: unknown[] } {
+	const column = table.primaryKey ? quoteIdentifier(table.primaryKey) : quoteIdentifier(table.columns[0] ?? "id");
+	return { sql: `CAST(${column} AS TEXT) = $1`, params: [rowKey] };
+}
+
+export function toPgValue(value: unknown): string | number | boolean | Uint8Array | null {
+	if (value === null || value === undefined) return null;
+	if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
+	if (value instanceof Uint8Array) return value;
+	return JSON.stringify(value);
+}
+

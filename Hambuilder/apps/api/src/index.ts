@@ -109,6 +109,11 @@ import {
 	listDatabaseBackups,
 	restoreDatabaseFromBackup,
 } from "./cloudflare/database-recovery";
+import {
+	ensureProjectPostgresDatabase,
+	findProjectHyperdrive,
+	PostgresProvisioningError,
+} from "./cloudflare/hyperdrive";
 import { PreviewAuthError, runPreviewAuth } from "./cloudflare/preview-auth";
 import { ensureProjectBucket, findProjectBucket } from "./cloudflare/r2";
 import {
@@ -320,6 +325,7 @@ function projectPayload(row: typeof project.$inferSelect) {
 		name: row.name,
 		slug: row.slug,
 		description: row.description,
+		cloudTier: row.cloudTier ?? "normal",
 		createdAt: row.createdAt.toISOString(),
 		updatedAt: row.updatedAt.toISOString(),
 	});
@@ -425,6 +431,7 @@ app.post(
 			name: body.name,
 			slug: `${nameSlug}-${crypto.randomUUID().slice(0, 8)}`,
 			description: body.description ?? null,
+			cloudTier: body.cloudTier ?? "normal",
 			createdBy: userId,
 			createdAt: now,
 			updatedAt: now,
@@ -808,6 +815,9 @@ app.patch(
 		if (body.description !== undefined) {
 			values.description = body.description;
 		}
+		if (body.cloudTier !== undefined) {
+			values.cloudTier = body.cloudTier;
+		}
 
 		const [updated] = await db
 			.update(project)
@@ -1105,6 +1115,10 @@ function handleSubsystemError(context: Context<AppEnvironment>, error: unknown) 
 	}
 	if (error instanceof DeploymentFailedError || error instanceof D1ProvisioningError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), 502);
+	}
+	if (error instanceof PostgresProvisioningError) {
+		const status = /not configured/i.test(error.message) ? 503 : 502;
+		return context.json(apiErrorResponseSchema.parse({ error: error.message }), status);
 	}
 	if (error instanceof SecretError) {
 		return context.json(apiErrorResponseSchema.parse({ error: error.message }), error.status);
@@ -1538,6 +1552,7 @@ app.post(
 				environment: body.environment,
 				versionId: body.versionId,
 				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
+				postgresAdminUrl: context.env.POSTGRES_ADMIN_URL,
 				customDomain: body.customDomain,
 				dispatchNamespace: context.env.CLOUDFLARE_DISPATCH_NAMESPACE,
 				saasZoneId: context.env.CLOUDFLARE_SAAS_ZONE_ID,
@@ -1600,6 +1615,7 @@ app.post(
 				targetDeploymentId: body.targetDeploymentId,
 				restoreDatabase: body.restoreDatabase,
 				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
+				postgresAdminUrl: context.env.POSTGRES_ADMIN_URL,
 				dispatchNamespace: context.env.CLOUDFLARE_DISPATCH_NAMESPACE,
 				saasZoneId: context.env.CLOUDFLARE_SAAS_ZONE_ID,
 			});
@@ -2036,7 +2052,7 @@ app.post("/api/projects/:projectId/database/ask/answer", requireSession, require
 	}
 });
 
-// Cloud environments: the preview lives in the browser; production is a Cloudflare D1 database created on demand.
+// Cloud environments: Preview runs in the browser (SQLite or PGlite for Cloud Pro); Production uses Cloudflare D1 (Normal) or VPS PostgreSQL + Hyperdrive (Cloud Pro).
 app.get("/api/projects/:projectId/environments", requireSession, async (context) => {
 	const projectId = context.req.param("projectId");
 	const access = await findProjectWithRole(context.env.DB, projectId, context.get("userId"));
@@ -2044,11 +2060,34 @@ app.get("/api/projects/:projectId/environments", requireSession, async (context)
 		return context.json(apiErrorResponseSchema.parse({ error: "Project not found." }), 404);
 	}
 	try {
-		const production = await findProjectDatabase(drizzle(context.env.DB), { projectId, environment: "production" });
+		const db = drizzle(context.env.DB);
+		const cloudTier = access.project.cloudTier === "pro" ? "pro" : "normal";
+		if (cloudTier === "pro") {
+			const hyperdrive = await findProjectHyperdrive(db, { projectId, environment: "production" });
+			return context.json(
+				projectEnvironmentsSchema.parse({
+					cloudTier,
+					preview: { location: "browser", storage: "indexeddb", databaseEngine: "pglite" },
+					production: {
+						provisioned: Boolean(hyperdrive),
+						databaseName: hyperdrive?.databaseName ?? null,
+						databaseEngine: "postgres",
+						hyperdriveConfigured: Boolean(hyperdrive?.hyperdriveId),
+					},
+				}),
+			);
+		}
+		const production = await findProjectDatabase(db, { projectId, environment: "production" });
 		return context.json(
 			projectEnvironmentsSchema.parse({
-				preview: { location: "browser", storage: "indexeddb" },
-				production: { provisioned: Boolean(production), databaseName: production?.databaseName ?? null },
+				cloudTier,
+				preview: { location: "browser", storage: "indexeddb", databaseEngine: "sqlite" },
+				production: {
+					provisioned: Boolean(production),
+					databaseName: production?.databaseName ?? null,
+					databaseEngine: "d1",
+					hyperdriveConfigured: false,
+				},
 			}),
 		);
 	} catch (error) {
@@ -2066,13 +2105,37 @@ app.post("/api/projects/:projectId/environments/production", requireSession, req
 		return context.json(apiErrorResponseSchema.parse({ error: "Creating environments is forbidden." }), 403);
 	}
 	try {
-		const database = await ensureProjectDatabase(drizzle(context.env.DB), requireCloudflareCredentials(context.env), {
+		const db = drizzle(context.env.DB);
+		if (access.project.cloudTier === "pro") {
+			const pgDb = await ensureProjectPostgresDatabase(db, requireCloudflareCredentials(context.env), {
+				projectId,
+				projectSlug: access.project.slug,
+				environment: "production",
+				postgresAdminUrl: context.env.POSTGRES_ADMIN_URL,
+				secretsKey: context.env.SECRETS_ENCRYPTION_KEY,
+			});
+			return context.json(
+				projectEnvironmentsSchema.shape.production.parse({
+					provisioned: true,
+					databaseName: pgDb.databaseName,
+					databaseEngine: "postgres",
+					hyperdriveConfigured: true,
+				}),
+				201,
+			);
+		}
+		const database = await ensureProjectDatabase(db, requireCloudflareCredentials(context.env), {
 			projectId,
 			projectSlug: access.project.slug,
 			environment: "production",
 		});
 		return context.json(
-			projectEnvironmentsSchema.shape.production.parse({ provisioned: true, databaseName: database.databaseName }),
+			projectEnvironmentsSchema.shape.production.parse({
+				provisioned: true,
+				databaseName: database.databaseName,
+				databaseEngine: "d1",
+				hyperdriveConfigured: false,
+			}),
 			201,
 		);
 	} catch (error) {

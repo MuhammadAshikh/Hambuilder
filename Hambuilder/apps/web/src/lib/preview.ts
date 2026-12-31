@@ -299,7 +299,7 @@ const PREVIEW_BRIDGE_SCRIPT = `
       delete pending[data.id];
       return;
     }
-    if ((data.type === "hambuilder-preview-d1-result" || data.type === "hambuilder-preview-storage-result" || data.type === "hambuilder-preview-env-result") && pendingHost[data.id]) {
+    if ((data.type === "hambuilder-preview-d1-result" || data.type === "hambuilder-preview-pg-result" || data.type === "hambuilder-preview-storage-result" || data.type === "hambuilder-preview-env-result") && pendingHost[data.id]) {
       var cb = pendingHost[data.id];
       delete pendingHost[data.id];
       cb(data);

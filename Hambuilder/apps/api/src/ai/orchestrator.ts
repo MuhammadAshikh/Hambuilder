@@ -6,12 +6,14 @@ import {
 	type GenerationStage,
 	type ProjectVersion,
 	type StackSelection,
+	importSpecifiersOf,
 	isSourceFilePath,
 	sanitizeUserFacingText,
 } from "@hambuilder/shared-types";
 import {
 	type AiCallReserveHook,
 	AiGenerationError,
+	type DatabaseDialect,
 	generateStructuredAppChanges,
 	selectDesignDirection,
 	type GenerationMode,
@@ -58,6 +60,8 @@ import {
 	findSyntaxErrors,
 	formatMigrationSchemasSummary,
 	formatTypeScriptContractSummary,
+	prioritizeRepairTargets,
+	trimDiagnosticMessages,
 } from "./code-validation";
 import {
 	classifyFailure,
@@ -75,6 +79,7 @@ import {
 import {
 	MAX_ARCH_CUMULATIVE_SPLITS,
 	MAX_BACKEND_CUMULATIVE_SPLITS,
+	MAX_CONCURRENT_REPAIRS,
 	MAX_FILES_PER_BUILD,
 	MAX_FILES_PER_GENERATION_WAVE,
 	MAX_FILES_PER_PROJECT,
@@ -110,6 +115,8 @@ import {
 	FULLSTACK_AUTH_CONTRACTS,
 	FULLSTACK_PROTECTED_PATHS,
 	hasFrontendOnlyOptOut,
+	isFullstackTemplateId,
+	protectedPathsForTemplate,
 	selectStackForPrompt,
 	STARTER_TEMPLATES,
 	templateShellPaths,
@@ -163,21 +170,30 @@ function mergeRequirementsIntoStack(
 	const needsAuth = base.auth || req.authRequired;
 	const needsDb = base.database !== "none" || req.dataEntities.length > 0 || needsAuth;
 	const needsStorage = base.storage === "r2" || req.storageRequired;
+	const fallbackFullstack: StarterTemplateId =
+		base.database === "hyperdrive-postgres" ? "fullstack-postgres" : "fullstack-cloudflare";
 	const templateId: StarterTemplateId =
-		base.templateId === "fullstack-cloudflare"
-			? "fullstack-cloudflare"
+		isFullstackTemplateId(base.templateId)
+			? base.templateId
 			: base.templateId === "hono-api" && !req.visualRequirements.length && !req.features.length
 				? "hono-api"
 				: needsAuth || needsDb || needsStorage
-					? "fullstack-cloudflare"
+					? fallbackFullstack
 					: base.templateId;
 	return {
 		...base,
 		templateId,
 		frontend: templateId !== "hono-api",
 		backend: templateId !== "react-vite-tailwind",
-		database: base.database !== "none" ? base.database : needsDb ? "d1" : "none",
-		auth: templateId === "fullstack-cloudflare" ? needsAuth : base.auth,
+		database:
+			base.database !== "none"
+				? base.database
+				: needsDb
+					? templateId === "fullstack-postgres"
+						? "hyperdrive-postgres"
+						: "d1"
+					: "none",
+		auth: isFullstackTemplateId(templateId) ? needsAuth : base.auth,
 		storage: needsStorage ? "r2" : "none",
 	};
 }
@@ -190,8 +206,9 @@ export function preserveExistingProjectStack(
 	prompt: string,
 	requestedTemplate: StarterTemplateId | "auto",
 	existingPaths: string[] | null,
+	cloudTier: "normal" | "pro" = "normal",
 ): StackSelection {
-	const base = selectStackForPrompt(prompt, requestedTemplate);
+	const base = selectStackForPrompt(prompt, requestedTemplate, cloudTier);
 	if (requestedTemplate !== "auto" || !existingPaths || existingPaths.length === 0) {
 		return base;
 	}
@@ -200,12 +217,13 @@ export function preserveExistingProjectStack(
 		existingPaths.includes("src/auth/AuthGate.tsx") ||
 		existingPaths.some((p) => p.startsWith("src/server/") || p.startsWith("migrations/"));
 	if (isExistingFullstack) {
+		const usePostgres = cloudTier === "pro" || existingPaths.includes("src/server/pg.ts");
 		return {
 			...base,
-			templateId: "fullstack-cloudflare",
+			templateId: usePostgres ? "fullstack-postgres" : "fullstack-cloudflare",
 			frontend: true,
 			backend: true,
-			database: base.database !== "none" ? base.database : "d1",
+			database: usePostgres ? "hyperdrive-postgres" : base.database !== "none" ? base.database : "d1",
 			auth:
 				base.auth ||
 				existingPaths.includes("src/server/auth.ts") ||
@@ -227,7 +245,7 @@ export function preserveExistingProjectStack(
 }
 
 function buildAuthNote(stack: StackSelection): string {
-	if (stack.templateId !== "fullstack-cloudflare") return "";
+	if (!isFullstackTemplateId(stack.templateId)) return "";
 	return stack.auth
 		? "Keep email and password sign-in working in this version: the sign-in screen, the /api/auth routes and the users and sessions tables."
 		: "The user asked for no login. Remove the sign-in gate and the /api/auth routes from src/worker.ts and src/App.tsx, and keep the other features.";
@@ -251,6 +269,7 @@ export async function prepareOrchestratedGeneration(
 		prompt: string;
 		approvedPlan?: string;
 		requestedTemplate: StarterTemplateId | "auto";
+		cloudTier?: "normal" | "pro";
 		images?: ImageInput[];
 		imagePreviews?: ImageInput[];
 		phasedGenerationEnabled?: string;
@@ -292,12 +311,13 @@ export async function prepareOrchestratedGeneration(
 	const combinedPrompt = input.approvedPlan
 		? `${input.prompt}\n\nApproved plan (follow it closely):\n${input.approvedPlan}`
 		: input.prompt;
+	const cloudTier: "normal" | "pro" = input.cloudTier === "pro" ? "pro" : "normal";
 	const head = await getCurrentHead(db, input.projectId);
 	const baseVersionId = head?.currentVersionId ?? null;
 	const basePaths = baseVersionId
 		? (await getVersionFiles(db, input.projectId, baseVersionId)).map((f) => f.path)
 		: null;
-	const stack = preserveExistingProjectStack(combinedPrompt, input.requestedTemplate, basePaths);
+	const stack = preserveExistingProjectStack(combinedPrompt, input.requestedTemplate, basePaths, cloudTier);
 	const template = STARTER_TEMPLATES[stack.templateId];
 	const existingPaths = basePaths ?? template.files.map((f) => f.path);
 
@@ -317,6 +337,7 @@ export async function prepareOrchestratedGeneration(
 		images: input.images,
 		imagePreviews: input.imagePreviews,
 		requestedTemplate: input.requestedTemplate,
+		cloudTier,
 	};
 
 	const run = await createGenerationRun(db, bucket, {
@@ -516,6 +537,7 @@ export async function startOrchestratedGeneration(
 		prompt: string;
 		approvedPlan?: string;
 		requestedTemplate: StarterTemplateId | "auto";
+		cloudTier?: "normal" | "pro";
 		images?: ImageInput[];
 		imagePreviews?: ImageInput[];
 		phasedGenerationEnabled?: string;
@@ -640,7 +662,9 @@ async function executeGenerationRun(
 	const combinedPrompt = request.approvedPlan
 		? `${request.prompt}\n\nApproved plan (follow it closely):\n${request.approvedPlan}`
 		: request.prompt;
-	let stack = parsedConfig.stack ?? selectStackForPrompt(combinedPrompt, request.requestedTemplate);
+	let stack =
+		parsedConfig.stack ??
+		selectStackForPrompt(combinedPrompt, request.requestedTemplate, request.cloudTier ?? "normal");
 	const build = createBuildRecorder(
 		request.prompt,
 		selectStoredBuildImages(request.images, request.imagePreviews),
@@ -755,14 +779,15 @@ async function executeGenerationRun(
 				requestLabel: "Preparing single-pass generation",
 			});
 			const authNote = buildAuthNote(stack);
-			const protectedPaths =
-				stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+			const protectedPaths = protectedPathsForTemplate(stack.templateId, stack.auth);
+			const databaseDialect: DatabaseDialect = stack.database === "hyperdrive-postgres" ? "hyperdrive-postgres" : "d1";
 			const genInput: GenerationInput = {
 				prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
 				templateName: initialTemplate.name,
 				existingPaths,
 				protectedPaths,
 				mode: run.mode,
+				databaseDialect,
 				designDirection: selectDesignDirection(combinedPrompt) || undefined,
 				images: request.images,
 				lookupPackage: input.lookupPackage,
@@ -856,15 +881,16 @@ async function executeGenerationRun(
 				waitingOnModel: true,
 				requestLabel: "Planning application files",
 			});
-			const protectedPaths =
-				stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+			const protectedPaths = protectedPathsForTemplate(stack.templateId, stack.auth);
 			const authNote = buildAuthNote(stack);
+			const databaseDialect: DatabaseDialect = stack.database === "hyperdrive-postgres" ? "hyperdrive-postgres" : "d1";
 			const genInput: GenerationInput = {
 				prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
 				templateName: initialTemplate.name,
 				existingPaths,
 				protectedPaths,
 				mode: run.mode,
+				databaseDialect,
 				designDirection: selectDesignDirection(combinedPrompt) || undefined,
 				images: request.images,
 				lookupPackage: input.lookupPackage,
@@ -927,9 +953,10 @@ async function executeGenerationRun(
 			prompt: combinedPrompt,
 			templateId: stack.templateId,
 			templateName: initialTemplate.name,
+			databaseDialect: stack.database === "hyperdrive-postgres" ? "hyperdrive-postgres" : "d1",
 			mode: run.mode,
 			existingPaths,
-			protectedPaths: stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [],
+			protectedPaths: protectedPathsForTemplate(stack.templateId, stack.auth),
 			images: request.images,
 			signal: lease.signal,
 			onActivity: emitActivity,
@@ -1031,14 +1058,15 @@ async function executeGenerationRun(
 			}
 		};
 		const mode: GenerationMode = stack.templateId === "react-vite-tailwind" ? "frontend" : "fullstack";
-		const protectedPaths =
-			stack.auth && stack.templateId === "fullstack-cloudflare" ? FULLSTACK_PROTECTED_PATHS : [];
+		const protectedPaths = protectedPathsForTemplate(stack.templateId, stack.auth);
 		const authNote = buildAuthNote(stack);
+		const effectiveDialect: DatabaseDialect = stack.database === "hyperdrive-postgres" ? "hyperdrive-postgres" : "d1";
 		const plannerCtx: PlannerCallContext = {
 			...initialCtx,
 			prompt: authNote ? `${combinedPrompt}\n\n${authNote}` : combinedPrompt,
 			templateId: stack.templateId,
 			templateName: template.name,
+			databaseDialect: effectiveDialect,
 			existingPaths: effectiveExistingPaths,
 			mode,
 			protectedPaths,
@@ -1212,7 +1240,7 @@ async function executeGenerationRun(
 				const hasRemainingEntryGroup = pendingFileGroups
 					.slice(wStart)
 					.some((item) => item.group.layer === "entry");
-				const entrySlotReserve = firstLayer !== "entry" && hasRemainingEntryGroup ? 3 : 0;
+				const entrySlotReserve = firstLayer !== "entry" && hasRemainingEntryGroup ? 4 : 0;
 				const remainingGroupsInStage = Math.max(1, pendingFileGroups.length - (wStart - wave.length) - (entrySlotReserve > 0 ? 1 : 0));
 				activePhaseKey = wave.length === 1 ? `files_${wave[0].group.groupKey}` : "files";
 				await emitStage("planning_files", {
@@ -1305,6 +1333,9 @@ async function executeGenerationRun(
 
 		const designBrief = [
 			architecture.designTokens ? `Planned design tokens: ${architecture.designTokens}` : "",
+			requirements.motionRequirements?.length
+				? `Motion tokens & choreography: ${requirements.motionRequirements.join("; ")}`
+				: "",
 			selectDesignDirection(plannerCtx.prompt),
 		]
 			.filter(Boolean)
@@ -1316,6 +1347,7 @@ async function executeGenerationRun(
 			existingPaths: effectiveExistingPaths,
 			protectedPaths,
 			mode,
+			databaseDialect: effectiveDialect,
 			designDirection: designBrief || undefined,
 			images: request.images,
 			lookupPackage: input.lookupPackage,
@@ -1340,6 +1372,7 @@ async function executeGenerationRun(
 			store,
 			stack,
 			ordered,
+			requirements,
 			existingPaths: effectiveExistingPaths,
 			previousPaths: basePaths,
 			switchingTemplate: effectiveSwitchingTemplate,
@@ -1523,6 +1556,7 @@ async function runWavesAndCommit(
 		store: RunCheckpointStore;
 		stack: StackSelection;
 		ordered: OrderedPlanArtifact;
+		requirements?: RequirementsRecord;
 		existingPaths: string[];
 		previousPaths?: string[];
 		switchingTemplate: boolean;
@@ -1597,7 +1631,7 @@ async function runWavesAndCommit(
 			const dep = resolvePlannedImport(planned.path, spec, knownPlannedPaths);
 			if (dep) addContractFile(dep);
 		}
-		for (const canonicalPath of ["src/lib/api.ts", "src/server/auth.ts", "src/auth/AuthGate.tsx"]) {
+		for (const canonicalPath of ["src/types/api.ts", "src/lib/api.ts", "src/server/auth.ts", "src/auth/AuthGate.tsx"]) {
 			addContractFile(canonicalPath);
 		}
 		const isEntryOrShell =
@@ -1614,14 +1648,15 @@ async function runWavesAndCommit(
 				addContractFile(f.path);
 			}
 		}
-		for (const f of ordered.files) {
-			if (f.wave < planned.wave) {
-				addContractFile(f.path);
+		// Only entry/shell components need unrelated page/widget summaries beyond explicit imports + shared foundations.
+		if (isEntryOrShell) {
+			for (const f of ordered.files) {
+				if (f.wave < planned.wave) addContractFile(f.path);
 			}
 		}
 		const summary = formatTypeScriptContractSummary(
-			orderedContractFiles.slice(0, isEntryOrShell ? 24 : 18),
-			isEntryOrShell ? 9500 : 6500,
+			orderedContractFiles.slice(0, isEntryOrShell ? 18 : 10),
+			isEntryOrShell ? 7500 : 5000,
 		);
 		return summary
 			? `Generated upstream TypeScript exports & component/hook signatures (MATCH these exact export names, prop names, and field names):\n${summary}`
@@ -1646,86 +1681,138 @@ async function runWavesAndCommit(
 		const pendingInWave = wave.filter((file) => !completedMap.has(file.path));
 		if (pendingInWave.length === 0) continue;
 
+		const waveUpstreamMap = new Map<string, string>(existingSourceMap);
+		for (const [k, v] of completedMap.entries()) waveUpstreamMap.set(k, v);
+		const waveUpstreamPaths = new Set<string>([...knownPlannedPaths, ...waveUpstreamMap.keys()]);
+
 		const waveController = new AbortController();
 		const onAbort = () => waveController.abort();
 		input.signal?.addEventListener("abort", onAbort, { once: true });
 
 		try {
-			let nextIdx = 0;
-			const workers = Array.from(
-				{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, pendingInWave.length) },
-				async () => {
-					while (nextIdx < pendingInWave.length) {
-						const planned = pendingInWave[nextIdx++];
-						const action: "create" | "edit" = existingSet.has(planned.path) ? "edit" : "create";
-						input.callbacks?.onFile?.(planned.path, action);
-						input.build.file(planned.path, action);
-						activeFileSet.add(planned.path);
-						await emitStage("generating_files", {
-							currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
-							completedFiles: completedMap.size,
-							totalPlannedFiles: totalPlanned,
-							activeFiles: [...activeFileSet],
-							waitingOnModel: true,
-							requestLabel: `Generating ${planned.path}`,
-						});
-						try {
-							const scopedPlan = scopedPlanForFile(ordered.files, planned, ordered.summary);
-							const includeImages = planned.wave >= 2;
-							const isServerTarget =
-								planned.path.startsWith("src/server/") ||
-								planned.path === "src/worker.ts" ||
-								planned.path === "src/index.ts" ||
-								(planned.path.startsWith("migrations/") && planned.path.endsWith(".sql") && migrationFileContents.size > 0);
-							const extraContext =
-								[isServerTarget ? buildSchemaContext() : "", buildDependencyContractContext(planned)]
+			const generateOnePlannedFile = async (planned: DetailedPlannedFile) => {
+				const action: "create" | "edit" = existingSet.has(planned.path) ? "edit" : "create";
+				input.callbacks?.onFile?.(planned.path, action);
+				input.build.file(planned.path, action);
+				activeFileSet.add(planned.path);
+				await emitStage("generating_files", {
+					currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
+					completedFiles: completedMap.size,
+					totalPlannedFiles: totalPlanned,
+					activeFiles: [...activeFileSet],
+					waitingOnModel: true,
+					requestLabel: `Generating ${planned.path}`,
+				});
+				try {
+					const scopedPlan = scopedPlanForFile(ordered.files, planned, ordered.summary);
+					const includeImages = planned.wave >= 2;
+					const isPageOrShellFile =
+						planned.path === "src/Home.tsx" ||
+						planned.path === "src/App.tsx" ||
+						planned.path.startsWith("src/pages/") ||
+						/AppShell\.tsx$|Sidebar\.tsx$|index\.css$/i.test(planned.path);
+					const pagesAndMotionHint =
+						isPageOrShellFile &&
+						((input.requirements?.requiredPages?.length ?? 0) > 0 ||
+							(input.requirements?.motionRequirements?.length ?? 0) > 0)
+							? [
+									input.requirements?.requiredPages?.length
+										? `Required pages/routes to wire seamlessly:\n${input.requirements.requiredPages.map((p) => `- ${p.route} (${p.title}): ${p.purpose}`).join("\n")}`
+										: "",
+									input.requirements?.motionRequirements?.length
+										? `Motion & animation goals:\n${input.requirements.motionRequirements.map((m) => `- ${m}`).join("\n")}`
+										: "",
+								]
 									.filter(Boolean)
-									.join("\n\n") || undefined;
-							const generated = await generateFile(
-								input.apiKey,
-								genInput,
-								scopedPlan,
-								{ ...planned, action },
-								waveController.signal,
-								{ scopedPlan, includeImages, extraContext },
-							);
-							if (generated.path.startsWith("migrations/") && generated.path.endsWith(".sql")) {
-								migrationFileContents.set(generated.path, generated.content);
-							}
-							await input.store.saveFile({
-								path: generated.path,
-								wave: planned.wave,
-								action,
-								content: generated.content,
-							});
-							completedMap.set(generated.path, generated.content);
-							activeFileSet.delete(planned.path);
-							emitActivity({
-								kind: "checkpoint",
-								path: generated.path,
-								message: `Saved ${generated.path}`,
-							});
-							await emitStage("generating_files", {
-								currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
-								completedFiles: completedMap.size,
-								totalPlannedFiles: totalPlanned,
-								activeFiles: [...activeFileSet],
-								waitingOnModel: activeFileSet.size > 0,
-								requestLabel: activeFileSet.size > 0 ? `Generating ${[...activeFileSet][0]}` : "Wave completed",
-							});
-						} catch (err) {
-							activeFileSet.delete(planned.path);
-							await input.store.markFileFailed({
-								path: planned.path,
-								errorMessage: err instanceof Error ? err.message : "File generation failed",
-							}).catch(() => undefined);
-							waveController.abort();
-							throw err;
-						}
+									.join("\n\n")
+							: "";
+					const touchesDataOrApi =
+						/\b(?:\/api\/|call\(|pgQuery|pgOne|env\.DB|sqlite|postgres|table|schema|fetch)\b/i.test(
+							`${planned.purpose} ${planned.interface}`,
+						) ||
+						planned.imports.some((spec) => /(?:^|\/)(?:api|db|pg|state|store|hooks|types)\b/i.test(spec));
+					const needsSchemaContext =
+						planned.path.startsWith("src/server/") ||
+						planned.path === "src/worker.ts" ||
+						planned.path === "src/index.ts" ||
+						(planned.path.startsWith("migrations/") && planned.path.endsWith(".sql") && migrationFileContents.size > 0) ||
+						(migrationFileContents.size > 0 &&
+							(/^(?:src\/(?:Home|App)\.tsx|src\/(?:state|store|stores|hooks|lib)\/.*\.(?:ts|tsx))$/.test(
+								planned.path,
+							) ||
+								touchesDataOrApi));
+					const extraContext =
+						[
+							needsSchemaContext ? buildSchemaContext() : "",
+							pagesAndMotionHint,
+							buildDependencyContractContext(planned),
+						]
+							.filter(Boolean)
+							.join("\n\n") || undefined;
+					const generated = await generateFile(
+						input.apiKey,
+						genInput,
+						scopedPlan,
+						{ ...planned, action },
+						waveController.signal,
+						{ scopedPlan, includeImages, extraContext },
+					);
+					if (generated.path.startsWith("migrations/") && generated.path.endsWith(".sql")) {
+						migrationFileContents.set(generated.path, generated.content);
 					}
-				},
-			);
-			await Promise.all(workers);
+					await input.store.saveFile({
+						path: generated.path,
+						wave: planned.wave,
+						action,
+						content: generated.content,
+					});
+					completedMap.set(generated.path, generated.content);
+					activeFileSet.delete(planned.path);
+					emitActivity({
+						kind: "checkpoint",
+						path: generated.path,
+						message: `Saved ${generated.path}`,
+					});
+					await emitStage("generating_files", {
+						currentItem: `wave ${waveIndex + 1}/${ordered.waves.length}`,
+						completedFiles: completedMap.size,
+						totalPlannedFiles: totalPlanned,
+						activeFiles: [...activeFileSet],
+						waitingOnModel: activeFileSet.size > 0,
+						requestLabel: activeFileSet.size > 0 ? `Generating ${[...activeFileSet][0]}` : "Wave completed",
+					});
+				} catch (err) {
+					activeFileSet.delete(planned.path);
+					await input.store.markFileFailed({
+						path: planned.path,
+						errorMessage: err instanceof Error ? err.message : "File generation failed",
+					}).catch(() => undefined);
+					waveController.abort();
+					throw err;
+				}
+			};
+
+			// Warm the shared system+prompt cache on the first cold file before fanning out parallel workers.
+			let nextIdx = 0;
+			if (completedMap.size === 0 && pendingInWave.length > 1) {
+				await generateOnePlannedFile(pendingInWave[0]);
+				nextIdx = 1;
+			}
+			const remainingInWave = pendingInWave.length - nextIdx;
+			if (remainingInWave === 1) {
+				await generateOnePlannedFile(pendingInWave[nextIdx]);
+			} else if (remainingInWave > 1) {
+				const workers = Array.from(
+					{ length: Math.min(MAX_FILES_PER_GENERATION_WAVE, remainingInWave) },
+					async () => {
+						while (nextIdx < pendingInWave.length) {
+							const planned = pendingInWave[nextIdx++];
+							await generateOnePlannedFile(planned);
+						}
+					},
+				);
+				await Promise.all(workers);
+			}
 		} finally {
 			input.signal?.removeEventListener("abort", onAbort);
 		}
@@ -1849,7 +1936,11 @@ async function finalizeAndCommit(
 		]);
 		const pkgContent = files.find((f) => f.path === "package.json")?.content ?? (await input.readExisting("package.json"));
 		const declared = declaredPackageNames(pkgContent);
-		const syntaxErrors = [...findSyntaxErrors(files), ...files.flatMap((f) => findSqlMigrationProblems(f))];
+		const dialect: DatabaseDialect = input.stack.database === "hyperdrive-postgres" ? "hyperdrive-postgres" : "d1";
+		const syntaxErrors = [
+			...findSyntaxErrors(files),
+			...files.flatMap((f) => findSqlMigrationProblems(f, { dialect })),
+		];
 		const placeholderErrs = files.flatMap((f) => placeholderProblems(f.path, f.content));
 		const filesByPath = new Map(files.map((f) => [f.path, f.content]));
 		const projectMap = new Map<string, string>();
@@ -1866,7 +1957,7 @@ async function finalizeAndCommit(
 		const importErrs = files.flatMap((f) => findImportProblems(f, knownPaths, declared, projectMap));
 		const unrendered = await findUnrenderedComponents(input.genInput, fullPlan, files, knownPaths);
 		const projectFiles = Array.from(projectMap, ([path, content]) => ({ path, content }));
-		const backendErrors = findBackendIntegrationProblems(projectFiles);
+		const backendErrors = findBackendIntegrationProblems(projectFiles, { dialect });
 		const nestedShellErrors = [
 			...findNestedShellProblems(projectFiles, knownPaths),
 			...findMissingJsxPropProblems(projectFiles, knownPaths),
@@ -1907,176 +1998,19 @@ async function finalizeAndCommit(
 		input.signal?.addEventListener("abort", abortListener, { once: true });
 
 		try {
-			// 1. Repair syntax, placeholder, and duplicate-shell errors in affected files only.
-			const codeErrors = [...check.syntaxErrors, ...check.placeholderErrs, ...check.nestedShellErrors];
-			if (codeErrors.length > 0) {
-				const priorityScore = (p: string) =>
-					p === "src/App.tsx" ? 0 : p === "src/auth/AuthGate.tsx" ? 1 : p === "src/Home.tsx" ? 2 : p.startsWith("src/server/") ? 3 : 4;
-				const brokenPaths = [...new Set(codeErrors.map((msg) => msg.split(":")[0]).filter(Boolean))].sort(
-					(a, b) => priorityScore(a) - priorityScore(b),
+			// Priority-ranked convergent verification-repair loop: coalesce all issues per file into single repairs,
+			// wire unrendered components cleanly, and re-verify until clean or repair budget is reached.
+			let wiringPasses = 0;
+			for (let round = 0; round < MAX_REPAIR_PASSES_PER_BUILD; round++) {
+				check = await findAllIntegrationProblems(workingFiles);
+				const prioritized = prioritizeRepairTargets(check, input.protectedPaths).filter(
+					(t) => (repairAttemptsByFile.get(t.path) ?? 0) < MAX_REPAIRS_PER_FILE,
 				);
-				for (let idx = 0; idx < brokenPaths.length; idx++) {
-					const path = brokenPaths[idx];
-					if (input.protectedPaths.includes(path)) continue;
-					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
-					const currentContent =
-						workingFiles.find((f) => f.path === path)?.content ?? (await input.readExisting(path));
-					if (currentContent === null) continue;
-					await emitStage("repairing_errors", {
-						waitingOnModel: true,
-						currentItem: path,
-						activeFiles: [path],
-						completedSteps: idx,
-						totalSteps: brokenPaths.length,
-						stepUnit: "files",
-						requestLabel: `Repairing syntax or validation issue in ${path}`,
-					});
-					emitActivity({ kind: "repair", path, message: `Repairing errors in ${path}` });
-					await input.renewIfNeeded?.();
-					await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
-					await input.store.updateRunState({ repairCountDelta: 1 });
-					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
-					const planned = fullPlan.files.find((p) => p.path === path) ?? {
-						path,
-						action: existingSet.has(path) ? ("edit" as const) : ("create" as const),
-						purpose: "",
-						interface: "",
-					};
-					const fixedContent = await writeFile(
-						input.apiKey,
-						input.genInput,
-						fullPlan,
-						planned,
-						currentContent,
-						controller.signal,
-						codeErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
-					);
-					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
-					await input.store.saveFile({
-						path,
-						wave: 9,
-						action: existingSet.has(path) ? "edit" : "create",
-						content: fixedContent,
-					});
-				}
-			}
 
-			// 2. Wire unrendered components into entry file if any exist.
-			if (check.unrendered.length > 0) {
-				const entryPath = input.genInput.mode === "frontend" ? "src/App.tsx" : "src/Home.tsx";
-				await emitStage("repairing_errors", {
-					waitingOnModel: true,
-					currentItem: entryPath,
-					activeFiles: [entryPath],
-					requestLabel: `Wiring ${check.unrendered.length} unrendered component(s) into ${entryPath}`,
-				});
-				await input.renewIfNeeded?.();
-				await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
-				await input.store.updateRunState({ repairCountDelta: 1 });
-				const beforeWire = new Map(workingFiles.map((f) => [f.path, f.content]));
-				workingFiles = await wireUnrenderedComponents(
-					input.apiKey,
-					input.genInput,
-					fullPlan,
-					workingFiles,
-					safeDeletePaths,
-					controller.signal,
-				);
-				for (const updated of workingFiles) {
-					if (beforeWire.get(updated.path) !== updated.content) {
-						await input.store.saveFile({
-							path: updated.path,
-							wave: 9,
-							action: existingSet.has(updated.path) ? "edit" : "create",
-							content: updated.content,
-						});
+				if (prioritized.length === 0) {
+					if (check.unrendered.length === 0 || wiringPasses >= 2) {
+						break;
 					}
-				}
-				const postWireProblems = await findAllIntegrationProblems(workingFiles);
-				if (postWireProblems.nestedShellErrors.length > 0) {
-					const postPaths = [...new Set(postWireProblems.nestedShellErrors.map((m) => m.split(":")[0]).filter(Boolean))];
-					for (const path of postPaths) {
-						if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
-						const file = workingFiles.find((f) => f.path === path);
-						if (!file) continue;
-						await input.renewIfNeeded?.();
-						await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
-						await input.store.updateRunState({ repairCountDelta: 1 });
-						repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
-						const planned = fullPlan.files.find((p) => p.path === path) ?? {
-							path,
-							action: "edit" as const,
-							purpose: "",
-							interface: "",
-						};
-						const fixed = await writeFile(
-							input.apiKey,
-							input.genInput,
-							fullPlan,
-							planned,
-							file.content,
-							controller.signal,
-							postWireProblems.nestedShellErrors.filter((m) => m.startsWith(`${path}:`)).join("\n"),
-						);
-						workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixed }];
-						await input.store.saveFile({
-							path,
-							wave: 9,
-							action: existingSet.has(path) ? "edit" : "create",
-							content: fixed,
-						});
-					}
-				}
-			}
-
-			// 3. Re-sync dependencies and repair broken imports cleanly.
-			workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
-			const remainingImports = (await findAllIntegrationProblems(workingFiles)).importErrs;
-			if (remainingImports.length > 0) {
-				const importTargets = [...new Set(remainingImports.map((msg) => msg.split(":")[0]).filter(Boolean))];
-				await emitStage("repairing_errors", {
-					waitingOnModel: true,
-					currentItem: importTargets.slice(0, 2).join(", "),
-					activeFiles: importTargets.slice(0, 6),
-					requestLabel: `Repairing ${remainingImports.length} import/export issue(s) across ${importTargets.length} file(s)`,
-				});
-				emitActivity({
-					kind: "validate",
-					message: `Repairing ${remainingImports.length} import/export issue(s) in ${importTargets.slice(0, 4).join(", ")}`,
-				});
-				await input.renewIfNeeded?.();
-				await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
-				await input.store.updateRunState({ repairCountDelta: 1 });
-				const beforeImportRepair = new Map(workingFiles.map((f) => [f.path, f.content]));
-				workingFiles = await import("./file-generation").then((m) =>
-					m.repairImportProblems(input.apiKey, input.genInput, fullPlan, workingFiles, safeDeletePaths, controller.signal),
-				);
-				for (const updated of workingFiles) {
-					if (beforeImportRepair.get(updated.path) !== updated.content) {
-						await input.store.saveFile({
-							path: updated.path,
-							wave: 9,
-							action: existingSet.has(updated.path) ? "edit" : "create",
-							content: updated.content,
-						});
-					}
-				}
-				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
-			}
-
-			// 4. Wire orphaned server route modules into src/server/routes.ts and align unmatched frontend /api/* paths.
-			const backendCheck = await findAllIntegrationProblems(workingFiles);
-			const remainingBackend = backendCheck.backendErrors;
-			if (remainingBackend.length > 0) {
-				const schemaContext = formatMigrationSchemasSummary(backendCheck.projectFiles);
-				const touchedPaths = new Set(workingFiles.map((f) => f.path));
-				const backendTargets = [...new Set(remainingBackend.map((msg) => msg.split(":")[0]).filter(Boolean))].sort(
-					(a, b) => (touchedPaths.has(a) === touchedPaths.has(b) ? 0 : touchedPaths.has(a) ? -1 : 1),
-				);
-				for (let idx = 0; idx < backendTargets.length; idx++) {
-					const path = backendTargets[idx];
-					if (input.protectedPaths.includes(path)) continue;
-					if ((repairAttemptsByFile.get(path) ?? 0) >= MAX_REPAIRS_PER_FILE) continue;
 					try {
 						await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
 					} catch {
@@ -2086,51 +2020,184 @@ async function finalizeAndCommit(
 						});
 						break;
 					}
-					const currentContent =
-						workingFiles.find((f) => f.path === path)?.content ?? (await input.readExisting(path));
-					if (currentContent === null) continue;
+					wiringPasses++;
+					const entryPath = input.genInput.mode === "frontend" ? "src/App.tsx" : "src/Home.tsx";
 					await emitStage("repairing_errors", {
 						waitingOnModel: true,
-						currentItem: path,
-						activeFiles: [path],
-						completedSteps: idx,
-						totalSteps: backendTargets.length,
-						stepUnit: "files",
-						requestLabel: `Wiring backend routes and endpoint contracts in ${path}`,
+						currentItem: entryPath,
+						activeFiles: [entryPath],
+						requestLabel: `Wiring ${check.unrendered.length} unrendered component(s) into ${entryPath}`,
 					});
-					emitActivity({ kind: "repair", path, message: `Wiring routes and API endpoints in ${path}` });
 					await input.renewIfNeeded?.();
-					await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
 					await input.store.updateRunState({ repairCountDelta: 1 });
-					repairAttemptsByFile.set(path, (repairAttemptsByFile.get(path) ?? 0) + 1);
-					const planned = fullPlan.files.find((p) => p.path === path) ?? {
-						path,
-						action: "edit" as const,
-						purpose: "Wire backend routes and align API endpoint paths",
-						interface: "",
-					};
-					const isServerRepairTarget =
-						path.startsWith("src/server/") || path === "src/worker.ts" || path === "src/index.ts";
-					const repairSchemaContext = isServerRepairTarget ? schemaContext || undefined : undefined;
-					const fixedContent = await writeFile(
+					const beforeWire = new Map(workingFiles.map((f) => [f.path, f.content]));
+					workingFiles = await wireUnrenderedComponents(
 						input.apiKey,
 						input.genInput,
 						fullPlan,
-						planned,
-						currentContent,
+						workingFiles,
+						safeDeletePaths,
 						controller.signal,
-						remainingBackend.filter((m) => m.startsWith(`${path}:`)).join("\n"),
-						repairSchemaContext ? { extraContext: repairSchemaContext } : undefined,
 					);
-					workingFiles = [...workingFiles.filter((f) => f.path !== path), { path, content: fixedContent }];
-					await input.store.saveFile({
-						path,
-						wave: 9,
-						action: existingSet.has(path) ? "edit" : "create",
-						content: fixedContent,
-					});
+					for (const updated of workingFiles) {
+						if (beforeWire.get(updated.path) !== updated.content) {
+							await input.store.saveFile({
+								path: updated.path,
+								wave: 9,
+								action: existingSet.has(updated.path) ? "edit" : "create",
+								content: updated.content,
+							});
+						}
+					}
+					workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+					continue;
 				}
+
+				const schemaContext = formatMigrationSchemasSummary(check.projectFiles);
+				const batch = prioritized.slice(0, MAX_FILES_PER_GENERATION_WAVE);
+				const projectPathSet = new Set(check.projectFiles.map((f) => f.path));
+				const projectContentMap = new Map(check.projectFiles.map((f) => [f.path, f.content]));
+				const contractsForRepairTarget = (targetPath: string, currentCode: string, reasons: readonly string[]) => {
+					const relevantPaths = new Set<string>();
+					for (const { specifier } of importSpecifiersOf(currentCode)) {
+						const dep = resolvePlannedImport(targetPath, specifier, projectPathSet);
+						if (dep && dep !== targetPath) relevantPaths.add(dep);
+					}
+					for (const r of reasons) {
+						for (const m of r.matchAll(/\b(src\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)\b/g)) {
+							if (m[1] !== targetPath && projectContentMap.has(m[1])) relevantPaths.add(m[1]);
+						}
+					}
+					for (const fallbackPath of ["src/types/api.ts", "src/lib/api.ts", "src/server/auth.ts"]) {
+						if (fallbackPath !== targetPath && projectContentMap.has(fallbackPath)) relevantPaths.add(fallbackPath);
+					}
+					const files = [...relevantPaths]
+						.map((p) => ({ path: p, content: projectContentMap.get(p)! }))
+						.filter((f) => Boolean(f.content) && /\.(?:ts|tsx)$/.test(f.path));
+					return formatTypeScriptContractSummary(files.slice(0, 10), 3200);
+				};
+
+				let repairedAnyInRound = false;
+				let budgetExhaustedInRound = false;
+				let repairSerialQueue: Promise<unknown> = Promise.resolve();
+				const withRepairD1Lock = <T>(fn: () => Promise<T>): Promise<T> => {
+					const next = repairSerialQueue.then(fn, fn);
+					repairSerialQueue = next.then(() => undefined, () => undefined);
+					return next;
+				};
+
+				let nextRepairIdx = 0;
+				const repairWorkers = Array.from(
+					{ length: Math.min(MAX_CONCURRENT_REPAIRS, batch.length) },
+					async () => {
+						while (!budgetExhaustedInRound) {
+							const idx = nextRepairIdx++;
+							if (idx >= batch.length) break;
+							const target = batch[idx];
+							const currentContent =
+								workingFiles.find((f) => f.path === target.path)?.content ?? (await input.readExisting(target.path));
+							if (currentContent === null) {
+								repairAttemptsByFile.set(target.path, MAX_REPAIRS_PER_FILE);
+								continue;
+							}
+							const allowed = await withRepairD1Lock(async () => {
+								try {
+									await input.store.assertBudgets({ runRepairLimit: MAX_REPAIR_PASSES_PER_BUILD });
+								} catch {
+									return false;
+								}
+								await input.renewIfNeeded?.();
+								await input.store.updateRunState({ repairCountDelta: 1 });
+								repairAttemptsByFile.set(target.path, (repairAttemptsByFile.get(target.path) ?? 0) + 1);
+								return true;
+							});
+							if (!allowed) {
+								if (!budgetExhaustedInRound) {
+									budgetExhaustedInRound = true;
+									emitActivity({
+										kind: "validate",
+										message: "Repair pass budget reached; saving generated changes and verified fixes.",
+									});
+								}
+								break;
+							}
+							const trimmedReasons = trimDiagnosticMessages(target.reasons, 8, 1600);
+							const isImportOnly = trimmedReasons.every(
+								(m) => m.includes("cannot find module") || m.includes("does not export") || m.includes("default export"),
+							);
+							await emitStage("repairing_errors", {
+								waitingOnModel: true,
+								currentItem: target.path,
+								activeFiles: [target.path],
+								completedSteps: idx,
+								totalSteps: batch.length,
+								stepUnit: "files",
+								requestLabel: isImportOnly
+									? `Repairing ${trimmedReasons.length} import/export issue(s) across ${batch.length} file(s)`
+									: `Repairing ${trimmedReasons.length} issue(s) in ${target.path}`,
+							});
+							emitActivity({
+								kind: "repair",
+								path: target.path,
+								message: `Repairing ${target.tier === 0 ? "critical " : ""}errors in ${target.path}`,
+							});
+							const planned = fullPlan.files.find((p) => p.path === target.path) ?? {
+								path: target.path,
+								action: existingSet.has(target.path) ? ("edit" as const) : ("create" as const),
+								purpose: "Resolve build, import, SQL, or shell integration errors",
+								interface: "",
+							};
+							const hasUnlistedPkg = trimmedReasons.some((m) => m.includes("not listed in package.json dependencies"));
+							const pkgGuidance = hasUnlistedPkg
+								? "\nDependency auto-sync already ran and could not pin missing package(s). Remove unpinned imports and replace cleanly with React + Tailwind CSS or already-declared packages."
+								: "";
+							const includeSchema =
+								schemaContext &&
+								(target.path.startsWith("src/server/") ||
+									target.path.startsWith("migrations/") ||
+									trimmedReasons.some((r) => /\b(?:SQL|table|column|migration)\b/i.test(r)));
+							const contractSummary = contractsForRepairTarget(target.path, currentContent, trimmedReasons);
+							const repairExtraContext = [
+								includeSchema ? schemaContext : "",
+								contractSummary ? `Upstream TypeScript signatures:\n${contractSummary}` : "",
+							]
+								.filter(Boolean)
+								.join("\n\n");
+							const fixedContent = await writeFile(
+								input.apiKey,
+								input.genInput,
+								fullPlan,
+								planned,
+								currentContent,
+								controller.signal,
+								`${trimmedReasons.join("\n")}${pkgGuidance}`,
+								repairExtraContext ? { extraContext: repairExtraContext } : undefined,
+							);
+							await withRepairD1Lock(async () => {
+								workingFiles = [
+									...workingFiles.filter((f) => f.path !== target.path),
+									{ path: target.path, content: fixedContent },
+								];
+								await input.store.saveFile({
+									path: target.path,
+									wave: 9,
+									action: existingSet.has(target.path) ? "edit" : "create",
+									content: fixedContent,
+								});
+								repairedAnyInRound = true;
+							});
+						}
+					},
+				);
+				try {
+					await Promise.all(repairWorkers);
+				} catch (err) {
+					controller.abort();
+					throw err;
+				}
+				if (budgetExhaustedInRound) round = MAX_REPAIR_PASSES_PER_BUILD;
 				workingFiles = await syncGeneratedDependencies(input.genInput, workingFiles);
+				if (!repairedAnyInRound) break;
 			}
 		} finally {
 			input.signal?.removeEventListener("abort", abortListener);
@@ -2163,7 +2230,7 @@ async function finalizeAndCommit(
 	await assertGenerationLockActive(db, { projectId: run.projectId, runId: run.id, fencingToken });
 
 	const contractPaths =
-		input.stack.auth && input.stack.templateId === "fullstack-cloudflare"
+		input.stack.auth && isFullstackTemplateId(input.stack.templateId)
 			? Object.keys(FULLSTACK_AUTH_CONTRACTS)
 			: [];
 	const filteredDeletePaths = safeDeletePaths.filter((p) => !contractPaths.includes(p));

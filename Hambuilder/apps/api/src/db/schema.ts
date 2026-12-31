@@ -146,6 +146,7 @@ export const project = sqliteTable(
 		name: text("name").notNull(),
 		slug: text("slug").notNull(),
 		description: text("description"),
+		cloudTier: text("cloud_tier", { enum: ["normal", "pro"] }).notNull().default("normal"),
 		createdBy: text("created_by")
 			.notNull()
 			.references(() => user.id, { onDelete: "restrict" }),
@@ -420,7 +421,7 @@ export const generationRun = sqliteTable(
 		mode: text("mode", { enum: ["frontend", "fullstack"] }).notNull(),
 		complexity: text("complexity", { enum: ["simple", "standard", "complex"] }).notNull(),
 		templateId: text("template_id", {
-			enum: ["react-vite-tailwind", "fullstack-cloudflare", "hono-api"],
+			enum: ["react-vite-tailwind", "fullstack-cloudflare", "fullstack-postgres", "hono-api"],
 		}).notNull(),
 		configJson: text("config_json").notNull(),
 		status: text("status", {

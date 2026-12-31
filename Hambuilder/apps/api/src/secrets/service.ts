@@ -8,7 +8,7 @@ type Database = ReturnType<typeof drizzle>;
 export const MAX_SECRETS_PER_PROJECT = 50;
 
 // Bindings the deploy already declares. A secret with one of these names would collide with them.
-const RESERVED_SECRET_NAMES = new Set(["DB", "STORAGE", "SANDBOX", "ASSETS", "APP_ENV"]);
+const RESERVED_SECRET_NAMES = new Set(["DB", "HYPERDRIVE", "STORAGE", "SANDBOX", "ASSETS", "APP_ENV"]);
 
 export class SecretError extends Error {
 	constructor(

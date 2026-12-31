@@ -1,7 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generationRules, selectDesignDirection, shouldPrioritizeUiUx, userContent } from "../src/ai/anthropic";
-import { findBackendIntegrationProblems, findNestedShellProblems } from "../src/ai/code-validation";
-import { placeholderProblems } from "../src/ai/file-generation";
+import {
+	extractDiagnosticPath,
+	findBackendIntegrationProblems,
+	findCssAnimationProblems,
+	findFatalBuildBlockers,
+	findNestedShellProblems,
+	prioritizeRepairTargets,
+} from "../src/ai/code-validation";
+import { compileStylesheet } from "../src/build/tailwind";
+import { generateFile, placeholderProblems } from "../src/ai/file-generation";
+import { extractRequirementsRecord } from "../src/ai/planner";
 
 describe("generation rules by project mode and UI/UX priority", () => {
 	it("drops backend, sign-in and storage rules for frontend projects while keeping UI/UX priority", () => {
@@ -146,5 +155,211 @@ describe("userContent", () => {
 		const content = userContent("match this", [{ mediaType: "image/png", data: "AAAA" }]) as Array<Record<string, unknown>>;
 		expect(content[0]).toEqual({ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } });
 		expect(content[1]).toEqual({ type: "text", text: "match this" });
+	});
+});
+
+describe("builder harness repair prioritization and write-time gate", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it("coalesces colon/space diagnostics by file, ranks Tier 0 before Tier 1, and excludes protected paths", () => {
+		expect(extractDiagnosticPath("src/Home.tsx contains a stubbed placeholder")).toBe("src/Home.tsx");
+		expect(extractDiagnosticPath("src/server/routes.ts: syntax error")).toBe("src/server/routes.ts");
+
+		const targets = prioritizeRepairTargets(
+			{
+				syntaxErrors: ["src/worker.ts: protected syntax notice"],
+				placeholderErrs: ["src/components/Leaf.tsx contains a stubbed placeholder"],
+				importErrs: ['src/Home.tsx: imports "missingFn" from "./lib/api", which does not export "missingFn".'],
+				backendErrors: ['src/server/routes.ts: SQL query references nonexistent table "workspaces".'],
+				nestedShellErrors: [
+					"src/Home.tsx: renders duplicate header",
+					'src/App.tsx: wraps the entire app inside <AuthGate> even though public Marketing/Showcase views exist.',
+				],
+			},
+			["src/worker.ts"],
+		);
+		expect(targets.map((t) => [t.path, t.tier])).toEqual([
+			["src/Home.tsx", 0],
+			["src/server/routes.ts", 0],
+			["src/App.tsx", 1],
+			["src/components/Leaf.tsx", 1],
+		]);
+		expect(targets[0].reasons).toHaveLength(2);
+	});
+
+	it("identifies only fatal runtime, ESM, SQL, and auth middleware blockers in findFatalBuildBlockers", () => {
+		const fatal = findFatalBuildBlockers({
+			syntaxErrors: [],
+			placeholderErrs: ["src/components/Note.tsx still contains placeholder text."],
+			importErrs: [
+				'src/pages/Inbox.tsx: imports "nope" from "../lib/api" (src/lib/api.ts), which does not export "nope".',
+			],
+			backendErrors: [
+				'src/server/routes.ts: registers "/api/*" middleware checking c.get("user") BEFORE requireUser runs.',
+			],
+			nestedShellErrors: [],
+			unrendered: ["src/components/Extra.tsx"],
+		});
+		expect(fatal).toHaveLength(2);
+
+		const softOnly = findFatalBuildBlockers({
+			syntaxErrors: [],
+			placeholderErrs: ["src/components/Note.tsx still contains placeholder text."],
+			importErrs: [],
+			backendErrors: ['src/Home.tsx: calls "/api/custom" which does not match route.'],
+			nestedShellErrors: [],
+			unrendered: ["src/components/Extra.tsx"],
+		});
+		expect(softOnly).toEqual([]);
+	});
+
+	it("triggers write-time self-repair inside generateFile when upstream validation reports a missing export", async () => {
+		let callCount = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				callCount++;
+				const code =
+					callCount === 1
+						? 'import { nope } from "./lib/api";\nexport function Home() { return <div>{String(nope)}</div>; }'
+						: 'import { call } from "./lib/api";\nexport function Home() { return <div>{String(Boolean(call))}</div>; }';
+				return new Response(
+					JSON.stringify({
+						content: [{ type: "text", text: code }],
+						stop_reason: "end_turn",
+						usage: { input_tokens: 120, output_tokens: 45 },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}),
+		);
+
+		const res = await generateFile(
+			"sk-ant-test",
+			{
+				prompt: "Build app",
+				templateName: "fullstack",
+				existingPaths: ["src/Home.tsx", "src/lib/api.ts"],
+				readExisting: async () => "export function Home() { return null; }",
+			},
+			{
+				summary: "App",
+				files: [{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home()" }],
+			},
+			{ path: "src/Home.tsx", action: "edit", purpose: "Home", interface: "export function Home()" },
+			new AbortController().signal,
+			{
+				validateContent: (text) =>
+					text.includes("nope") ? ['src/Home.tsx: imports "nope" from "./lib/api", which does not export "nope".'] : [],
+			},
+		);
+		expect(callCount).toBe(2);
+		expect(res.content).not.toContain("nope");
+	});
+
+	it("catches Tailwind/CSS external @import errors, preserves @keyframes during deploy CSS compilation, catches raw fetch('/api/...') bypassing call(), and flags bare internal <a href> links", async () => {
+		const compiled = await compileStylesheet(
+			new Map([
+				[
+					"src/index.css",
+					"@keyframes pageEnter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }\n.page-enter { animation: pageEnter 0.24s ease-out; }",
+				],
+				["src/App.tsx", 'export default function App() { return <main className="p-4 page-enter" />; }'],
+			]),
+		);
+		expect(compiled).toContain("pageEnter");
+
+		const extImportProblems = findCssAnimationProblems([
+			{
+				path: "src/index.css",
+				content: '@import "tailwindcss";\n@import url("https://fonts.googleapis.com/css2?family=Inter");',
+			},
+			{ path: "src/App.tsx", content: 'import "./index.css"; export default function App() { return <main className="p-4" />; }' },
+		]);
+		expect(extImportProblems.some((m) => m.includes("external CSS @import"))).toBe(true);
+
+		const cloudApiProblems = findBackendIntegrationProblems([
+			{ path: "src/worker.ts", content: 'import { registerAppRoutes } from "./server/routes"; registerAppRoutes(app);' },
+			{ path: "src/server/routes.ts", content: 'export function registerAppRoutes(app: any) { app.get("/api/invoices", (c: any) => c.json([])); }' },
+			{ path: "src/lib/api.ts", content: "export async function call() { return []; }" },
+			{
+				path: "src/pages/InvoicesPage.tsx",
+				content: 'export function InvoicesPage() { void fetch("/api/invoices"); return null; }',
+			},
+		]);
+		expect(cloudApiProblems.some((m) => m.includes('raw fetch("/api/invoices")'))).toBe(true);
+
+		const anchorProblems = findNestedShellProblems(
+			[
+				{
+					path: "src/Home.tsx",
+					content:
+						'export function Home() { return <nav><a href="/analytics">Analytics</a><a href="/api/files/1" download>File</a></nav>; }',
+				},
+			],
+			new Set(["src/Home.tsx"]),
+		);
+		expect(anchorProblems.some((m) => m.includes('bare <a href="/analytics">'))).toBe(true);
+		expect(anchorProblems.some((m) => m.includes("/api/files/1"))).toBe(false);
+	});
+
+	it("extracts and deduplicates requiredPages (including string shorthands) and motionRequirements during requirements analysis", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () =>
+				new Response(
+					JSON.stringify({
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									appTitle: "PulseLedger",
+									groupSummary: "Multi-page billing and analytics workspace.",
+									requirements: [
+										{ category: "functional", text: "Provide overview, billing, analytics, and settings pages." },
+									],
+									userRoles: ["owner"],
+									dataEntities: ["invoices", "subscriptions"],
+									authRequired: true,
+									storageRequired: false,
+									visualRequirements: ["Clean dark fintech console with tabular numbers."],
+									requiredPages: [
+										{ route: "/overview", title: "Overview", layout: "dashboard", purpose: "KPIs and live activity" },
+										"/analytics - Revenue Analytics & Cohorts",
+										{ route: "/overview", title: "Overview Dup", layout: "dashboard", purpose: "Duplicate route ignored" },
+									],
+									motionRequirements: [
+										"240ms cubic-bezier page-enter transitions between routes",
+										"Staggered KPI card entrance and sliding active tab pill",
+									],
+									crossGroupDependencies: [],
+									globalConstraints: [],
+								}),
+							},
+						],
+						stop_reason: "end_turn",
+						usage: { input_tokens: 200, output_tokens: 180 },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				),
+			),
+		);
+
+		const record = await extractRequirementsRecord("sk-ant-test", {
+			prompt: "Build PulseLedger with Overview, Analytics, and animated page transitions.",
+			templateId: "fullstack-cloudflare",
+			templateName: "Full-Stack Cloudflare",
+			existingPaths: ["src/worker.ts"],
+			protectedPaths: ["src/worker.ts"],
+			mode: "fullstack",
+		});
+
+		expect(record.requiredPages).toHaveLength(2);
+		expect(record.requiredPages?.[0].route).toBe("/overview");
+		expect(record.requiredPages?.[1].route).toBe("/analytics");
+		expect(record.motionRequirements).toHaveLength(2);
+		expect(record.authRequired).toBe(true);
 	});
 });

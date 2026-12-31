@@ -44,6 +44,7 @@ export type PersistedGenerationRequest = {
 	images?: ImageInput[];
 	imagePreviews?: ImageInput[];
 	requestedTemplate: StarterTemplateId | "auto";
+	cloudTier?: "normal" | "pro";
 };
 
 export class GenerationConflictError extends Error {

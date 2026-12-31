@@ -48,7 +48,7 @@ export function UserRequest(props: {
 	const expandedImage = expandedIndex !== null ? images[expandedIndex] : undefined;
 
 	return (
-		<div className={`rounded-lg bg-zinc-800/70 px-3 py-2 ${props.className ?? "mt-2"}`}>
+		<div className={`rounded-xl border border-zinc-800/80 bg-zinc-900/70 px-3 py-2.5 ${props.className ?? "mt-2"}`}>
 			<div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">You</div>
 			{images.length > 0 && (
 				<div className="mb-2 flex flex-wrap gap-2">
@@ -164,8 +164,10 @@ export function BuildHistory(props: {
 				return (
 					<li
 						key={version.id}
-						className={`rounded-xl border p-3 ${
-							isCurrent ? "border-indigo-500 bg-indigo-950/30" : "border-zinc-800 bg-zinc-900/60"
+						className={`studio-fade rounded-xl border p-3 transition ${
+							isCurrent
+								? "border-green-600/60 bg-indigo-950/30 shadow-xs"
+								: "border-zinc-800 bg-zinc-900/50 hover:border-zinc-700"
 						}`}
 					>
 						<div className="flex items-center justify-between gap-2">

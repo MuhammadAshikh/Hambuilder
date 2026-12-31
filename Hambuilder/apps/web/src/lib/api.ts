@@ -3,6 +3,7 @@ import { D1ReadOnlyError } from "@hambuilder/sql-tools";
 import { storageMode } from "./local-db/store";
 import {
 	createPreviewBackup,
+	getPreviewDatabaseEngine,
 	insertPreviewRow,
 	isPreviewBackupKey,
 	listPreviewBackups,
@@ -13,11 +14,13 @@ import {
 	runPreviewQuestion,
 	runPreviewSql,
 	deletePreviewRow,
+	setPreviewDatabaseEngine,
 	syncPreviewMigrations,
 	summarizePreviewDatabase,
 	updatePreviewRow,
 } from "./preview-database";
 import { runLocalAuth } from "./local-db/auth";
+import { runLocalPgAuth } from "./local-pg/auth";
 import {
 	apiErrorResponseSchema,
 	databaseAskPlanResponseSchema,
@@ -165,6 +168,7 @@ export async function createProject(input: {
 	organizationId: string;
 	name: string;
 	description?: string;
+	cloudTier?: "normal" | "pro";
 }): Promise<ProjectResponse> {
 	const body = await requestJson(
 		"/api/projects",
@@ -176,7 +180,7 @@ export async function createProject(input: {
 
 export async function updateProject(
 	projectId: string,
-	input: { name?: string; description?: string | null },
+	input: { name?: string; description?: string | null; cloudTier?: "normal" | "pro" },
 ): Promise<ProjectResponse> {
 	const body = await requestJson(
 		`/api/projects/${encodeURIComponent(projectId)}`,
@@ -324,7 +328,7 @@ async function readGenerationSseStream(
 export async function generateProjectApp(
 	projectId: string,
 	prompt: string,
-	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "hono-api" = "auto",
+	templateId: "auto" | "react-vite-tailwind" | "fullstack-cloudflare" | "fullstack-postgres" | "hono-api" = "auto",
 	onFile?: (path: string, action: "edit" | "create") => void,
 	plan?: string,
 	onProgress?: (stage: string) => void,
@@ -333,6 +337,7 @@ export async function generateProjectApp(
 	images?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[],
 	extra?: Pick<GenerationStreamCallbacks, "onRun" | "onStage"> & {
 		imagePreviews?: { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string }[];
+		cloudTier?: "normal" | "pro";
 	},
 ): Promise<{ stack: StackSelection; version: ProjectVersion; summary: string }> {
 	const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/generate/stream`, {
@@ -341,6 +346,7 @@ export async function generateProjectApp(
 		body: JSON.stringify({
 			prompt,
 			templateId,
+			...(extra?.cloudTier ? { cloudTier: extra.cloudTier } : {}),
 			...(plan ? { plan } : {}),
 			...(images?.length ? { images } : {}),
 			...(extra?.imagePreviews?.length ? { imagePreviews: extra.imagePreviews } : {}),
@@ -586,8 +592,14 @@ export async function saveProjectMigration(
 }
 
 export async function runPreviewAuth(projectId: string, request: PreviewAuthRequest): Promise<PreviewAuthResponse> {
-	return previewAuthResponseSchema.parse(await runLocalAuth(projectId, request));
+	const out =
+		getPreviewDatabaseEngine(projectId) === "pglite"
+			? await runLocalPgAuth(projectId, request)
+			: await runLocalAuth(projectId, request);
+	return previewAuthResponseSchema.parse(out);
 }
+
+export { setPreviewDatabaseEngine };
 
 export async function askProjectDatabase(projectId: string, question: string): Promise<ProjectDatabaseAskResult> {
 	// Step 1: the server plans a SELECT from the schema. Step 2: the browser runs it. Step 3: the server writes the answer.

@@ -81,11 +81,16 @@ export function deriveProjectTitle(prompt: string): string {
 	return `${(boundary > 20 ? cut.slice(0, boundary) : cut).trimEnd()}…`;
 }
 
+export const cloudTierSchema = z.enum(["normal", "pro"]);
+
+export type CloudTier = z.infer<typeof cloudTierSchema>;
+
 export const projectCreateRequestSchema = z
 	.object({
 		organizationId: identifierSchema,
 		name: projectNameSchema,
 		description: projectDescriptionSchema.optional(),
+		cloudTier: cloudTierSchema.optional(),
 	})
 	.strict();
 
@@ -93,10 +98,11 @@ export const projectUpdateRequestSchema = z
 	.object({
 		name: projectNameSchema.optional(),
 		description: projectDescriptionSchema.nullable().optional(),
+		cloudTier: cloudTierSchema.optional(),
 	})
 	.strict()
 	.refine(
-		(value) => value.name !== undefined || value.description !== undefined,
+		(value) => value.name !== undefined || value.description !== undefined || value.cloudTier !== undefined,
 		"At least one field must be provided.",
 	);
 
@@ -106,6 +112,7 @@ export const projectResponseSchema = z.object({
 	name: projectNameSchema,
 	slug: z.string().min(1),
 	description: projectDescriptionSchema.nullable(),
+	cloudTier: cloudTierSchema.default("normal"),
 	createdAt: z.iso.datetime(),
 	updatedAt: z.iso.datetime(),
 });
@@ -168,7 +175,7 @@ export const projectAiBatchJobResponseSchema = z.object({
 });
 
 export const stackSelectionSchema = z.object({
-	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "hono-api"]),
+	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "fullstack-postgres", "hono-api"]),
 	frontend: z.boolean(),
 	backend: z.boolean(),
 	database: z.enum(["none", "d1", "hyperdrive-postgres"]),
@@ -282,8 +289,9 @@ export const structuredGenerateRequestSchema = z
 	.object({
 		prompt: promptSchema,
 		templateId: z
-			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "hono-api"])
+			.enum(["auto", "react-vite-tailwind", "fullstack-cloudflare", "fullstack-postgres", "hono-api"])
 			.default("auto"),
+		cloudTier: cloudTierSchema.optional(),
 		// The approved plan comes from the planner, so it may be longer than a typed prompt.
 		plan: z
 			.string()
@@ -478,15 +486,20 @@ export type ProjectDatabaseAskResult = z.infer<typeof projectDatabaseAskResultSc
 
 export type ProjectDatabaseRow = z.infer<typeof projectDatabaseRowSchema>;
 
-// Where each environment lives. Preview data is stored in the browser; production is a Cloudflare D1 database.
+// Where each environment lives. Preview data is stored in the browser; production is a Cloudflare D1 database
+// (Normal Cloud) or a PostgreSQL database connected via Cloudflare Hyperdrive (Cloud Pro).
 export const projectEnvironmentsSchema = z.object({
+	cloudTier: cloudTierSchema.default("normal"),
 	preview: z.object({
 		location: z.literal("browser"),
 		storage: z.enum(["indexeddb", "memory"]),
+		databaseEngine: z.enum(["sqlite", "pglite"]).default("sqlite"),
 	}),
 	production: z.object({
 		provisioned: z.boolean(),
 		databaseName: z.string().nullable(),
+		databaseEngine: z.enum(["d1", "postgres"]).default("d1"),
+		hyperdriveConfigured: z.boolean().default(false),
 	}),
 });
 
@@ -613,7 +626,7 @@ export const generationRunSummarySchema = z.object({
 	currentStage: generationStageSchema,
 	complexity: z.enum(["simple", "standard", "complex"]),
 	mode: z.enum(["frontend", "fullstack"]),
-	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "hono-api"]),
+	templateId: z.enum(["react-vite-tailwind", "fullstack-cloudflare", "fullstack-postgres", "hono-api"]),
 	failureReason: aiFailureReasonSchema.nullable(),
 	failedPhase: z.string().nullable(),
 	errorMessage: z.string().nullable(),

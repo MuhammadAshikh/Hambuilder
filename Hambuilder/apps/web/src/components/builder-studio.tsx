@@ -5,22 +5,28 @@ import {
 	Check,
 	Cloud,
 	Code2,
+	Copy,
 	Download,
+	ExternalLink,
 	Eye,
 	FileCode2,
+	ImagePlus,
 	Loader2,
 	Monitor,
+	PanelLeftClose,
+	PanelLeftOpen,
 	Pencil,
 	RefreshCw,
 	Rocket,
 	Save,
+	Search,
 	Send,
 	Smartphone,
 	Sparkles,
 	Square,
 	X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import { PromptLengthHint, promptLengthOver } from "./prompt-length-hint";
 import {
 	customDomainSchema,
@@ -72,6 +78,7 @@ import {
 	updateProject,
 	saveProjectMigration,
 	saveProjectSecret,
+	setPreviewDatabaseEngine,
 	updateProjectDatabaseRow,
 } from "../lib/api";
 import { buildMultiFilePreviewHtml, languageForPath, resolvePreviewTableName } from "../lib/preview";
@@ -91,6 +98,7 @@ import {
 	runPreviewD1Batch,
 	runPreviewD1Exec,
 	runPreviewD1Statement,
+	runPreviewPgQuery,
 	runPreviewQuestion,
 	listPreviewSecrets,
 	savePreviewSecret,
@@ -519,6 +527,29 @@ function FeatureStatusPanel({
 	);
 }
 
+const QUICK_STUDIO_STARTERS = [
+	{
+		label: "Expense Ledger",
+		prompt: "Build a multi-category expense ledger with monthly budgets, CSV export, and category chart.",
+	},
+	{
+		label: "Team CRM",
+		prompt: "Build a B2B pipeline CRM with Kanban stages, account detail drawer, and activity notes.",
+	},
+	{
+		label: "SaaS Analytics",
+		prompt: "Build a SaaS metrics dashboard with MRR chart, cohort table, and plan filter controls.",
+	},
+	{
+		label: "Dark Workspace",
+		prompt: "Build a dark monospace developer workspace with searchable issue list, board view, and Cmd+K palette.",
+	},
+];
+
+const SIDEBAR_MIN_WIDTH = 320;
+const SIDEBAR_MAX_WIDTH = 560;
+const SIDEBAR_DEFAULT_WIDTH = 392;
+
 export function BuilderStudio({
 	projects,
 	projectId,
@@ -535,12 +566,26 @@ export function BuilderStudio({
 	onBack: () => void;
 }) {
 	const queryClient = useQueryClient();
-	const [input, setInput] = useState(initialPrompt ?? "");
+	const [input, setInput] = useState(autoRun ? "" : (initialPrompt ?? ""));
 	const [chatImages, setChatImages] = useState<ChatImage[]>([]);
 	const [imageNotice, setImageNotice] = useState("");
+	const imageFileInputRef = useRef<HTMLInputElement | null>(null);
 	const [leftTab, setLeftTab] = useState<LeftTab>("build");
 	const [viewMode, setViewMode] = useState<ViewMode>("preview");
 	const [deviceMode, setDeviceMode] = useState<DeviceMode>("desktop");
+	const [mobilePane, setMobilePane] = useState<"studio" | "workspace">("studio");
+	const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+	const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+		if (typeof window === "undefined") return SIDEBAR_DEFAULT_WIDTH;
+		const saved = Number(window.localStorage.getItem("hb.studio.sidebarWidth"));
+		return Number.isFinite(saved) && saved >= SIDEBAR_MIN_WIDTH && saved <= SIDEBAR_MAX_WIDTH
+			? saved
+			: SIDEBAR_DEFAULT_WIDTH;
+	});
+	const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+	const [fileSearch, setFileSearch] = useState("");
+	const [copiedPath, setCopiedPath] = useState<string | null>(null);
+	const [peekPreviousPreview, setPeekPreviousPreview] = useState(false);
 	const [previewKey, setPreviewKey] = useState(0);
 	const [selectedPath, setSelectedPath] = useState<string>("");
 	const [draftFiles, setDraftFiles] = useState<Record<string, string>>({});
@@ -826,7 +871,7 @@ export function BuilderStudio({
 			!route.path.includes(":"),
 	)?.path;
 	const [databaseSection, setDatabaseSection] = useState<DatabaseSection>("overview");
-	const [sqlText, setSqlText] = useState("SELECT name FROM sqlite_master WHERE type = 'table';");
+	const [sqlDraft, setSqlDraft] = useState<string | null>(null);
 	const sqlMutation = useMutation({
 		mutationFn: (sql: string) => runProjectSql(projectId, sql),
 		onSuccess: () => {
@@ -852,6 +897,27 @@ export function BuilderStudio({
 		queryFn: () => getProjectEnvironments(projectId),
 		enabled: Boolean(projectId),
 	});
+	const activeProject = projects.find((p) => p.id === projectId);
+	const activeCloudTier: "normal" | "pro" =
+		(environmentsQuery.data?.cloudTier ?? activeProject?.cloudTier ?? "normal") === "pro" ? "pro" : "normal";
+	const sqlText =
+		sqlDraft ??
+		(activeCloudTier === "pro"
+			? "SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public';"
+			: "SELECT name FROM sqlite_master WHERE type = 'table';");
+	const switchCloudTier = useMutation({
+		mutationFn: (tier: "normal" | "pro") => updateProject(projectId, { cloudTier: tier }),
+		onSuccess: async (updated) => {
+			setPreviewDatabaseEngine(projectId, updated.cloudTier === "pro" ? "pglite" : "sqlite");
+			setSqlDraft(null);
+			await queryClient.invalidateQueries({ queryKey: ["projects"] });
+			await queryClient.invalidateQueries({ queryKey: ["project-environments", projectId] });
+			await queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+		},
+	});
+	useEffect(() => {
+		setPreviewDatabaseEngine(projectId, activeCloudTier === "pro" ? "pglite" : "sqlite");
+	}, [projectId, activeCloudTier]);
 	const previewFilesQuery = useQuery({
 		queryKey: ["preview-files", projectId],
 		queryFn: () => listPreviewFiles(projectId),
@@ -1237,6 +1303,7 @@ export function BuilderStudio({
 					onRun: trackRun,
 					onStage: (event) => handleStageUpdate(epoch, event),
 					imagePreviews,
+					cloudTier: activeCloudTier,
 				},
 			);
 		},
@@ -1450,6 +1517,7 @@ export function BuilderStudio({
 			setActiveBuildPrompt(displayPrompt);
 			activeBuildImagesRef.current = previewImages;
 			setActiveBuildImages(previewImages);
+			setPeekPreviousPreview(false);
 			setInput("");
 			chatImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
 			setChatImages([]);
@@ -1570,6 +1638,7 @@ export function BuilderStudio({
 		activeBuildPromptRef.current = promptForResume;
 		setActiveBuildPrompt(promptForResume);
 		setActiveBuildImages(activeBuildImagesRef.current);
+		setPeekPreviousPreview(false);
 		generate.mutate({ prompt: promptForResume, controller, resumeRunId: runId });
 	}
 
@@ -1656,6 +1725,32 @@ export function BuilderStudio({
 				  }
 				| null;
 			if (!frame || event.source !== frame.contentWindow || !data) return;
+
+			if (data.type === "hambuilder-preview-pg" && typeof data.id === "number") {
+				const payload = ("payload" in data ? data.payload : undefined) ?? {};
+				const replyPg = (result: unknown, error?: string) =>
+					frame.contentWindow?.postMessage(
+						{ type: "hambuilder-preview-pg-result", id: data.id, result, error },
+						"*",
+					);
+				try {
+					await ensurePreviewDatabaseReady(projectId);
+					const { rows, count, isWrite } = await runPreviewPgQuery(
+						projectId,
+						String(payload.sql ?? ""),
+						Array.isArray(payload.params) ? payload.params : [],
+					);
+					if (isWrite) {
+						void queryClient.invalidateQueries({ queryKey: ["project-database", projectId] });
+						void queryClient.invalidateQueries({ queryKey: ["project-database-sync", projectId] });
+						void queryClient.invalidateQueries({ queryKey: ["project-database-table", projectId] });
+					}
+					replyPg({ rows, count });
+				} catch (error) {
+					replyPg(null, error instanceof Error ? error.message : "Preview PostgreSQL query failed.");
+				}
+				return;
+			}
 
 			if (data.type === "hambuilder-preview-d1" && typeof data.id === "number") {
 				const payload = ("payload" in data ? data.payload : undefined) ?? {};
@@ -1858,6 +1953,7 @@ export function BuilderStudio({
 	}
 
 	const activeProjectName = projects.find((p) => p.id === projectId)?.name ?? "";
+	const activeProjectSlug = projects.find((p) => p.id === projectId)?.slug ?? "app";
 	const [isRenamingProject, setIsRenamingProject] = useState(false);
 	const [projectNameDraft, setProjectNameDraft] = useState("");
 	const renameProject = useMutation({
@@ -1872,20 +1968,105 @@ export function BuilderStudio({
 	});
 
 	const filePaths = Object.keys(draftFiles).sort((a, b) => a.localeCompare(b));
+	const filteredFilePaths = fileSearch.trim()
+		? filePaths.filter((p) => p.toLowerCase().includes(fileSearch.trim().toLowerCase()))
+		: filePaths;
 	const activeContent = selectedPath ? (draftFiles[selectedPath] ?? "") : "";
 	const currentLanguage = selectedPath ? languageForPath(selectedPath) : "typescript";
 	const requiredSecrets = requiredSecretNames(draftFiles);
 	const hasAuthRoutes = usesAuthRoutes(draftFiles);
 	const previewHtml = buildMultiFilePreviewHtml(draftFiles);
 
+	useEffect(() => {
+		const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+			if (event.key === "Escape" && deployDialogOpen && !deploy.isPending) {
+				setDeployDialogOpen(false);
+				return;
+			}
+			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && dirtyPaths.size > 0 && !saveEdits.isPending) {
+				event.preventDefault();
+				saveEdits.mutate();
+			}
+		};
+		window.addEventListener("keydown", onWindowKeyDown);
+		return () => window.removeEventListener("keydown", onWindowKeyDown);
+	}, [deployDialogOpen, deploy.isPending, dirtyPaths.size, saveEdits]);
+
+	function startSidebarResize(startClientX: number) {
+		const initialWidth = sidebarWidth;
+		setIsResizingSidebar(true);
+		const handleMove = (moveEvent: PointerEvent) => {
+			const nextWidth = Math.min(
+				SIDEBAR_MAX_WIDTH,
+				Math.max(SIDEBAR_MIN_WIDTH, initialWidth + (moveEvent.clientX - startClientX)),
+			);
+			setSidebarWidth(nextWidth);
+		};
+		const handleUp = (upEvent: PointerEvent) => {
+			const finalWidth = Math.min(
+				SIDEBAR_MAX_WIDTH,
+				Math.max(SIDEBAR_MIN_WIDTH, initialWidth + (upEvent.clientX - startClientX)),
+			);
+			setSidebarWidth(finalWidth);
+			setIsResizingSidebar(false);
+			try {
+				window.localStorage.setItem("hb.studio.sidebarWidth", String(Math.round(finalWidth)));
+			} catch {
+				// Ignore storage errors in private contexts.
+			}
+			window.removeEventListener("pointermove", handleMove);
+			window.removeEventListener("pointerup", handleUp);
+		};
+		window.addEventListener("pointermove", handleMove);
+		window.addEventListener("pointerup", handleUp);
+	}
+
+	function handleExportProject() {
+		if (filePaths.length === 0) return;
+		const payload = {
+			project: activeProjectName || activeProjectSlug,
+			cloudTier: activeCloudTier,
+			versionId: currentVersionId,
+			exportedAt: new Date().toISOString(),
+			files: filePaths.map((path) => ({ path, content: draftFiles[path] ?? "" })),
+		};
+		const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = `${activeProjectSlug || "askanz-app"}-bundle.json`;
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+		URL.revokeObjectURL(url);
+	}
+
+	async function handleCopyActiveFile() {
+		if (!selectedPath || !activeContent) return;
+		try {
+			await navigator.clipboard.writeText(activeContent);
+		} catch {
+			const ta = document.createElement("textarea");
+			ta.value = activeContent;
+			ta.style.position = "fixed";
+			ta.style.opacity = "0";
+			document.body.appendChild(ta);
+			ta.select();
+			document.execCommand("copy");
+			ta.remove();
+		}
+		setCopiedPath(selectedPath);
+		window.setTimeout(() => setCopiedPath((prev) => (prev === selectedPath ? null : prev)), 1800);
+	}
+
 	return (
 		<div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
-			<header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950 px-4">
-				<div className="flex min-w-0 items-center gap-2.5">
+			<header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950 px-3 sm:px-4">
+				<div className="flex min-w-0 items-center gap-2">
 					<button
 						type="button"
 						onClick={onBack}
-						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-green-950"
+						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-green-950"
 					>
 						<ArrowLeft size={14} aria-hidden="true" />
 						<span className="hidden sm:inline">Projects</span>
@@ -1959,7 +2140,7 @@ export function BuilderStudio({
 								aria-label="Active project"
 								value={projectId}
 								onChange={(e) => onSelectProject(e.target.value)}
-								className="max-w-[160px] truncate rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:max-w-xs"
+								className="max-w-[140px] truncate rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 sm:max-w-xs"
 							>
 								{projects.map((p) => (
 									<option key={p.id} value={p.id}>
@@ -1976,16 +2157,43 @@ export function BuilderStudio({
 									setProjectNameDraft(activeProjectName);
 									setIsRenamingProject(true);
 								}}
-								className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+								className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
 							>
 								<Pencil size={13} aria-hidden="true" />
 							</button>
 						</div>
 					)}
 
+					<button
+						type="button"
+						onClick={() => {
+							setLeftTab("database");
+							setSidebarCollapsed(false);
+							setMobilePane("studio");
+						}}
+						title="Configure Cloud tier & database"
+						className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition md:inline-flex ${
+							activeCloudTier === "pro"
+								? "border-emerald-600/40 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+								: "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+						}`}
+					>
+						<Cloud size={11} aria-hidden="true" />
+						<span>{activeCloudTier === "pro" ? "Cloud Pro · PostgreSQL" : "Normal Cloud · D1"}</span>
+					</button>
 				</div>
 
-				<div className="flex items-center gap-2">
+				<div className="flex items-center gap-1.5 sm:gap-2">
+					<button
+						type="button"
+						onClick={() => setSidebarCollapsed((c) => !c)}
+						aria-label={sidebarCollapsed ? "Show studio sidebar" : "Hide studio sidebar"}
+						title={sidebarCollapsed ? "Show sidebar" : "Focus preview/code"}
+						className="hidden size-8 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100 lg:inline-flex"
+					>
+						{sidebarCollapsed ? <PanelLeftOpen size={14} aria-hidden="true" /> : <PanelLeftClose size={14} aria-hidden="true" />}
+					</button>
+
 					<div
 						role="group"
 						aria-label="Workspace view mode"
@@ -1993,17 +2201,20 @@ export function BuilderStudio({
 					>
 						{(
 							[
-																{ id: "preview", label: "Preview", icon: Eye },
+								{ id: "preview", label: "Preview", icon: Eye },
 								{ id: "code", label: "Code", icon: Code2 },
 							] as const
 						).map(({ id, label, icon: Icon }) => (
 							<button
 								key={id}
 								type="button"
-								onClick={() => setViewMode(id)}
+								onClick={() => {
+									setViewMode(id);
+									setMobilePane("workspace");
+								}}
 								className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
 									viewMode === id
-										? "bg-indigo-600 text-white"
+										? "bg-indigo-600 text-white shadow-xs"
 										: "text-zinc-400 hover:text-zinc-200"
 								}`}
 							>
@@ -2022,9 +2233,10 @@ export function BuilderStudio({
 							<button
 								type="button"
 								aria-label="Desktop preview"
+								title="Desktop viewport"
 								onClick={() => setDeviceMode("desktop")}
-								className={`rounded-md p-1.5 ${
-									deviceMode === "desktop" ? "bg-green-600 text-white" : "text-zinc-400 hover:text-zinc-200"
+								className={`rounded-md p-1.5 transition ${
+									deviceMode === "desktop" ? "bg-green-600 text-white shadow-xs" : "text-zinc-400 hover:text-zinc-200"
 								}`}
 							>
 								<Monitor size={13} aria-hidden="true" />
@@ -2032,9 +2244,10 @@ export function BuilderStudio({
 							<button
 								type="button"
 								aria-label="Mobile preview"
+								title="Mobile viewport (375px)"
 								onClick={() => setDeviceMode("mobile")}
-								className={`rounded-md p-1.5 ${
-									deviceMode === "mobile" ? "bg-green-600 text-white" : "text-zinc-400 hover:text-zinc-200"
+								className={`rounded-md p-1.5 transition ${
+									deviceMode === "mobile" ? "bg-green-600 text-white shadow-xs" : "text-zinc-400 hover:text-zinc-200"
 								}`}
 							>
 								<Smartphone size={13} aria-hidden="true" />
@@ -2047,10 +2260,11 @@ export function BuilderStudio({
 							type="button"
 							disabled={saveEdits.isPending}
 							onClick={() => saveEdits.mutate()}
-							className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+							title="Save manual edits (Ctrl+S)"
+							className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-emerald-500 disabled:opacity-50"
 						>
 							<Save size={13} aria-hidden="true" />
-							<span>{saveEdits.isPending ? "Saving…" : "Save"}</span>
+							<span>{saveEdits.isPending ? "Saving…" : `Save (${dirtyPaths.size})`}</span>
 						</button>
 					)}
 					{saveEdits.isError && (
@@ -2062,8 +2276,10 @@ export function BuilderStudio({
 					<button
 						type="button"
 						aria-label="Export"
-						disabled
-						className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 opacity-40"
+						title={filePaths.length > 0 ? "Download project source bundle (.json)" : "Generate files to export"}
+						disabled={filePaths.length === 0}
+						onClick={handleExportProject}
+						className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
 					>
 						<Download size={13} aria-hidden="true" />
 						<span className="hidden md:inline">Export</span>
@@ -2073,13 +2289,33 @@ export function BuilderStudio({
 						type="button"
 						disabled={filePaths.length === 0 || deploy.isPending}
 						onClick={() => setDeployDialogOpen(true)}
-						className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+						className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
 					>
 						<Rocket size={13} aria-hidden="true" />
 						<span className="hidden sm:inline">{deploy.isPending ? "Deploying…" : "Deploy"}</span>
 					</button>
 				</div>
 			</header>
+
+			<div className="flex shrink-0 items-center gap-1 border-b border-zinc-800 bg-zinc-900/60 px-3 py-1.5 lg:hidden">
+				{(
+					[
+						{ id: "studio", label: leftTab === "database" ? "Cloud" : "Build & Chat" },
+						{ id: "workspace", label: viewMode === "code" ? `Code (${filePaths.length})` : "Preview" },
+					] as const
+				).map((tab) => (
+					<button
+						key={tab.id}
+						type="button"
+						onClick={() => setMobilePane(tab.id)}
+						className={`flex-1 rounded-md py-1.5 text-xs font-medium transition ${
+							mobilePane === tab.id ? "bg-indigo-600 text-white shadow-xs" : "text-zinc-400 hover:text-zinc-200"
+						}`}
+					>
+						{tab.label}
+					</button>
+				))}
+			</div>
 
 			{deployDialogOpen && (
 				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="presentation" onClick={() => !deploy.isPending && setDeployDialogOpen(false)}>
@@ -2112,7 +2348,12 @@ export function BuilderStudio({
 			)}
 
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-				<aside className="flex min-h-0 max-h-[60vh] w-full shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:h-full lg:max-h-none lg:w-[340px] lg:border-b-0 lg:border-r xl:w-[380px]">
+				<aside
+					style={{ "--studio-sidebar-w": `${sidebarWidth}px` } as CSSProperties}
+					className={`${mobilePane === "studio" ? "flex flex-1" : "hidden"} min-h-0 w-full shrink-0 flex-col border-b border-zinc-800 bg-zinc-950 lg:h-full lg:w-[var(--studio-sidebar-w)] lg:flex-none lg:border-b-0 lg:border-r ${
+						sidebarCollapsed ? "lg:hidden" : "lg:flex"
+					}`}
+				>
 					<div className="flex border-b border-zinc-800 px-3 pt-2">
 						<button
 							type="button"
@@ -2155,6 +2396,36 @@ export function BuilderStudio({
 									<p className="text-[11px] text-zinc-500">Applying migrations…</p>
 								)}
 
+								<div className="flex flex-wrap items-center justify-between gap-2">
+									<div role="group" aria-label="Cloud tier" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+										{(
+											[
+												{ id: "normal", label: "Normal Cloud · D1" },
+												{ id: "pro", label: "Cloud Pro · PostgreSQL" },
+											] as const
+										).map((tier) => (
+											<button
+												key={tier.id}
+												type="button"
+												disabled={switchCloudTier.isPending}
+												aria-pressed={activeCloudTier === tier.id}
+												onClick={() => {
+													if (activeCloudTier !== tier.id) switchCloudTier.mutate(tier.id);
+												}}
+												className={`rounded-md px-2.5 py-1 font-medium transition ${
+													activeCloudTier === tier.id
+														? tier.id === "pro"
+															? "bg-emerald-600 text-white"
+															: "bg-indigo-600 text-white"
+														: "text-zinc-400 hover:text-zinc-200"
+												}`}
+											>
+												{tier.label}
+											</button>
+										))}
+									</div>
+								</div>
+
 								<div role="group" aria-label="Cloud environment" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
 									{(["preview", "production"] as const).map((environment) => (
 										<button
@@ -2177,8 +2448,12 @@ export function BuilderStudio({
 								</div>
 								<p className="text-[11px] text-zinc-500">
 									{isPreviewCloud
-										? "Preview runs in this browser: database, auth, storage and secrets. Nothing is sent to the server."
-										: "Production runs in the cloud after you deploy. Tables, SQL, auth and storage are available in Preview."}
+										? activeCloudTier === "pro"
+											? "Cloud Pro Preview runs PostgreSQL (PGlite WASM) in this browser: database, auth, storage and secrets."
+											: "Preview runs SQLite in this browser: database, auth, storage and secrets. Nothing is sent to the server."
+										: activeCloudTier === "pro"
+											? "Cloud Pro Production connects your app to VPS PostgreSQL through Cloudflare Hyperdrive."
+											: "Production runs on Cloudflare D1 after you deploy. Tables, SQL, auth and storage are available in Preview."}
 								</p>
 
 								<div role="tablist" aria-label="Database sections" className="flex flex-wrap gap-1 border-b border-zinc-800">
@@ -2249,10 +2524,15 @@ export function BuilderStudio({
 											<div className="space-y-1">
 												<div className="text-xs font-semibold text-zinc-300">Connect from the backend</div>
 												<pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
-													{`const { results } = await c.env.DB\n  .prepare("SELECT * FROM ${connectTable} WHERE id = ?")\n  .bind(id)\n  .all();`}
+													{activeCloudTier === "pro"
+														? `import { pgQuery } from "./pg";\nconst rows = await pgQuery(c.env, "SELECT * FROM ${connectTable} WHERE id = $1", [id]);`
+														: `const { results } = await c.env.DB\n  .prepare("SELECT * FROM ${connectTable} WHERE id = ?")\n  .bind(id)\n  .all();`}
 												</pre>
 												<p className="text-[11px] text-zinc-500">
-													Bind parameters with .bind(). {apiRoute
+													{activeCloudTier === "pro"
+														? "Use PostgreSQL $1, $2 parameters via pgQuery/pgOne/pgExec/pgTx from ./pg (Hyperdrive in production, PGlite in preview)."
+														: "Bind parameters with .bind()."}{" "}
+													{apiRoute
 														? <>The frontend calls <code className="font-mono">{apiRoute}</code> instead of touching the database.</>
 														: "The frontend calls the backend's /api routes instead of touching the database."}
 												</p>
@@ -2265,7 +2545,7 @@ export function BuilderStudio({
 									<div className="space-y-2">
 										<textarea
 											value={sqlText}
-											onChange={(event) => setSqlText(event.target.value)}
+											onChange={(event) => setSqlDraft(event.target.value)}
 											spellCheck={false}
 											rows={6}
 											aria-label="SQL query"
@@ -2501,7 +2781,13 @@ export function BuilderStudio({
 											<div className="font-semibold text-zinc-300">Connect to {selectedTable}</div>
 											<ul className="list-disc space-y-1 pl-4">
 												<li>
-													Backend: query it from the backend code with <code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>.
+													Backend:{" "}
+													{activeCloudTier === "pro" ? (
+														<code>pgQuery(c.env, &quot;SELECT * FROM {selectedTable}&quot;)</code>
+													) : (
+														<code>c.env.DB.prepare(&quot;SELECT * FROM {selectedTable}&quot;).all()</code>
+													)}
+													.
 												</li>
 												<li>
 													Frontend: <code>GET /api/{selectedTable}</code> lists rows and <code>POST /api/{selectedTable}</code> creates one.
@@ -2545,6 +2831,29 @@ export function BuilderStudio({
 							</div>
 						) : (
 							<div className="space-y-4">
+								{(versionsQuery.data?.versions.length ?? 0) === 0 && !panelStatus && (
+									<div className="studio-fade rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+										<div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+											<Sparkles size={14} className="text-green-600" aria-hidden="true" />
+											<span>Start building {activeProjectName || "your app"}</span>
+										</div>
+										<p className="mt-1.5 text-xs leading-5 text-zinc-400">
+											Describe what you want to create below, attach a UI screenshot, or pick a quick starter:
+										</p>
+										<div className="mt-3 flex flex-wrap gap-1.5">
+											{QUICK_STUDIO_STARTERS.map((starter) => (
+												<button
+													key={starter.label}
+													type="button"
+													onClick={() => setInput(starter.prompt)}
+													className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-green-600/60 hover:bg-indigo-950/40 hover:text-green-950"
+												>
+													{starter.label}
+												</button>
+											))}
+										</div>
+									</div>
+								)}
 								<BuildHistory
 									versions={versionsQuery.data?.versions ?? []}
 									currentVersionId={currentVersionId}
@@ -2718,6 +3027,18 @@ export function BuilderStudio({
 									{imageNotice}
 								</p>
 							)}
+							<input
+								ref={imageFileInputRef}
+								type="file"
+								accept="image/png,image/jpeg,image/webp,image/gif"
+								multiple
+								className="hidden"
+								onChange={(event) => {
+									const files = Array.from(event.target.files ?? []);
+									event.target.value = "";
+									if (files.length > 0) void attachImages(files);
+								}}
+							/>
 							<textarea
 								aria-label="App prompt"
 								value={input}
@@ -2728,13 +3049,30 @@ export function BuilderStudio({
 								placeholder={
 									chatMode === "ask"
 										? "Ask about your data, e.g. how many tasks are done?"
-										: "Describe the app or feature change to generate (React, Tailwind, Hono, D1)…"
+										: activeCloudTier === "pro"
+											? "Describe the app or feature change to generate (React, Tailwind, Hono, PostgreSQL)…"
+											: "Describe the app or feature change to generate (React, Tailwind, Hono, D1)…"
 								}
 								className="block w-full resize-none bg-transparent text-xs leading-5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
 							/>
 							<div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
-								<PromptLengthHint value={chatMode === "build" ? input : ""} />
-								<span className="text-[11px] text-zinc-500">Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"} · paste screenshots to attach</span>
+								<div className="flex min-w-0 items-center gap-2">
+									{chatMode === "build" && (
+										<button
+											type="button"
+											onClick={() => imageFileInputRef.current?.click()}
+											title="Attach screenshot or reference mockup"
+											aria-label="Attach screenshot"
+											className="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-950 text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100"
+										>
+											<ImagePlus size={13} aria-hidden="true" />
+										</button>
+									)}
+									<PromptLengthHint value={chatMode === "build" ? input : ""} />
+									<span className="hidden truncate text-[11px] text-zinc-500 sm:inline">
+										Ctrl+Enter to {chatMode === "ask" ? "ask" : "generate"}
+									</span>
+								</div>
 								<button
 									type="button"
 									disabled={
@@ -2743,7 +3081,7 @@ export function BuilderStudio({
 										(chatMode === "ask" ? askMutation.isPending : generate.isPending)
 									}
 									onClick={run}
-									className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
+									className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-indigo-500 disabled:opacity-40"
 								>
 									<Send size={12} aria-hidden="true" />
 									{chatMode === "ask"
@@ -2761,92 +3099,187 @@ export function BuilderStudio({
 					</div>
 				</aside>
 
-				<main className="flex min-h-0 flex-1 bg-zinc-900/40">
-					{generate.isPending ? (
-						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-							<div className="flex size-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
-								<Sparkles size={22} className="animate-pulse motion-reduce:animate-none" aria-hidden="true" />
+				{!sidebarCollapsed && (
+					<div
+						role="separator"
+						aria-orientation="vertical"
+						aria-label="Resize studio sidebar"
+						title="Drag to resize · Double-click to reset"
+						onPointerDown={(event) => {
+							event.preventDefault();
+							startSidebarResize(event.clientX);
+						}}
+						onDoubleClick={() => {
+							setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+							try {
+								window.localStorage.setItem("hb.studio.sidebarWidth", String(SIDEBAR_DEFAULT_WIDTH));
+							} catch {
+								// Ignore storage errors.
+							}
+						}}
+						className={`hidden w-1 shrink-0 cursor-col-resize bg-transparent transition hover:bg-green-500/40 lg:block ${
+							isResizingSidebar ? "bg-green-600/60" : ""
+						}`}
+					/>
+				)}
+
+				<main className={`${mobilePane === "workspace" ? "flex flex-1" : "hidden"} min-h-0 min-w-0 flex-1 bg-zinc-900/40 lg:flex`}>
+					{generate.isPending && !(peekPreviousPreview && previewHtml) ? (
+						<div className="dot-grid flex flex-1 flex-col items-center justify-center p-6 sm:p-8">
+							<div className="studio-fade w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-center shadow-sm">
+								<div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-400">
+									<Sparkles size={22} className="animate-pulse motion-reduce:animate-none" aria-hidden="true" />
+								</div>
+								<h2 className="mt-4 text-base font-semibold text-zinc-100">
+									{liveStatus === "stopping"
+										? "Stopping build…"
+										: LIVE_BUILD_STAGES.find((stage) => stage.id === generationStage)?.label ?? "Building your app"}
+								</h2>
+								<p className="mt-1.5 text-xs leading-5 text-zinc-400">
+									{requestLabel ??
+										"Generating application files and saving verified checkpoints."}
+								</p>
+								{(generationCounts.totalPlannedFiles ?? 0) > 0 && (
+									<div className="mt-4 space-y-1.5">
+										<div className="flex items-center justify-between text-[11px] font-medium tabular-nums text-zinc-400">
+											<span>Progress</span>
+											<span>
+												{generationCounts.completedFiles ?? streamedFiles.length} / {generationCounts.totalPlannedFiles} files
+											</span>
+										</div>
+										<div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+											<div
+												className="h-full rounded-full bg-green-600 transition-all duration-300"
+												style={{
+													width: `${Math.min(
+														100,
+														Math.round(
+															((generationCounts.completedFiles ?? streamedFiles.length) /
+																Math.max(1, generationCounts.totalPlannedFiles ?? 1)) *
+																100,
+														),
+													)}%`,
+												}}
+											/>
+										</div>
+									</div>
+								)}
+								{activeFiles.length > 0 && (
+									<div className="mt-4 flex flex-wrap justify-center gap-1.5">
+										{activeFiles.map((filePath) => (
+											<span
+												key={filePath}
+												className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
+											>
+												<Loader2 size={10} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+												<span>{filePath}</span>
+											</span>
+										))}
+									</div>
+								)}
+								{streamedFiles.length > 0 ? (
+									<ul className="mt-4 max-h-48 space-y-1 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5 text-left font-mono text-[11px] text-zinc-300">
+										{streamedFiles.map(({ path }) => (
+											<li key={path} className="flex items-center gap-2 truncate">
+												<span className="text-emerald-600" aria-hidden="true">✓</span>
+												<span className="truncate">{path}</span>
+											</li>
+										))}
+									</ul>
+								) : null}
+								{previewHtml && (
+									<button
+										type="button"
+										onClick={() => setPeekPreviousPreview(true)}
+										className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+									>
+										<Eye size={13} aria-hidden="true" />
+										Peek previous preview
+									</button>
+								)}
 							</div>
-							<h2 className="mt-4 text-base font-semibold text-zinc-100">
-								{liveStatus === "stopping"
-									? "Stopping build…"
-									: LIVE_BUILD_STAGES.find((stage) => stage.id === generationStage)?.label ?? "Building your app"}
-							</h2>
-							<p className="mt-1.5 max-w-md text-xs leading-5 text-zinc-400">
-								{requestLabel ??
-									"Generating application files and saving verified checkpoints to D1 and R2."}
-							</p>
-							{(generationCounts.totalPlannedFiles ?? 0) > 0 && (
-								<div className="mt-3 text-xs font-medium tabular-nums text-zinc-300">
-									{generationCounts.completedFiles ?? streamedFiles.length} / {generationCounts.totalPlannedFiles} files completed
-								</div>
-							)}
-							{activeFiles.length > 0 && (
-								<div className="mt-3 flex max-w-md flex-wrap justify-center gap-1.5">
-									{activeFiles.map((filePath) => (
-										<span
-											key={filePath}
-											className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-300"
-										>
-											<Loader2 size={10} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-											<span>{filePath}</span>
-										</span>
-									))}
-								</div>
-							)}
-							{streamedFiles.length > 0 ? (
-								<ul className="mt-4 max-h-60 w-full max-w-sm space-y-1 overflow-y-auto text-left font-mono text-xs text-zinc-300">
-									{streamedFiles.map(({ path }) => (
-										<li key={path} className="flex items-center gap-2 truncate">
-											<span className="text-emerald-400" aria-hidden="true">✓</span>
-											<span className="truncate">{path}</span>
-										</li>
-									))}
-								</ul>
-							) : null}
 						</div>
 					) : filePaths.length === 0 ? (
-						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-							<div className="flex size-12 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-indigo-400">
-								<Code2 size={22} aria-hidden="true" />
+						<div className="dot-grid flex flex-1 flex-col items-center justify-center p-8 text-center">
+							<div className="studio-fade max-w-sm rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-xs">
+								<div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 text-indigo-400">
+									<Code2 size={22} aria-hidden="true" />
+								</div>
+								<h2 className="mt-4 text-base font-semibold text-zinc-100">
+									Code &amp; live preview
+								</h2>
+								<p className="mt-1.5 text-xs leading-5 text-zinc-400">
+									Enter a prompt on the left or pick a starter card, then click Generate to build and preview your app live.
+								</p>
 							</div>
-							<h2 className="mt-4 text-base font-semibold text-zinc-100">
-								Code &amp; live preview
-							</h2>
-							<p className="mt-1.5 max-w-sm text-xs leading-5 text-zinc-400">
-								Enter a prompt on the left and click Generate to scaffold and build your app.
-							</p>
 						</div>
 					) : (
 						<div className="flex min-h-0 flex-1 divide-x divide-zinc-800">
 							{viewMode === "code" && (
-								<nav aria-label="Project files" className="w-60 shrink-0 space-y-0.5 overflow-y-auto bg-zinc-950 p-2">
-									<div className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-										Files ({filePaths.length})
+								<nav aria-label="Project files" className="flex w-64 shrink-0 flex-col bg-zinc-950 p-2">
+									<div className="flex items-center justify-between px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+										<span>Files</span>
+										<span className="tabular-nums">{filePaths.length}</span>
 									</div>
-									{filePaths.map((path) => (
-										<button
-											key={path}
-											type="button"
-											onClick={() => setSelectedPath(path)}
-											className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-[11px] transition ${
-												selectedPath === path
-													? "bg-indigo-600/20 text-indigo-300"
-													: "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-											}`}
-										>
-											<FileCode2 size={12} aria-hidden="true" />
-											<span className="truncate">{path}</span>
-											{dirtyPaths.has(path) && <span className="ml-auto text-[10px] text-amber-400">●</span>}
-										</button>
-									))}
+									<div className="relative mb-2 px-1">
+										<Search size={12} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" aria-hidden="true" />
+										<input
+											type="search"
+											aria-label="Filter files"
+											value={fileSearch}
+											onChange={(e) => setFileSearch(e.target.value)}
+											placeholder="Filter files…"
+											className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1 pl-7 pr-2 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+										/>
+									</div>
+									<div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+										{filteredFilePaths.map((path) => (
+											<button
+												key={path}
+												type="button"
+												onClick={() => setSelectedPath(path)}
+												className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-[11px] transition ${
+													selectedPath === path
+														? "bg-indigo-600/20 font-medium text-green-950"
+														: "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+												}`}
+											>
+												<FileCode2 size={12} className="shrink-0" aria-hidden="true" />
+												<span className="truncate">{path}</span>
+												{dirtyPaths.has(path) && <span className="ml-auto shrink-0 text-[10px] text-amber-500">●</span>}
+											</button>
+										))}
+										{filteredFilePaths.length === 0 && (
+											<p className="px-2 py-3 text-[11px] text-zinc-500">No files matching &ldquo;{fileSearch}&rdquo;.</p>
+										)}
+									</div>
 								</nav>
 							)}
 							{viewMode === "code" && (
 								<div className="flex min-h-0 min-w-0 flex-1 flex-col">
-									<div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">
-										<span className="truncate font-mono">{selectedPath || "Code"}</span>
-										<span className="text-zinc-500">Editable</span>
+									<div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">
+										<span className="truncate font-mono text-zinc-200">{selectedPath || "Code"}</span>
+										<div className="flex items-center gap-2">
+											{generate.isPending && (
+												<button
+													type="button"
+													onClick={() => setPeekPreviousPreview(false)}
+													className="rounded border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300"
+												>
+													Back to live build
+												</button>
+											)}
+											<button
+												type="button"
+												onClick={() => void handleCopyActiveFile()}
+												disabled={!activeContent}
+												className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-40"
+											>
+												{copiedPath === selectedPath ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+												<span>{copiedPath === selectedPath ? "Copied" : "Copy"}</span>
+											</button>
+											<span className="hidden text-zinc-500 sm:inline">Editable · Ctrl+S</span>
+										</div>
 									</div>
 									<div className="min-h-0 flex-1">
 										<Editor
@@ -2857,49 +3290,61 @@ export function BuilderStudio({
 												monaco.editor.defineTheme("hambuilder-green-white", {
 													base: "vs",
 													inherit: false,
-													rules: [{ token: "", foreground: "008000" }],
+													rules: [
+														{ token: "", foreground: "042E18" },
+														{ token: "comment", foreground: "5C8A70", fontStyle: "italic" },
+														{ token: "keyword", foreground: "006632", fontStyle: "bold" },
+														{ token: "string", foreground: "0B7A53" },
+														{ token: "number", foreground: "166534" },
+														{ token: "regexp", foreground: "0F766E" },
+														{ token: "type", foreground: "044E2A" },
+														{ token: "type.identifier", foreground: "044E2A" },
+														{ token: "tag", foreground: "007A3D" },
+														{ token: "attribute.name", foreground: "2F6E4C" },
+														{ token: "delimiter", foreground: "3B7A57" },
+													],
 													colors: {
 														"editor.background": "#FFFFFF",
-														"editor.foreground": "#008000",
-														"editorLineNumber.foreground": "#008000",
-														"editorLineNumber.activeForeground": "#008000",
-														"editorCursor.foreground": "#008000",
-														"editor.selectionBackground": "#008000",
-														"editor.selectionForeground": "#FFFFFF",
-														"editor.inactiveSelectionBackground": "#008000",
-														"editor.lineHighlightBackground": "#FFFFFF",
-														"editorGutter.background": "#FFFFFF",
-														"editorWhitespace.foreground": "#008000",
-														"editorIndentGuide.background1": "#008000",
-														"editorIndentGuide.activeBackground1": "#008000",
+														"editor.foreground": "#042E18",
+														"editorLineNumber.foreground": "#8DC1A2",
+														"editorLineNumber.activeForeground": "#007A3D",
+														"editorCursor.foreground": "#007A3D",
+														"editor.selectionBackground": "#D1F0DC",
+														"editor.selectionForeground": "#042E18",
+														"editor.inactiveSelectionBackground": "#E4F5EA",
+														"editor.lineHighlightBackground": "#F3FAF5",
+														"editorGutter.background": "#FAFDFA",
+														"editorWhitespace.foreground": "#DBEEE1",
+														"editorIndentGuide.background1": "#E4F5EA",
+														"editorIndentGuide.activeBackground1": "#97D4AD",
 														"editorWidget.background": "#FFFFFF",
-														"editorWidget.foreground": "#008000",
-														"editorWidget.border": "#008000",
+														"editorWidget.foreground": "#042E18",
+														"editorWidget.border": "#BFDCC8",
 														"editorSuggestWidget.background": "#FFFFFF",
-														"editorSuggestWidget.foreground": "#008000",
-														"editorSuggestWidget.selectedBackground": "#008000",
-														"editorSuggestWidget.selectedForeground": "#FFFFFF",
+														"editorSuggestWidget.foreground": "#042E18",
+														"editorSuggestWidget.selectedBackground": "#E4F5EA",
+														"editorSuggestWidget.selectedForeground": "#042E18",
 														"editorHoverWidget.background": "#FFFFFF",
-														"editorHoverWidget.foreground": "#008000",
-														"editorHoverWidget.border": "#008000",
+														"editorHoverWidget.foreground": "#042E18",
+														"editorHoverWidget.border": "#BFDCC8",
 														"scrollbar.shadow": "#FFFFFF",
-														"scrollbarSlider.background": "#008000",
-														"scrollbarSlider.hoverBackground": "#008000",
-														"scrollbarSlider.activeBackground": "#008000",
-														"editorOverviewRuler.border": "#008000",
-														"editorOverviewRuler.errorForeground": "#008000",
-														"editorOverviewRuler.warningForeground": "#008000",
-														"editorOverviewRuler.infoForeground": "#008000",
-														"editorError.foreground": "#008000",
-														"editorWarning.foreground": "#008000",
-														"editorInfo.foreground": "#008000",
-														"editorHint.foreground": "#008000",
-														"editorBracketMatch.background": "#008000",
-														"editorBracketMatch.border": "#008000",
-														"editor.findMatchBackground": "#008000",
-														"editor.findMatchHighlightBackground": "#008000",
-														"editor.wordHighlightBackground": "#008000",
-														"editor.wordHighlightStrongBackground": "#008000",
+														"scrollbarSlider.background": "#C6E8D2",
+														"scrollbarSlider.hoverBackground": "#97D4AD",
+														"scrollbarSlider.activeBackground": "#5FB983",
+														"editorOverviewRuler.border": "#DBEEE1",
+														"editorOverviewRuler.errorForeground": "#007A3D",
+														"editorOverviewRuler.warningForeground": "#2F9E5F",
+														"editorOverviewRuler.infoForeground": "#5FB983",
+														"editorError.foreground": "#006632",
+														"editorWarning.foreground": "#2F9E5F",
+														"editorInfo.foreground": "#4B8462",
+														"editorHint.foreground": "#5FB983",
+														"editorBracketMatch.background": "#E4F5EA",
+														"editorBracketMatch.border": "#007A3D",
+														"editor.findMatchBackground": "#C6E8D2",
+														"editor.findMatchHighlightBackground": "#E9F7EE",
+														"editor.wordHighlightBackground": "#E4F5EA",
+														"editor.wordHighlightStrongBackground": "#D1F0DC",
 													},
 												})
 											}
@@ -2913,6 +3358,7 @@ export function BuilderStudio({
 											options={{
 												minimap: { enabled: false },
 												fontSize: 13,
+												lineHeight: 20,
 												wordWrap: "on",
 												scrollBeyondLastLine: false,
 												padding: { top: 12 },
@@ -2923,23 +3369,52 @@ export function BuilderStudio({
 							)}
 
 							{viewMode === "preview" && (
-								<div
-									className={`flex min-h-0 flex-col bg-zinc-950 ${
-										"flex-1"
-									}`}
-								>
-									<div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">
-										<span>Live preview</span>
-										<button
-											type="button"
-											onClick={() => setPreviewKey((k) => k + 1)}
-											className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200"
-										>
-											<RefreshCw size={11} aria-hidden="true" />
-											Reload
-										</button>
+								<div className="flex min-h-0 flex-1 flex-col bg-zinc-950">
+									<div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-3 text-[11px] font-medium text-zinc-400">
+										<div className="flex min-w-0 items-center gap-2">
+											<span className="font-semibold text-zinc-200">Live preview</span>
+											<span className="rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+												{deviceMode === "mobile" ? "375px · Mobile" : "Responsive"}
+											</span>
+											{backendQuery.data?.hasBackend && (
+												<span className="hidden rounded-md border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 sm:inline">
+													{activeCloudTier === "pro" ? "PGlite · PostgreSQL" : "SQLite Preview"}
+												</span>
+											)}
+										</div>
+										<div className="flex items-center gap-2">
+											{generate.isPending && (
+												<button
+													type="button"
+													onClick={() => setPeekPreviousPreview(false)}
+													className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300"
+												>
+													<Sparkles size={11} aria-hidden="true" />
+													Back to live build
+												</button>
+											)}
+											{deployedUrl && (
+												<a
+													href={deployedUrl}
+													target="_blank"
+													rel="noreferrer"
+													className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+												>
+													<span>Open live</span>
+													<ExternalLink size={10} aria-hidden="true" />
+												</a>
+											)}
+											<button
+												type="button"
+												onClick={() => setPreviewKey((k) => k + 1)}
+												className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+											>
+												<RefreshCw size={11} aria-hidden="true" />
+												<span>Reload</span>
+											</button>
+										</div>
 									</div>
-									<div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
+									<div className="dot-grid flex min-h-0 flex-1 items-center justify-center overflow-auto p-3 sm:p-4">
 										{previewHtml ? (
 											<iframe
 												key={`${projectId}-${currentVersionId ?? "draft"}-${previewKey}`}
@@ -2947,13 +3422,13 @@ export function BuilderStudio({
 												title="Generated app preview"
 												sandbox="allow-scripts allow-forms allow-downloads"
 												srcDoc={previewHtml}
-												className={`h-full rounded-lg border border-zinc-800 bg-white shadow-xl transition-all ${
+												className={`h-full rounded-xl border border-zinc-800 bg-white shadow-xl transition-all duration-200 ${
 													deviceMode === "mobile" ? "w-[375px]" : "w-full"
 												}`}
 											/>
 										) : (
-											<div className="max-w-sm text-center">
-												<p className="text-xs font-medium text-zinc-300">
+											<div className="max-w-sm rounded-2xl border border-zinc-800 bg-zinc-950 p-6 text-center shadow-xs">
+												<p className="text-xs font-semibold text-zinc-200">
 													{filePaths.length === 0
 														? "Generate an app to see its live preview"
 														: "No UI preview for this project"}

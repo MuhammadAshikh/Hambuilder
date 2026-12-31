@@ -18,6 +18,8 @@ const anthropicUsageSchema = z
 	.object({
 		input_tokens: z.number().optional(),
 		output_tokens: z.number().optional(),
+		cache_creation_input_tokens: z.number().optional(),
+		cache_read_input_tokens: z.number().optional(),
 	})
 	.optional();
 
@@ -66,7 +68,12 @@ export function estimateAiInputTokens(system: string, user: string | unknown[]):
 	return Math.max(100, Math.ceil(chars / 4) + imageTokens);
 }
 
-export type AiTokenUsage = { inputTokens: number; outputTokens: number };
+export type AiTokenUsage = {
+	inputTokens: number;
+	outputTokens: number;
+	cacheCreationInputTokens?: number;
+	cacheReadInputTokens?: number;
+};
 
 export class AiGenerationError extends Error {
 	constructor(
@@ -502,71 +509,89 @@ const structuredGenerationOutputSchema = z.object({
 const STREAMED_PATH_PATTERN = /"path"\s*:\s*"((?:[^"\\]|\\.){1,1024})"/g;
 const STREAMED_PATH_LOOKBEHIND = 1100;
 
-async function readStructuredStream(
+export async function readAnthropicMessageStream(
 	response: Response,
-	onFile?: (path: string) => void,
-	onFirstToken?: () => void,
-) {
+	options?: {
+		onTextDelta?: (chunk: string, fullText: string) => void;
+		onFirstToken?: () => void;
+	},
+): Promise<{ text: string; finishReason: string | undefined; usage: AiTokenUsage }> {
 	const reader = response.body?.getReader();
 	if (!reader) {
 		throw new AiGenerationError("AI returned an empty response. Try again.", "invalid_output");
 	}
 	const decoder = new TextDecoder();
-	const seenPaths = new Set<string>();
 	let buffer = "";
 	let text = "";
-	let scannedUpTo = 0;
 	let finishReason: string | undefined;
 	let inputTokens = 0;
 	let outputTokens = 0;
+	let cacheCreationInputTokens = 0;
+	let cacheReadInputTokens = 0;
 
-	const reportNewPaths = () => {
-		if (!onFile) return;
-		const from = Math.max(0, scannedUpTo - STREAMED_PATH_LOOKBEHIND);
-		for (const match of text.slice(from).matchAll(STREAMED_PATH_PATTERN)) {
-			const path = JSON.parse(`"${match[1]}"`) as string;
-			if (!seenPaths.has(path)) {
-				seenPaths.add(path);
-				onFile(path);
-			}
+	const applyUsage = (usage?: {
+		input_tokens?: number;
+		output_tokens?: number;
+		cache_creation_input_tokens?: number;
+		cache_read_input_tokens?: number;
+	}) => {
+		if (!usage) return;
+		if (typeof usage.input_tokens === "number") inputTokens = Math.max(inputTokens, usage.input_tokens);
+		if (typeof usage.output_tokens === "number") outputTokens = Math.max(outputTokens, usage.output_tokens);
+		if (typeof usage.cache_creation_input_tokens === "number") {
+			cacheCreationInputTokens = Math.max(cacheCreationInputTokens, usage.cache_creation_input_tokens);
 		}
-		scannedUpTo = text.length;
+		if (typeof usage.cache_read_input_tokens === "number") {
+			cacheReadInputTokens = Math.max(cacheReadInputTokens, usage.cache_read_input_tokens);
+		}
 	};
 
 	const handleEvent = (event: {
 		type?: string;
-		message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+		message?: {
+			usage?: {
+				input_tokens?: number;
+				output_tokens?: number;
+				cache_creation_input_tokens?: number;
+				cache_read_input_tokens?: number;
+			};
+		};
 		delta?: { type?: string; text?: string; stop_reason?: string };
-		usage?: { input_tokens?: number; output_tokens?: number };
+		usage?: {
+			input_tokens?: number;
+			output_tokens?: number;
+			cache_creation_input_tokens?: number;
+			cache_read_input_tokens?: number;
+		};
 		error?: { message?: string };
 	}) => {
 		if (event.type === "error") {
 			throw new AiGenerationError(event.error?.message ?? "AI generation failed. Try again.", "http");
 		}
 		if (event.type === "message_start" && event.message?.usage) {
-			inputTokens += event.message.usage.input_tokens ?? 0;
-			outputTokens += event.message.usage.output_tokens ?? 0;
+			applyUsage(event.message.usage);
 		}
 		if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
-			onFirstToken?.();
-			text += event.delta.text ?? "";
-			reportNewPaths();
+			options?.onFirstToken?.();
+			const chunk = event.delta.text ?? "";
+			text += chunk;
+			options?.onTextDelta?.(chunk, text);
 		}
 		if (event.type === "message_delta") {
 			if (event.delta?.stop_reason) finishReason = event.delta.stop_reason;
-			if (event.usage) {
-				if (typeof event.usage.input_tokens === "number") inputTokens = Math.max(inputTokens, event.usage.input_tokens);
-				if (typeof event.usage.output_tokens === "number") outputTokens = Math.max(outputTokens, event.usage.output_tokens);
-			}
+			applyUsage(event.usage);
 		}
 	};
+
 	const handleFrame = (frame: string) => {
 		const data = frame
 			.split(/\r?\n/)
 			.filter((line) => line.startsWith("data:"))
 			.map((line) => line.slice(5).trim())
 			.join("");
-		if (data) handleEvent(JSON.parse(data));
+		if (data && data !== "[DONE]") {
+			handleEvent(JSON.parse(data));
+		}
 	};
 
 	try {
@@ -584,17 +609,53 @@ async function readStructuredStream(
 		buffer += decoder.decode();
 		if (buffer.trim()) handleFrame(buffer);
 	} catch (error) {
+		await reader.cancel().catch(() => undefined);
 		if (error instanceof AiGenerationError) {
-			(error as AiGenerationError & { partialUsage?: AiTokenUsage }).partialUsage = { inputTokens, outputTokens };
+			(error as AiGenerationError & { partialUsage?: AiTokenUsage }).partialUsage = {
+				inputTokens,
+				outputTokens,
+				cacheCreationInputTokens,
+				cacheReadInputTokens,
+			};
 		}
 		throw error;
 	}
 
-	return { text, finishReason, usage: { inputTokens, outputTokens } };
+	return {
+		text,
+		finishReason,
+		usage: { inputTokens, outputTokens, cacheCreationInputTokens, cacheReadInputTokens },
+	};
+}
+
+async function readStructuredStream(
+	response: Response,
+	onFile?: (path: string) => void,
+	onFirstToken?: () => void,
+) {
+	const seenPaths = new Set<string>();
+	let scannedUpTo = 0;
+
+	return readAnthropicMessageStream(response, {
+		onFirstToken,
+		onTextDelta: (_chunk, text) => {
+			if (!onFile) return;
+			const from = Math.max(0, scannedUpTo - STREAMED_PATH_LOOKBEHIND);
+			for (const match of text.slice(from).matchAll(STREAMED_PATH_PATTERN)) {
+				const path = JSON.parse(`"${match[1]}"`) as string;
+				if (!seenPaths.has(path)) {
+					seenPaths.add(path);
+					onFile(path);
+				}
+			}
+			scannedUpTo = text.length;
+		},
+	});
 }
 
 // Static rules shared by the single-call and per-file generators.
 export type GenerationMode = "frontend" | "fullstack";
+export type DatabaseDialect = "d1" | "hyperdrive-postgres";
 
 export type ImageInput = { mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
 
@@ -605,6 +666,7 @@ const BACKEND_RULE_PREFIXES = [
 	"Sign-in uses the built-in cloud",
 	"File storage is built in",
 	"Backend data uses",
+	"CLOUD PRO POSTGRESQL",
 	"Use this REST convention",
 	"When the app shows data",
 	"Frontend lists backed",
@@ -632,6 +694,9 @@ export function selectDesignDirection(prompt?: string): string {
 	if (/\b(stripe|mesh gradient|blurple)\b/.test(lower)) {
 		return `${prefix} Iconic Stripe kinetic craft — full-saturation vivid diagonal angled hero mesh gradient (#A960EE violet, #FF333D / #FF7A59 coral-red, #90E0FF / #00D4FF electric cyan, #FFCB57 warm gold over #635BFF blurple at crisp full chroma, NEVER washed-out pale pastels or whitespace-padded hex strings) sloping cleanly onto #FFFFFF / #F6F9FC canvas with generous bottom clearance + relative z-10 solid background on following sections so scrolling NEVER overlaps Hero sections, deep midnight slate ink (#0A2540 / #425466), hairline #E3E8EE borders, Google Fonts "Inter" + "JetBrains Mono" with tabular-nums, real Recharts charts when charts are requested, clean human-readable IDs (pi_demo_001, never raw userId UUID prefixes), and GPU-smooth waves & drawer transitions.`;
 	}
+	if (/\b(linear|issue tracker|issue|ticket|sprint|backlog|devtools|monochrome dark|obsidian)\b/.test(lower)) {
+		return `${prefix} Precision monochrome dark workspace — deep graphite surfaces (#08090A sidebar, #0F1012 primary canvas, #16171B elevated panels/modals), 1px hairline rgba(255,255,255,0.08) borders, high-contrast ink (#F7F8F8 primary, #8A8F98 secondary, #5E646E metadata), crisp indigo accent (#5E6AD2), "Inter" + "JetBrains Mono" with tabular-nums, instant keyboard-first popovers & command palette, and fluid 150ms–220ms cubic-bezier drawer/route transitions.`;
+	}
 	if (/\b(wallet|ledger|fintech|bank|payment|checkout|invoice|payroll|expense|treasury|trading|crypto)\b/.test(lower)) {
 		return `${prefix} Financial precision aesthetic — crisp alabaster canvas (#F8FAFC) with elevated pure-white surfaces (#FFFFFF), 1px slate hairlines (#E2E8F0), high-contrast ink (#0F172A / #475569), deep emerald primary accent (#047857 hover #065F46), Google Font pairing "Plus Jakarta Sans" + "JetBrains Mono", tabular-nums for every monetary/numeric figure, compact KPI strip above the primary ledger table, and semantic status pills.`;
 	}
@@ -641,10 +706,13 @@ export function selectDesignDirection(prompt?: string): string {
 	if (/\b(health|medical|clinic|habit|fitness|wellness|journal|recipe|yoga|booking|spa|appointment)\b/.test(lower)) {
 		return `${prefix} Calm studio aesthetic — soft off-white canvas (#FAF9F6), elevated paper cards (#FFFFFF), subtle stone borders (#E5E7EB), deep forest/teal accent (#0F766E hover #115E59), generous breathing room (24px–32px section padding), "Plus Jakarta Sans" headings with tight tracking, clear streak/progress indicators, and frictionless single-click actions.`;
 	}
-	if (/\b(analytics|dashboard|crm|inventory|admin|ops|monitor|telemetry|pipeline|erp|ticket|support|hr)\b/.test(lower)) {
+	if (/\b(analytics|dashboard|crm|inventory|admin|ops|monitor|telemetry|pipeline|erp|support|hr)\b/.test(lower)) {
 		return `${prefix} High-craft workspace console — crisp light workspace (#F8FAFC canvas, #FFFFFF elevated panels, #E2E8F0 1px borders) or obsidian dark console when requested, indigo-free primary cobalt/teal accent (#0F766E or #2563EB), Google Font "Inter" + "JetBrains Mono" with tabular-nums, persistent left navigation rail + clean top context bar with search/primary CTA, and compact scannable rows.`;
 	}
-	return `${prefix} Modern editorial craft — clean bright canvas (#FAFAFA), layered elevated white surfaces (#FFFFFF) with 1px neutral hairlines (#E4E4E7), high-contrast ink (#09090B / #52525B), distinctive single brand accent tailored to the product topic (avoid default Indigo+Slate boilerplate), "Plus Jakarta Sans" headings with tight tracking (-0.025em), intentional above-the-fold focal hierarchy, and balanced whitespace.`;
+	if (/\b(store|shop|marketplace|commerce|catalog|ecommerce|pricing|product showcase|saas showcase|agency|portfolio)\b/.test(lower)) {
+		return `${prefix} Kinetic editorial storefront — luminous high-contrast canvas with layered translucent/glass surfaces, expressive "Plus Jakarta Sans" display typography (-0.03em tracking) paired with crisp body copy, ambient GPU hero motion (flowing canvas or translate3d aurora orbs), scroll-triggered section reveals, tactile card hover depth, and smooth slide-over drawers/modals.`;
+	}
+	return `${prefix} Modern editorial craft — clean bright canvas (#FAFAFA), layered elevated white surfaces (#FFFFFF) with 1px neutral hairlines (#E4E4E7), high-contrast ink (#09090B / #52525B), distinctive single brand accent tailored to the product topic (avoid default Indigo+Slate boilerplate), "Plus Jakarta Sans" headings with tight tracking (-0.025em), intentional above-the-fold focal hierarchy, balanced whitespace, and smooth ambient & micro-interactive motion.`;
 }
 
 export function uiUxGuidanceRules(prompt?: string): string[] {
@@ -652,9 +720,9 @@ export function uiUxGuidanceRules(prompt?: string): string[] {
 		const direction = selectDesignDirection(prompt);
 		return [
 			"UI/UX PRIORITY: Treat visual craft, hierarchy, and usability as a primary deliverable. Establish a cohesive domain-tailored visual system (3-level surface hierarchy with 1px borders and restrained shadows, >= 4.5:1 text contrast, clear typography scale with tight headings and tabular-nums on metrics, clear focal hierarchy above the fold, and intentional navigation layout instead of repetitive card stacks).",
-			"INTERACTIVE PARITY RULE: Every control, navigation link, mode switcher, and popover rendered in sidebars, headers, list rows, cards, charts, tables, and modals MUST wire cleanly to dedicated live views/panels—NEVER render stub placeholder screens ('not available yet', 'coming soon') OR collapse distinct Dashboard views (Payments + PaymentDetailDrawer + Refund, Balances + Create Payout, Customers + Add/Edit Modal, Products & Prices, Billing Subscriptions, Developers API Keys Copy/Reveal/Create/Revoke, Webhooks + Delivery Logs) into a generic read-only `<ResourceBlock>` table! (1) Handle ALL navigation via direct React state (`setActiveSection(key)`, calling `e.preventDefault()` on `<a>` links or optional `#/` hash sync — NEVER parse `window.location.pathname` when links use `#/...` hashes, and atomically update BOTH primary active view and filter/team scope on team sub-links); (2) Compute sidebar/team/view counts directly from the loaded reactive store rather than hardcoded 0s; (3) Split-pane Inbox rows must render visible item titles/summaries and reliably update `selectedId` + right-hand detail preview on click; (4) Toolbar popovers (Filter, Display, Sort, Switcher) must use a single mutual-exclusion state (`activePopover: null | 'filter' | 'display'`) so opening one closes the others, dismiss cleanly on backdrop/outside click or Escape, and NEVER be clipped by `overflow-hidden` on a parent `<header>`; (5) Modals/palettes (`Cmd+K`/`C`/`?`) must mount once globally and dismiss cleanly on backdrop click, Esc button, and window `Escape` key; wrap every `<table>` in `overflow-x-auto` with `whitespace-nowrap` action buttons so tables never clip offscreen; (6) When interactive telemetry/time-series charts are requested, use `recharts` (`ResponsiveContainer`, `AreaChart`/`BarChart`, `XAxis`, `YAxis`, `Tooltip`) and declare `'recharts'` in `package.json`.",
-			"TAILWIND & PREVIEW FIDELITY: When the user specifies exact colors, surface hex codes, font families, border alphas, or dark/light polarity, match every token verbatim using standard Tailwind classes or arbitrary values (e.g. bg-[#0F1012], border-white/[0.08], text-[#F7F8F8]) and CSS variables—never depend only on Tailwind v4 @theme rules, and include requested Google Fonts <link> tags in index.html.",
-			"ANIMATION & MOTION FIDELITY: Whenever the prompt asks for mesh gradients, showcase/landing motion, or tactile UI transitions, build genuinely live GPU motion instead of static CSS gradients or missing keyframes: (1) For diagonal/aurora mesh heroes (like Stripe.com), combine an angled clip-path seam (`polygon(0 0, 100% 0, 100% 78%, 0 100%)`) with BOTH a smooth 60fps requestAnimationFrame 2D/WebGL flowing simplex/sine `<canvas>` mesh OR 3-4 overlapping blurred radial-gradient orbs animating slowly with `transform: translate3d(...) scale(...)` + `background-size: 260% 260%` position shift (`12s–18s ease-in-out infinite alternate`); NEVER animate `background-position` without `background-size >= 200%`; (2) Include kinetic interactive transitions: sliding pill active-tab indicators, smooth modal/slide-over drawer enter/exit (`cubic-bezier(0.16, 1, 0.3, 1)`), animated live activity pulses, subtle card lift (`-translate-y-0.5`), and smooth SVG/Recharts transitions; (3) Define every custom `@keyframes` referenced via CSS or `animate-[name_...]` in `src/index.css` (imported in `src/main.tsx`) and include `@media (prefers-reduced-motion: reduce)` fallbacks.",
+			"MULTI-PAGE & INTERACTIVE PARITY RULE: Every page, sub-route, control, navigation link, mode switcher, and popover identified from the prompt MUST wire cleanly to dedicated live views/panels—NEVER drop secondary pages (Analytics, Settings, Billing, Customers, Detail views, etc.), NEVER render stub placeholder screens ('not available yet', 'coming soon'), and NEVER collapse distinct Dashboard views into a generic read-only `<ResourceBlock>` table! (1) Route ALL multi-page navigation through `react-router-dom` (`BrowserRouter`, `Routes`, `Route`, `NavLink`/`Link`, `useNavigate`, `useLocation`) OR direct React view state (`setActiveSection(key)` with `<button>`, NEVER bare `<a href='/...'>` tags without `<Link>` or `e.preventDefault()`, and NEVER parse `window.location.pathname` directly because the preview iframe runs on `about:srcdoc` while shimming `BrowserRouter`/`HashRouter` -> `MemoryRouter`); (2) Compute sidebar/team/view badges directly from the loaded reactive store rather than hardcoded 0s; (3) Split-pane Inbox/master-detail rows must render visible titles/summaries and update `selectedId` + right-hand detail preview on click; (4) Toolbar popovers (Filter, Display, Sort, Switcher) must use a single mutual-exclusion state (`activePopover`), dismiss on outside click or Escape, and NEVER be clipped by `overflow-hidden` on a parent `<header>`; (5) Modals/palettes (`Cmd+K`/`C`/`?`) must mount once globally and dismiss on backdrop click and `Escape`; wrap every `<table>` in `overflow-x-auto` with `whitespace-nowrap` action buttons; (6) When interactive telemetry/time-series charts are requested, use `recharts` (`ResponsiveContainer`, `AreaChart`/`BarChart`, `XAxis`, `YAxis`, `Tooltip`) and declare `'recharts'` in `package.json`.",
+			"TAILWIND & PREVIEW FIDELITY: When the user specifies exact colors, surface hex codes, font families, border alphas, or dark/light polarity, match every token verbatim using standard Tailwind classes or arbitrary values (e.g. bg-[#0F1012], border-white/[0.08], text-[#F7F8F8]) and CSS variables—never depend only on Tailwind v4 @theme rules. Always import `./index.css` at the top of `src/App.tsx`, start `src/index.css` with `@import \"tailwindcss\";` (never external `@import url(...)` inside Tailwind CSS—put Google Fonts `<link>` tags in `index.html` instead so deployed Cloudflare CSS bundles compile cleanly).",
+			"ANIMATION & MOTION FIDELITY: Build genuinely fluid, GPU-composited motion into EVERY app on the first pass (never static stiff screens or un-defined keyframes): (1) Create `src/index.css` starting with `@import \"tailwindcss\";` and imported by `src/App.tsx`, defining cohesive `@keyframes` & utilities: `pageEnter` (`240ms cubic-bezier(0.16, 1, 0.3, 1)` translateY + opacity on `<main key={activeRoute}>` / page wrappers so every page transition glides smoothly), `staggerFadeUp` (staggered entrance for hero cards, KPI strips, and table/list rows using `--stagger-index`), `drawerSlideIn` / `modalPopIn` (`cubic-bezier(0.16, 1, 0.3, 1)` spring reveal for drawers/modals), and `shimmer` (`background-size: 200% 100%` for loading skeletons); (2) Add tactile micro-interactions everywhere: sliding active-tab/nav pill indicator (`transition-all duration-200`), card hover lift (`hover:-translate-y-0.5 transition-all duration-200`), button press (`active:scale-[0.98]`), live status pulse dots, and smooth SVG/Recharts transitions; (3) For landing/showcase or diagonal/aurora mesh heroes (like Stripe.com), combine an angled clip-path seam (`polygon(0 0, 100% 0, 100% 78%, 0 100%)`) with a 60fps `requestAnimationFrame` flowing `<canvas>` mesh OR 3-4 overlapping blurred radial-gradient orbs animating slowly with `transform: translate3d(...) scale(...)` + `background-size: 260% 260%` position shift (`12s–18s ease-in-out infinite alternate`; NEVER animate `background-position` without `background-size >= 200%`), plus `IntersectionObserver` scroll-triggered reveals on showcase sections; (4) Always include `@media (prefers-reduced-motion: reduce)` fallbacks in `src/index.css`.",
 			"UX COMPLETENESS & PREVIEWS: Make every interactive flow effortless from 375px mobile to 1440px desktop (zero horizontal scroll, >= 40px comfortable touch targets, clear primary CTA, focus-visible rings, accessible labels). Include realistic content, crisp loading skeletons, actionable empty states with a primary next step, inline validation errors, smooth hover/disabled transitions, and accessible in-app confirmation dialogs/toasts. NEVER call window.alert(), window.confirm(), or window.prompt() (sandboxed previews block native dialogs).",
 			...(direction ? [`DESIGN DIRECTION: ${direction}`] : []),
 		];
@@ -664,9 +732,30 @@ export function uiUxGuidanceRules(prompt?: string): string[] {
 	];
 }
 
-export function generationRules(mode: GenerationMode, prompt?: string): string[] {
+const POSTGRES_BACKEND_RULES = [
+	"Protected template files (never write them): src/worker.ts, src/server/pg.ts, src/server/auth.ts, wrangler.jsonc, and migrations 0001 and 0002. These form the Cloud Pro PostgreSQL + Cloudflare Hyperdrive contract for sessions, users, and R2 file storage. Note that protected src/worker.ts has NO global session middleware before registerAppRoutes(app): individual protected routes MUST pass requireUser from ./auth directly (and NEVER add a global app.use('/api/*', ...) in src/server/routes.ts checking c.get('user') before requireUser runs, and NEVER gate /api/health or /api/auth/*). You may edit src/auth/AuthGate.tsx, src/lib/api.ts and src/App.tsx to restyle sign-in for dark/branded themes while preserving /api/auth/* calls and { call, asArray, normalizeList, ApiError, type User }. Build feature screens in src/Home.tsx and components under src/pages/ / src/components/, and backend routes in src/server/routes.ts importing { pgQuery, pgOne, pgExec, pgTx } from './pg'.",
+	"CLOUD PRO POSTGRESQL: Backend data uses PostgreSQL (Cloudflare Hyperdrive c.env.HYPERDRIVE in production, host PGlite in browser preview). In src/server/routes.ts and sub-modules, ALWAYS query PostgreSQL through `pgQuery<T>(c.env, sql, params)`, `pgOne<T>(c.env, sql, params)`, `pgExec(c.env, sql, params)`, and `pgTx(c.env, fn)` exported by `./pg` using positional `$1, $2, ...` placeholders (NEVER use `c.env.DB`, `.prepare().bind()`, or `?` placeholders). Put schema and seed changes in new PostgreSQL migrations (`migrations/NNNN_name.sql`) using pure PostgreSQL DDL (`INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY` or `BIGSERIAL PRIMARY KEY` or `TEXT PRIMARY KEY`, `TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `BOOLEAN`, `JSONB`, `NUMERIC`, `ON CONFLICT (...) DO NOTHING` — NEVER SQLite `AUTOINCREMENT`, `INSERT OR IGNORE`, or `datetime('now')`). Never edit existing migrations or expose users, sessions, files, or app_meta.",
+	"When the user asks to connect, wire, or secure the database or an external service, do it server-side only: reach PostgreSQL through `pgQuery`/`pgOne`/`pgExec`/`pgTx` in src/server/routes.ts with `$1, $2` parameters, validate request bodies with zod, require a signed-in user on writes and scope rows to their owner, and keep third-party keys out of frontend code, migrations, and source files. Finish the summary by telling the user to add each key in the Cloud Secret section, under the exact name the code reads.",
+];
+
+export function generationRules(
+	mode: GenerationMode,
+	prompt?: string,
+	databaseDialect: DatabaseDialect = "d1",
+): string[] {
 	const uiRules = uiUxGuidanceRules(prompt);
-	if (mode === "fullstack") return [...APP_GENERATION_RULES, ...uiRules];
+	if (mode === "fullstack") {
+		if (databaseDialect === "hyperdrive-postgres") {
+			const filtered = APP_GENERATION_RULES.filter(
+				(rule) =>
+					!rule.startsWith("Protected template files") &&
+					!rule.startsWith("Backend data uses") &&
+					!rule.startsWith("When the user asks to connect"),
+			);
+			return [...filtered, ...POSTGRES_BACKEND_RULES, ...uiRules];
+		}
+		return [...APP_GENERATION_RULES, ...uiRules];
+	}
 	return [
 		...APP_GENERATION_RULES.filter((rule) => !BACKEND_RULE_PREFIXES.some((prefix) => rule.startsWith(prefix))),
 		"This project is a React, Vite and Tailwind frontend with no backend and no sign-in. src/App.tsx is the entry point: it has a default export and renders the whole feature, directly or through components it imports from src/components/. Every new component must be imported and rendered by a file reachable from src/App.tsx. Do not call /api routes, add sign-in, or store user data on a server.",
@@ -689,7 +778,7 @@ export const APP_GENERATION_RULES: string[] = [
 		"Keep implementation concise and cohesive. Reuse existing project patterns, avoid duplicate components and speculative features, and keep each output focused on files needed for this request. Do not omit functional details merely to save tokens.",
 		"SINGLE CANONICAL MODULE RULE: Keep codebase compact and cohesive (~24–40 focused files, NEVER 50+ fragmented micro-files). Co-locate tiny shared UI atoms (Badge, Icon, Avatar, MonoKey, Row, Surface) into ONE `src/components/ui/Primitives.tsx` rather than separate per-atom files! Never create competing duplicate modules (`AppSidebar.tsx` + `Sidebar.tsx`, `CommandMenu` + `CommandPalette`, `TopHeader`/`AppHeader` + `Header`, `useKeyboardShortcuts` + `useShortcuts`, `lib/theme` + `state/theme`). Reuse ONE single source of truth for data store, state hook/context, shortcut manager, and overlay chrome, and NEVER nest one `<aside>` Sidebar inside another `<aside>` Sidebar. Derive sidebar counts/unread badges directly from that single reactive store rather than hardcoding mismatched counts.",
 		"DEPENDENCY HYGIENE RULE: Build dialogs, popovers, dropdowns, tabs, and tooltips cleanly with React (createPortal), Tailwind CSS, ARIA roles, and Escape/click-outside handlers. NEVER import unpinned @radix-ui/* packages (several conflict with React 19 in browser preview) or server-only SDKs (stripe, pg, fs) in frontend apps; rely on pre-installed packages unless genuinely necessary.",
-		"BRAND & CSS FIDELITY RULE: Never leave 'Hambuilder' or 'Hambuilder App' anywhere in generated <title>, sidebars, navbars, or footers—always use the user's product name. Load Google Fonts via <link> in index.html <head> or single-line CSS @import at top of file; NEVER split a CSS @import url(...) across selectors or rule braces.",
+		"BRAND & CSS FIDELITY RULE: Never leave 'Hambuilder' or 'Hambuilder App' anywhere in generated <title>, sidebars, navbars, or footers—always use the user's product name. Load Google Fonts via <link> in index.html <head> (or clean fallback stacks); NEVER put external `@import url(...)` inside a Tailwind `src/index.css` compiled for Cloudflare Worker deploy, and NEVER split a CSS `@import` across selectors or rule braces.",
 		"CLIPBOARD & HEADER SHRINK RULE: Always wrap navigator.clipboard.writeText(...) in try/catch with a hidden <textarea> document.execCommand('copy') fallback AND ALWAYS set optimistic `copied = true` UI feedback (resetting after 2s) in the click handler regardless of sandboxed clipboard permissions! Apply shrink-0 whitespace-nowrap to header brand logos and mode-switcher pills so navbar text never clips at ~640px–1024px widths.",
 		"LAYOUT SHELL FLEX RULE: When an app has BOTH a public Marketing/Showcase site AND an authenticated Dashboard, NEVER wrap the full-bleed Marketing landing page inside the Dashboard `Sidebar` (`AppShell`) or stack duplicate headers—render Marketing cleanly with a single top bar (`Open Dashboard` + Showcase nav), and wrap ONLY Dashboard views inside `AppShell` (optional `<AuthGate>` around Dashboard mode if auth is needed). For Dashboard `AppShell`, organize the outer frame as horizontal flex (`flex h-screen overflow-hidden`) containing `[Sidebar | flex-1 min-w-0 flex flex-col -> TopHeader? + ScrollableMain]`. NEVER render `<header>` bars in BOTH `AppShell` and child `src/pages/*` views.",
 		"ICON IDENTIFIER RULE: Use strictly ASCII English identifiers for all lucide-react imports (e.g. Minus, Search, Plus, X, Check, Circle—NEVER non-ASCII characters like Cyrillic Минус).",
@@ -701,7 +790,7 @@ export const APP_GENERATION_RULES: string[] = [
 		"CANONICAL FULLSTACK STRUCTURE: Keep all frontend modules directly under src/ (src/Home.tsx, src/components/, src/pages/, src/hooks/, src/state/, src/types/). NEVER invent parallel root folders like src/client/ or src/shared/, NEVER create a duplicate AuthGate/SignInForm outside src/auth/AuthGate.tsx, and NEVER create another API client outside src/lib/api.ts.",
 			"Product patterns for complex apps: lists and tables get search, filters, sorting and pagination, with the filter state kept in the URL or component state. Forms validate with zod before submit, show field-level errors, disable the submit button while saving, and keep the entered values on failure. Create, edit and delete update the list without a full reload and confirm destructive actions in a dialog. Dashboards show the key numbers first, then a trend, then the detail list. Multi-step workflows show a progress indicator and can resume after a refresh. Roles decide which screens and buttons appear, and the server enforces the same rule on every write. Dates, money and counts are formatted for the user's locale. Every screen has an obvious primary action and a way back.",
 			"Quality bar: the app must compile and run. Every import resolves to a file that exists or an installed package; every component is used; no lorem ipsum, TODO, or 'replace with' placeholder text; screens that show data read it from the API, never from hard-coded arrays; every action has loading, error and empty states; forms validate input and show field-level messages; layouts work at 375px and 1440px; interactive elements have visible focus styles and accessible names; destructive actions ask for confirmation.",
-		"Sign-in uses the built-in cloud: email and password with HttpOnly session cookies, through POST /api/auth/signup, POST /api/auth/login, POST /api/auth/logout and GET /api/auth/me. Do not write session code, auth routes, or token storage, and never store tokens in localStorage or sessionStorage. Sign-up asks only for email and password unless the user asks for more fields; the name is optional and defaults to the email prefix. Get the signed-in user from the user prop in Home. Call the API only through call() from ./lib/api, which sends cookies with each request. For a protected write in src/server/routes.ts, add requireUser as route middleware and read the user with c.get('user').",
+		"Sign-in uses the built-in cloud: email and password with HttpOnly session cookies, through POST /api/auth/signup, POST /api/auth/login, POST /api/auth/logout and GET /api/auth/me. Do not write session code, auth routes, or token storage, and never store tokens in localStorage or sessionStorage. Sign-up asks only for email and password unless the user asks for more fields; the name is optional and defaults to the email prefix. Get the signed-in user from the user prop in Home. Call ALL `/api/*` backend endpoints exclusively through `call()` and `asArray()` from `./lib/api` (never bypass `call()` with raw `fetch('/api/...')` calls, ensuring `credentials: 'same-origin'`, `Content-Type: application/json`, and `ApiError` consistency across preview and deployed Worker). For a protected write in src/server/routes.ts, add requireUser as route middleware and read the user with c.get('user').",
 		"File storage is built in. Upload with POST /api/files as multipart form data in a field named file, list with GET /api/files, download with GET /api/files/:id, and delete with DELETE /api/files/:id. Call these from Home through call(). Keep the 5 MB limit and MIME allowlist as they are.",
 		"Backend data uses the project's D1 database, bound as c.env.DB in src/server/routes.ts. Put schema changes in new migrations/NNNN_name.sql files, numbered after the existing ones, and never edit an existing migration. The template already creates an items table with seed rows and CRUD routes in src/server/routes.ts; extend items with new columns in a new migration and reuse its routes rather than recreating them.",
 		"Use this REST convention for backend routes so the live in-browser preview and deployed Worker behave identically (the in-browser preview routes /api/<table_name> directly to SQLite tables and runs no custom server RPCs!): GET /api/health returns {\"status\":\"ok\"}; each table <name> is served at GET and POST /api/<name> and at GET, PATCH and DELETE /api/<name>/:id (plus GET/POST /api/<parent>/:id/<child_table>). ALWAYS call exact table names from the frontend (e.g. /api/view_preferences instead of /api/preferences, /api/workspaces instead of /api/workspace, PATCH /api/payments/:id instead of POST /api/payments/:id/refund) and NEVER call synthetic non-table analytics paths like /api/dashboard/volume/30d or /api/stats/summary (fetch /api/payments or /api/balance_transactions and aggregate metrics client-side!). Row bodies and responses are JSON objects, list responses are JSON arrays `[...]`, and frontend `POST /api/<name>` calls must include all non-null columns directly in the JSON payload. Never expose users, sessions, files or app_meta.",

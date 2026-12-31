@@ -23,7 +23,14 @@ function stylesheetEntry(files: Map<string, string>): string {
 	for (const [path, content] of files) {
 		if (path.endsWith(".css") && TAILWIND_IMPORT.test(content)) return content;
 	}
-	return DEFAULT_ENTRY;
+	const customCss: string[] = [];
+	for (const [path, content] of files) {
+		if (path.endsWith(".css") && content.trim()) {
+			const cleaned = content.replace(/@import\s+(?:url\([^)]*\)|["'][^"']+["'])\s*;?/gi, "").trim();
+			if (cleaned) customCss.push(cleaned);
+		}
+	}
+	return customCss.length > 0 ? `${DEFAULT_ENTRY}\n\n${customCss.join("\n\n")}` : DEFAULT_ENTRY;
 }
 
 function candidatesFrom(files: Map<string, string>): string[] {

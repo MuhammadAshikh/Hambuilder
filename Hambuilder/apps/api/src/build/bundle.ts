@@ -113,12 +113,15 @@ function loaderFor(path: string): esbuild.Loader {
 // Bare package names become esm.sh URLs at the exact version the project resolves to. Absolute and relative
 // esm.sh imports resolve against their URL. A package without a pinned version fails the build; it never
 // falls back to whatever esm.sh serves as latest.
-function packageUrl(spec: string, resolved: Map<string, ResolvedDependency>): string {
+function packageUrl(spec: string, resolved: Map<string, ResolvedDependency>, workerTarget = false): string {
 	const name = packageNameOf(spec);
 	const subpath = spec.slice(name.length);
 	const version = requirePinnedVersion(resolved, name);
 	const react = requirePinnedVersion(resolved, "react");
 	const deps = `react@${react},react-dom@${react}`;
+	if (workerTarget && name === "postgres") {
+		return `${CDN}/${name}@${version}${subpath}?target=es2022&deps=${deps}&conditions=workerd&external=cloudflare:sockets,node:*`;
+	}
 	return `${CDN}/${name}@${version}${subpath}?target=es2022&deps=${deps}`;
 }
 
@@ -127,6 +130,7 @@ type SourceSet = {
 	virtual: Map<string, string>;
 	fetchModule: (url: string) => Promise<string>;
 	resolved: Map<string, ResolvedDependency>;
+	externalBuiltins?: boolean;
 };
 
 function sourcePlugin(sources: SourceSet): esbuild.Plugin {
@@ -139,6 +143,9 @@ function sourcePlugin(sources: SourceSet): esbuild.Plugin {
 					if (sources.virtual.has(args.path)) return { path: args.path, namespace: "virtual" };
 					const entry = resolveProjectPath(sources.files, normalizePath(args.path));
 					return entry ? { path: entry, namespace: "project" } : undefined;
+				}
+				if (sources.externalBuiltins && (args.path.startsWith("node:") || args.path.startsWith("cloudflare:"))) {
+					return { path: args.path, external: true };
 				}
 				if (/^https?:\/\//.test(args.path)) return { path: args.path, namespace: "cdn" };
 				if (args.namespace === "cdn") {
@@ -153,7 +160,7 @@ function sourcePlugin(sources: SourceSet): esbuild.Plugin {
 					if (sources.virtual.has(base)) return { path: base, namespace: "virtual" };
 					return undefined;
 				}
-				return { path: packageUrl(args.path, sources.resolved), namespace: "cdn" };
+				return { path: packageUrl(args.path, sources.resolved, Boolean(sources.externalBuiltins)), namespace: "cdn" };
 			});
 			build.onLoad({ filter: /.*/, namespace: "project" }, (args) => ({
 				contents: sources.files.get(args.path),
@@ -414,7 +421,8 @@ export async function buildDeployableWorkerWithLock(
 	const workerEntry = sourceFiles.has("src/worker.ts") ? "src/worker.ts" : sourceFiles.has("src/index.ts") ? "src/index.ts" : null;
 	virtual.set(WORKER_ENTRY, workerWrapperSource(workerEntry, assets));
 
-	const script = await compile({ entryPoints: [WORKER_ENTRY], platform: "neutral", plugins });
+	const workerPlugins = [sourcePlugin({ ...sources, externalBuiltins: true })];
+	const script = await compile({ entryPoints: [WORKER_ENTRY], platform: "neutral", plugins: workerPlugins });
 	if (new TextEncoder().encode(script).byteLength > MAX_SCRIPT_BYTES) {
 		throw new BuildFailedError("The built app is too large to deploy.");
 	}

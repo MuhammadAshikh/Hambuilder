@@ -2,6 +2,7 @@ import { assertSafeProjectFilePath } from "@hambuilder/virtual-fs";
 import { z } from "zod";
 import {
 	type AiCallReserveHook,
+	type AiTokenUsage,
 	type AiUsageSource,
 	ANTHROPIC_MESSAGES_URL,
 	ANTHROPIC_MODEL,
@@ -12,13 +13,23 @@ import {
 	estimateAiInputTokens,
 	generateStructuredAppChanges,
 	generationRules,
+	readAnthropicMessageStream,
 	userContent,
+	type DatabaseDialect,
 	type GenerationMode,
 	type ImageInput,
 } from "./anthropic";
 import { DependencyError, importSpecifiersOf } from "@hambuilder/shared-types";
 import { syncDependencies, type MetadataLookup } from "../build/dependency-sync";
-import { declaredPackageNames, findImportProblems, findSyntaxErrors } from "./code-validation";
+import {
+	declaredPackageNames,
+	findImportProblems,
+	findMissingReactNamespaceProblems,
+	findSqlMigrationProblems,
+	findSyntaxErrors,
+	trimDiagnosticMessages,
+} from "./code-validation";
+import { applySearchReplacePatches, hasSearchReplaceMarkers, PatchApplyError } from "./diff-patch";
 import { MAX_FILES_PER_GENERATION_WAVE } from "./limits";
 
 // Parallel generation: one planning call decides the file set, then every file is written by its own
@@ -33,7 +44,7 @@ const FILE_MAX_TOKENS = 64000;
 const PLAN_TIMEOUT_MS = 240_000;
 const PLAN_HEARTBEAT_MS = 10_000;
 const FILE_TIMEOUT_MS = 300_000;
-const FILE_CONCURRENCY = 20;
+const FILE_CONCURRENCY = MAX_FILES_PER_GENERATION_WAVE;
 const MAX_PLANNED_FILES = 60;
 const MAX_SUMMARY_CHARS = 6000;
 // Template placeholder and stubbed-view text that must never reach a finished app.
@@ -69,8 +80,26 @@ const planSchema = z.object({
 const messageSchema = z.object({
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
 	stop_reason: z.string().nullable(),
-	usage: z.object({ input_tokens: z.number().optional(), output_tokens: z.number().optional() }).optional(),
+	usage: z
+		.object({
+			input_tokens: z.number().optional(),
+			output_tokens: z.number().optional(),
+			cache_creation_input_tokens: z.number().optional(),
+			cache_read_input_tokens: z.number().optional(),
+		})
+		.optional(),
 });
+
+function effectiveInputTokensForUsage(usage?: {
+	inputTokens?: number;
+	cacheCreationInputTokens?: number;
+	cacheReadInputTokens?: number;
+}): number {
+	const uncached = usage?.inputTokens ?? 0;
+	const created = usage?.cacheCreationInputTokens ?? 0;
+	const read = usage?.cacheReadInputTokens ?? 0;
+	return uncached + Math.round(created * 1.25) + Math.round(read * 0.1);
+}
 
 export function placeholderProblems(path: string, content: string): string[] {
 	const problems: string[] = [];
@@ -104,6 +133,8 @@ export type GenerationInput = {
 	protectedPaths?: string[];
 	// Frontend-only projects get rules without backend or sign-in; fullstack projects get the full set.
 	mode?: GenerationMode;
+	// Backend SQL engine: Cloudflare D1 (SQLite) for Normal Cloud, or Hyperdrive + PostgreSQL for Cloud Pro.
+	databaseDialect?: DatabaseDialect;
 	// Curated or planned design system tokens shared via ephemeral prompt cache across parallel wave files.
 	designDirection?: string;
 	// Screenshots or mockups the user attached to the request.
@@ -173,13 +204,15 @@ export async function callModel(
 		effort?: "low" | "medium" | "high";
 		system: string;
 		cachedContext?: string;
+		cachePolicy?: "auto" | "shared" | "none";
+		stream?: boolean;
 		user: string | unknown[];
 		maxTokens: number;
 		timeoutMs: number;
 		signal?: AbortSignal;
 		onRetry?: (info: RetryInfo) => void;
 		beforeCall?: () => void | Promise<void>;
-		onUsage?: (usage: { inputTokens: number; outputTokens: number }) => void | Promise<void>;
+		onUsage?: (usage: AiTokenUsage) => void | Promise<void>;
 		onRetryAttempt?: () => void | Promise<void>;
 		reserveCall?: AiCallReserveHook;
 		initialIsRetry?: boolean;
@@ -187,7 +220,25 @@ export async function callModel(
 		label: string;
 	},
 ) {
-	const estimatedInputTokens = estimateAiInputTokens(options.system, options.user);
+	const combinedSystemForEstimate = options.cachedContext ? `${options.system}\n${options.cachedContext}` : options.system;
+	const estimatedInputTokens = estimateAiInputTokens(combinedSystemForEstimate, options.user);
+	const useCache =
+		options.cachePolicy === "shared" ||
+		(options.cachePolicy !== "none" && Boolean(options.cachedContext));
+	const useStreaming = options.stream !== false;
+	const systemBlocks = options.cachedContext
+		? [
+				{ type: "text", text: options.system },
+				useCache
+					? { type: "text", text: options.cachedContext, cache_control: { type: "ephemeral" as const } }
+					: { type: "text", text: options.cachedContext },
+			]
+		: [
+				useCache
+					? { type: "text", text: options.system, cache_control: { type: "ephemeral" as const } }
+					: { type: "text", text: options.system },
+			];
+
 	for (let attempt = 1; ; attempt++) {
 		const isRetry = Boolean(options.initialIsRetry) || attempt > 1;
 		const settle = options.reserveCall
@@ -220,13 +271,8 @@ export async function callModel(
 						model: options.model ?? ANTHROPIC_MODEL,
 						max_tokens: options.maxTokens,
 						...(options.effort ? { output_config: { effort: options.effort } } : {}),
-						// Cache the shared rules (and optional immutable build brief) across parallel file requests.
-						system: options.cachedContext
-							? [
-									{ type: "text", text: options.system },
-									{ type: "text", text: options.cachedContext, cache_control: { type: "ephemeral" } },
-								]
-							: [{ type: "text", text: options.system, cache_control: { type: "ephemeral" } }],
+						...(useStreaming ? { stream: true } : {}),
+						system: systemBlocks,
 						messages: [{ role: "user", content: options.user }],
 					}),
 					signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
@@ -265,34 +311,95 @@ export async function callModel(
 					});
 					assertOk(response!);
 				} else {
-					const message = messageSchema.parse(await response!.json());
+					const contentType = response!.headers.get("content-type")?.toLowerCase() ?? "";
+					let text: string;
+					let stopReason: string | null | undefined;
+					let rawIn = 0;
+					let cacheCreationInputTokens = 0;
+					let cacheReadInputTokens = 0;
+					let ttftMs: number | null = null;
+					const streamedResponse = contentType.includes("text/event-stream");
+
+					if (streamedResponse) {
+						let completion: Awaited<ReturnType<typeof readAnthropicMessageStream>>;
+						try {
+							completion = await readAnthropicMessageStream(response!, {
+								onFirstToken: () => {
+									if (ttftMs === null) ttftMs = Date.now() - startedAt;
+								},
+							});
+						} catch (streamError) {
+							const partial = (streamError as { partialUsage?: AiTokenUsage } | null)?.partialUsage;
+							if (partial && (partial.inputTokens > 0 || partial.outputTokens > 0)) {
+								usageSource = "partial_stream";
+								reportedIn = effectiveInputTokensForUsage(partial);
+								reportedOut = partial.outputTokens;
+								if (!settle) {
+									await options.onUsage?.({
+										inputTokens: reportedIn,
+										outputTokens: reportedOut,
+										cacheCreationInputTokens: partial.cacheCreationInputTokens,
+										cacheReadInputTokens: partial.cacheReadInputTokens,
+									});
+								}
+							}
+							throw streamError;
+						}
+						text = completion.text;
+						stopReason = completion.finishReason;
+						rawIn = completion.usage.inputTokens;
+						reportedOut = completion.usage.outputTokens;
+						cacheCreationInputTokens = completion.usage.cacheCreationInputTokens ?? 0;
+						cacheReadInputTokens = completion.usage.cacheReadInputTokens ?? 0;
+					} else {
+						const message = messageSchema.parse(await response!.json());
+						text = message.content
+							.filter((block) => block.type === "text")
+							.map((block) => block.text ?? "")
+							.join("");
+						stopReason = message.stop_reason;
+						rawIn = message.usage?.input_tokens ?? 0;
+						reportedOut = message.usage?.output_tokens ?? 0;
+						cacheCreationInputTokens = message.usage?.cache_creation_input_tokens ?? 0;
+						cacheReadInputTokens = message.usage?.cache_read_input_tokens ?? 0;
+					}
+
 					usageSource = "provider";
-					reportedIn = message.usage?.input_tokens ?? 0;
-					reportedOut = message.usage?.output_tokens ?? 0;
+					reportedIn = effectiveInputTokensForUsage({
+						inputTokens: rawIn,
+						cacheCreationInputTokens,
+						cacheReadInputTokens,
+					});
 					logAiCall(options.label, {
 						attempt,
 						outcome: "completed",
 						status: response!.status,
-						stopReason: message.stop_reason ?? "unknown",
-						inputTokens: message.usage?.input_tokens,
-						outputTokens: message.usage?.output_tokens,
+						stopReason: stopReason ?? "unknown",
+						inputTokens: reportedIn,
+						uncachedInputTokens: rawIn,
+						cacheCreationTokens: cacheCreationInputTokens || undefined,
+						cacheReadTokens: cacheReadInputTokens || undefined,
+						outputTokens: reportedOut,
+						streamed: streamedResponse || undefined,
+						ttftMs: ttftMs ?? undefined,
 						durationMs: Date.now() - startedAt,
 					});
 					if (!settle) {
 						await options.onUsage?.({
 							inputTokens: reportedIn,
 							outputTokens: reportedOut,
+							cacheCreationInputTokens,
+							cacheReadInputTokens,
 						});
 					}
 					return {
-						text: message.content
-							.filter((block) => block.type === "text")
-							.map((block) => block.text ?? "")
-							.join(""),
-						truncated: message.stop_reason === "max_tokens",
+						text,
+						truncated: stopReason === "max_tokens",
 						usage: {
 							inputTokens: reportedIn,
 							outputTokens: reportedOut,
+							cacheCreationInputTokens,
+							cacheReadInputTokens,
 						},
 					};
 				}
@@ -429,31 +536,49 @@ export async function writeFile(
 		scopedPlan?: AppPlan;
 		includeImages?: boolean;
 		extraContext?: string;
+		editMode?: "auto" | "full" | "patch";
+		allowFullFallback?: boolean;
 	},
 ): Promise<string> {
 	const contextPlan = options?.scopedPlan ?? plan;
 	const includeImages = options?.includeImages ?? true;
+	const requestedEditMode = options?.editMode ?? "auto";
+	const usePatchMode =
+		current !== null &&
+		(requestedEditMode === "patch" ||
+			(requestedEditMode === "auto" &&
+				((Boolean(repairErrors) && current.length >= 450) ||
+					(file.action === "edit" && current.length >= 1_200 && file.path !== "src/auth/AuthGate.tsx"))));
+
+	// Keep system + cachedContext 100% invariant across file waves, edits, patches, and repairs for strict prompt cache hits.
 	const system = [
-		"You are Hambuilder's code generator. You write exactly one file of a web app. Other files are being written in parallel from the same plan, so use the interfaces exactly as planned.",
+		"You are Hambuilder's code generator. You write or patch exactly one file of a web app. Other files are built from the same plan, so use the interfaces exactly as planned.",
 		`Target template: ${input.templateName}.`,
-		"Write the complete final content of the target file, polished and production quality. Import only paths and names that the plan or the existing files define. Keep code idiomatic, DRY, and concise without redundant comments or bloated repeated markup.",
+		"Write clean, production quality code. Import only paths and names that the plan or the existing files define. Keep code idiomatic, DRY, and concise without redundant comments or bloated repeated markup.",
 		...QUALITY_BAR,
-		"Output only the raw file content: no markdown fences, no explanation, no JSON.",
-		...generationRules(input.mode ?? "fullstack", input.prompt),
+		"Follow the output format requested in the user message strictly: no markdown fences or extra prose.",
+		...generationRules(input.mode ?? "fullstack", input.prompt, input.databaseDialect ?? "d1"),
 	].join("\n");
-	const planLines = contextPlan.files
-		.filter((item) => item.action !== "delete")
-		.map((item) => {
-			const isTarget = item.path === file.path;
-			const iface = isTarget
-				? item.interface
-				: item.interface.length > 400
-					? `${item.interface.slice(0, 397)}...`
-					: item.interface;
-			const purpose = isTarget || !iface ? `: ${item.purpose}` : "";
-			return `- ${item.path}${purpose}${iface ? ` | interface: ${iface}` : ""}`;
-		})
-		.join("\n");
+
+	const isEntryFile = file.path === "src/Home.tsx" || file.path === "src/App.tsx";
+	const planLinesCap = isEntryFile ? 8_500 : 6_000;
+	let planChars = 0;
+	const planLineList: string[] = [];
+	for (const item of contextPlan.files) {
+		if (item.action === "delete") continue;
+		const isTarget = item.path === file.path;
+		const ifaceCap = isTarget ? 1_200 : 220;
+		const iface = item.interface.length > ifaceCap ? `${item.interface.slice(0, ifaceCap - 3)}...` : item.interface;
+		const purpose = isTarget || !iface ? `: ${item.purpose}` : "";
+		const entryLine = `- ${item.path}${purpose}${iface ? ` | interface: ${iface}` : ""}`;
+		if (!isTarget && planLineList.length > 0 && planChars + entryLine.length + 1 > planLinesCap) {
+			break;
+		}
+		planLineList.push(entryLine);
+		planChars += entryLine.length + 1;
+	}
+	const planLines = planLineList.join("\n");
+
 	const cachedContext = [
 		`User request:\n${input.prompt}`,
 		`App summary: ${plan.summary}`,
@@ -461,6 +586,8 @@ export async function writeFile(
 	]
 		.filter(Boolean)
 		.join("\n\n");
+
+	const trimmedRepairErrors = repairErrors ? trimDiagnosticMessages(repairErrors.split(/\r?\n/), 8, 1600).join("\n") : "";
 	const user = [
 		planLines ? `Relevant file interfaces:\n${planLines}` : "",
 		options?.extraContext ?? "",
@@ -469,34 +596,56 @@ export async function writeFile(
 			? `Current content of ${file.path} (edit it and keep unrelated parts unchanged):\n<current>\n${current}\n</current>`
 			: "This is a new file.",
 		file.path.endsWith(".sql")
-			? "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations). For seed INSERT migrations, use compact multi-row INSERT VALUES syntax and keep JSON/text payload excerpts brief (<= 140 chars per row, 2-5 sample log/webhook event rows) while seeding all requested core entities cleanly."
+			? input.databaseDialect === "hyperdrive-postgres"
+				? "Cloud Pro PostgreSQL migration rules: use valid PostgreSQL types (INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY or SERIAL PRIMARY KEY or TEXT PRIMARY KEY, TIMESTAMPTZ NOT NULL DEFAULT NOW(), BOOLEAN, JSONB, NUMERIC, TEXT); define at most ONE PRIMARY KEY per table; include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, pg_*); use ON CONFLICT DO NOTHING instead of INSERT OR IGNORE; use NOW() instead of datetime('now'). For seed INSERT migrations, use compact multi-row INSERT VALUES syntax cleanly."
+				: "SQLite/D1 migration rules: use valid SQLite types (TEXT, INTEGER, REAL, BLOB); define at most ONE PRIMARY KEY per table (INTEGER PRIMARY KEY AUTOINCREMENT, TEXT PRIMARY KEY NOT NULL, or one composite PRIMARY KEY (a, b)); include DEFAULT on ALTER TABLE ADD COLUMN NOT NULL; avoid unquoted SQL keywords (use orders/user_groups); never redefine reserved tables (users, sessions, files, app_meta, sqlite_*, _cf_*, d1_migrations). For seed INSERT migrations, use compact multi-row INSERT VALUES syntax and keep JSON/text payload excerpts brief (<= 140 chars per row, 2-5 sample log/webhook event rows) while seeding all requested core entities cleanly."
 			: "",
-		file.path === "src/Home.tsx" || file.path === "src/App.tsx"
-			? `Keep ${file.path} a clean, concise shell/tab orchestrator (< 240 lines): import dedicated view/panel modules rather than inlining multi-screen JSX blocks directly inside ${file.path}.`
+		file.path.startsWith("src/server/") && file.path !== "src/server/pg.ts" && file.path !== "src/server/auth.ts" && input.databaseDialect === "hyperdrive-postgres"
+			? 'Cloud Pro PostgreSQL server rule: import { pgQuery, pgOne, pgExec, pgTx } from "./pg" and use positional $1, $2 parameters cleanly (NEVER c.env.DB or ? placeholders).'
 			: "",
-		repairErrors
-			? `Your previous output has these problems. Fix them and return the complete corrected file:\n${repairErrors}`
+		file.path === "src/index.css"
+			? 'Tailwind v4 & GPU motion rules: start on line 1 with `@import "tailwindcss";`, NEVER include external `@import url(...)` inside this stylesheet (deployed Cloudflare CSS compilation rejects non-tailwindcss @imports; put Google Fonts links in index.html instead), define bespoke `@keyframes` (`pageEnter`, `staggerFadeUp`, `drawerSlideIn`, `shimmer`) and utility classes (`.page-enter`, `.stagger-item`, `.drawer-enter`, `.shimmer-skeleton`, plus hero orb/wave animations using transform: translate3d or background-size >= 200%), and include a `@media (prefers-reduced-motion: reduce)` rule.'
 			: "",
-		`Return only the complete content of ${file.path}.`,
+		isEntryFile
+			? `Keep ${file.path} a clean, concise shell/tab/router orchestrator (< 240 lines): import "./index.css" in src/App.tsx when src/index.css exists, mount EVERY planned view/page inside an animated key container (\`className="page-enter"\`) rather than inlining multi-screen JSX blocks directly inside ${file.path}, and call all backend endpoints exclusively via \`call()\` and \`asArray()\` from "./lib/api".`
+			: "",
+		trimmedRepairErrors
+			? `Your previous output has these problems. Fix them cleanly:\n${trimmedRepairErrors}`
+			: "",
+		usePatchMode
+			? `PATCH EDIT MODE — Return ONLY minimal search/replace diff block(s) for ${file.path} (never rewrite unchanged lines):\n<<<<<<< SEARCH\n<exact existing contiguous lines from current>\n=======\n<replacement lines>\n>>>>>>> REPLACE\nInclude enough unchanged surrounding lines in SEARCH so every block matches once. Preserve all unrelated logic, auth guards, and exports.`
+			: `Return only the complete raw content of ${file.path} (no markdown fences, no explanation, no JSON).`,
 	]
 		.filter(Boolean)
 		.join("\n\n");
+
 	// Keep .sql migrations out of isLeafAsset so multi-table seed migrations receive the full FILE_MAX_TOKENS ceiling.
 	const isLeafAsset =
 		/\.(css|json|md|html)$/i.test(file.path) ||
 		/(?:^|\/)(?:types?|constants?|schema|validators?)\.(?:ts|tsx)$/i.test(file.path);
-	// Keep repairs at "medium" effort so extended thinking does not consume FILE_MAX_TOKENS or cumulative output budgets.
-	const effort: "low" | "medium" | "high" = isLeafAsset && !repairErrors ? "low" : "medium";
-	const maxTokens = isLeafAsset && !repairErrors ? 16_000 : FILE_MAX_TOKENS;
+	// Targeted patches use low effort & tight output ceilings so repairs finish fast & cheaply.
+	const effort: "low" | "medium" | "high" = usePatchMode
+		? trimmedRepairErrors
+			? "low"
+			: "medium"
+		: isLeafAsset && !trimmedRepairErrors
+			? "low"
+			: "medium";
+	const maxTokens = usePatchMode
+		? Math.min(12_000, Math.max(4_096, Math.ceil(current.length * 0.45) + 1_500))
+		: isLeafAsset && !trimmedRepairErrors
+			? 16_000
+			: FILE_MAX_TOKENS;
 
 	let { text, truncated } = await callModel(apiKey, {
 		system,
 		cachedContext,
-		user: userContent(user, includeImages ? input.images : undefined),
+		cachePolicy: "shared",
+		user: userContent(user, includeImages && !usePatchMode ? input.images : undefined),
 		effort,
 		maxTokens,
 		timeoutMs: FILE_TIMEOUT_MS,
-		label: file.path,
+		label: usePatchMode ? `${file.path}:patch` : file.path,
 		signal,
 		beforeCall: input.beforeCall,
 		onUsage: input.onUsage,
@@ -511,6 +660,45 @@ export async function writeFile(
 				message: `AI service busy${info.status ? ` (HTTP ${info.status})` : ""}. Retrying ${file.path} (${info.attempt}/${info.maxAttempts - 1}).`,
 			}),
 	});
+	if (usePatchMode) {
+		const cleanedPatch = stripFence(text);
+		if (!truncated && hasSearchReplaceMarkers(cleanedPatch)) {
+			try {
+				return applySearchReplacePatches(current, cleanedPatch).content;
+			} catch (err) {
+				if (options?.allowFullFallback !== false && err instanceof PatchApplyError && !signal.aborted) {
+					console.info(
+						JSON.stringify({
+							event: "ai_patch_fallback",
+							path: file.path,
+							reason: err.message.slice(0, 140),
+						}),
+					);
+					return writeFile(apiKey, input, plan, file, current, signal, repairErrors, {
+						...options,
+						editMode: "full",
+						allowFullFallback: false,
+					});
+				}
+				throw new AiGenerationError(
+					`Failed to apply targeted patch to ${file.path}: ${err instanceof Error ? err.message : "patch error"}`,
+					"invalid_output",
+				);
+			}
+		}
+		if (truncated || hasSearchReplaceMarkers(cleanedPatch)) {
+			if (options?.allowFullFallback !== false && !signal.aborted) {
+				return writeFile(apiKey, input, plan, file, current, signal, repairErrors, {
+					...options,
+					editMode: "full",
+					allowFullFallback: false,
+				});
+			}
+			throw new AiGenerationError(`${file.path} patch exceeded output space.`, "truncated");
+		}
+		if (!cleanedPatch) throw new AiGenerationError(`The model returned an empty ${file.path}.`, "invalid_output");
+		return `${cleanedPatch.replace(/\s+$/, "")}\n`;
+	}
 	if (truncated && file.path.endsWith(".sql") && !repairErrors && !signal.aborted) {
 		input.onActivity?.({
 			kind: "retry",
@@ -523,6 +711,7 @@ export async function writeFile(
 		const retryRes = await callModel(apiKey, {
 			system,
 			cachedContext,
+			cachePolicy: "shared",
 			user: userContent(compactUser, includeImages ? input.images : undefined),
 			effort: "low",
 			maxTokens: FILE_MAX_TOKENS,
@@ -555,6 +744,7 @@ export async function generateFile(
 		scopedPlan?: AppPlan;
 		includeImages?: boolean;
 		extraContext?: string;
+		validateContent?: (content: string) => string[];
 	},
 ) {
 	let current: string | null = null;
@@ -566,15 +756,35 @@ export async function generateFile(
 	let content = await writeFile(apiKey, input, plan, file, current, signal, undefined, options);
 	const problemsIn = (text: string) => [
 		...findSyntaxErrors([{ path: file.path, content: text }]),
+		...findSqlMigrationProblems({ path: file.path, content: text }, { dialect: input.databaseDialect }),
+		...findMissingReactNamespaceProblems([{ path: file.path, content: text }]),
 		...placeholderProblems(file.path, text),
+		...(options?.validateContent ? options.validateContent(text) : []),
 	];
 	let errors = problemsIn(content);
 	if (errors.length > 0) {
 		input.onActivity?.({ kind: "repair", path: file.path });
-		content = await writeFile(apiKey, input, plan, file, current, signal, errors.join("\n"), options);
+		const hasSyntaxErr = findSyntaxErrors([{ path: file.path, content }]).length > 0;
+		const repairTargetBase = !hasSyntaxErr && content.length >= 450 ? content : current;
+		content = await writeFile(
+			apiKey,
+			input,
+			plan,
+			file,
+			repairTargetBase,
+			signal,
+			trimDiagnosticMessages(errors, 8, 1600).join("\n"),
+			options,
+		);
 		errors = problemsIn(content);
-		if (errors.length > 0) {
-			throw new AiGenerationError(`Generated code has problems. ${errors[0]}`, "validation_failed");
+		const hardErrors = [
+			...findSyntaxErrors([{ path: file.path, content }]),
+			...findSqlMigrationProblems({ path: file.path, content }, { dialect: input.databaseDialect }),
+			...findMissingReactNamespaceProblems([{ path: file.path, content }]),
+			...placeholderProblems(file.path, content),
+		];
+		if (hardErrors.length > 0) {
+			throw new AiGenerationError(`Generated code has problems. ${hardErrors[0]}`, "validation_failed");
 		}
 	}
 	input.onActivity?.({ kind: "done", path: file.path });
@@ -669,7 +879,8 @@ export async function repairImportProblems(
 					const pkgGuidance = hasUnlistedPkg
 						? "\nDependency auto-sync already ran and could not pin missing package(s) (common with @radix-ui/* React 19 peer conflicts or server-only SDKs). Remove those unpinned package imports and replace them cleanly with pure React + Tailwind CSS (createPortal/state) or already-declared packages in package.json."
 						: "";
-					const content = await writeFile(apiKey, input, plan, planned, file.content, signal, `${found.join("\n")}${pkgGuidance}`);
+					const trimmedFound = trimDiagnosticMessages(found, 8, 1600);
+					const content = await writeFile(apiKey, input, plan, planned, file.content, signal, `${trimmedFound.join("\n")}${pkgGuidance}`);
 					repairedContents.set(file.path, content);
 				}
 			},
@@ -981,15 +1192,21 @@ export async function generateAppChangesInParallel(apiKey: string, input: Genera
 	const cancel = () => controller.abort();
 	input.signal?.addEventListener("abort", cancel, { once: true });
 	try {
-		let next = 0;
 		const slots: ({ path: string; content: string } | undefined)[] = Array.from({ length: writes.length });
-		const workers = Array.from({ length: Math.min(FILE_CONCURRENCY, writes.length) }, async () => {
-			while (next < writes.length) {
-				const index = next++;
-				slots[index] = await generateFile(apiKey, input, plan, writes[index], controller.signal);
-			}
-		});
-		await Promise.all(workers);
+		if (writes.length > 0) {
+			// Warm the shared system+prompt cache on the first file before fanning out parallel workers.
+			slots[0] = await generateFile(apiKey, input, plan, writes[0], controller.signal);
+		}
+		if (writes.length > 1) {
+			let next = 1;
+			const workers = Array.from({ length: Math.min(FILE_CONCURRENCY, writes.length - 1) }, async () => {
+				while (next < writes.length) {
+					const index = next++;
+					slots[index] = await generateFile(apiKey, input, plan, writes[index], controller.signal);
+				}
+			});
+			await Promise.all(workers);
+		}
 		const generatedFiles = slots.filter((file): file is { path: string; content: string } => file !== undefined);
 		const dependencyChecked = await syncGeneratedDependencies(input, generatedFiles);
 		const importChecked = await repairImportProblems(apiKey, input, plan, dependencyChecked, deletePaths, controller.signal);

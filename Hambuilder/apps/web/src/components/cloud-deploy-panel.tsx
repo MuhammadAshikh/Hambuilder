@@ -137,6 +137,7 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 						<span>
 							<span className="font-medium text-zinc-200">Preview</span>{" "}
 							<span className="text-zinc-500">
+								· {environments?.preview.databaseEngine === "pglite" ? "PGlite PostgreSQL" : "SQLite"}{" "}
 								· {environments?.preview.storage === "memory" ? "this tab only (no browser storage)" : "stored in this browser"}
 							</span>
 						</span>
@@ -146,7 +147,8 @@ export function CloudDeployPanel({ projectId }: { projectId: string }) {
 						<span>
 							<span className="font-medium text-zinc-200">Production</span>{" "}
 							<span className="text-zinc-500">
-								· Cloud database{environments?.production.databaseName ? ` · ${environments.production.databaseName}` : ""}
+								· {environments?.cloudTier === "pro" ? "PostgreSQL · Cloudflare Hyperdrive" : "Cloud database (D1)"}
+								{environments?.production.databaseName ? ` · ${environments.production.databaseName}` : ""}
 							</span>
 						</span>
 						{environments?.production.provisioned ? (

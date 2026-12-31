@@ -16,6 +16,7 @@ export const PINNED_VERSIONS = {
 	reactRouterDom: "7.5.0",
 	lucideReact: "0.577.0",
 	hono: "4.12.9",
+	postgres: "4.4.0",
 	drizzleOrm: "1.0.0-beta.19",
 	zod: "4.3.6",
 	vite: "8.4.0",
@@ -34,6 +35,27 @@ export const FULLSTACK_PROTECTED_PATHS = [
 	"migrations/0001_init.sql",
 	"migrations/0002_auth_storage.sql",
 ];
+
+// Cloud Pro (PostgreSQL + Cloudflare Hyperdrive) protected template contract.
+export const FULLSTACK_POSTGRES_PROTECTED_PATHS = [
+	"wrangler.jsonc",
+	"src/worker.ts",
+	"src/server/pg.ts",
+	"src/server/auth.ts",
+	"migrations/0001_init.sql",
+	"migrations/0002_auth_storage.sql",
+];
+
+export function isFullstackTemplateId(templateId: StarterTemplateId): boolean {
+	return templateId === "fullstack-cloudflare" || templateId === "fullstack-postgres";
+}
+
+export function protectedPathsForTemplate(templateId: StarterTemplateId, authEnabled = true): string[] {
+	if (!authEnabled) return [];
+	if (templateId === "fullstack-postgres") return FULLSTACK_POSTGRES_PROTECTED_PATHS;
+	if (templateId === "fullstack-cloudflare") return FULLSTACK_PROTECTED_PATHS;
+	return [];
+}
 
 // Client sign-in files the builder may edit. Each build must keep every marker below, or the template version is restored.
 export const FULLSTACK_AUTH_CONTRACTS: Record<string, string[]> = {
@@ -895,6 +917,519 @@ export default App;`,
 			"Full-stack TypeScript app with a polished React UI, Hono Worker API, D1 data, email/password sessions, and R2 file storage.",
 		files: FULLSTACK_FILES,
 	},
+	"fullstack-postgres": {
+		id: "fullstack-postgres",
+		version: "1.0.0",
+		name: "Cloud Pro (React + Hono + PostgreSQL + Hyperdrive + Auth + R2)",
+		description:
+			"Full-stack PostgreSQL app backed by Cloudflare Hyperdrive in production and PGlite in browser preview.",
+		files: [
+			{
+				path: "package.json",
+				content: JSON.stringify(
+					{
+						name: "generated-cloud-pro-app",
+						private: true,
+						version: "0.1.0",
+						type: "module",
+						scripts: {
+							dev: "wrangler dev",
+							build: "tsc --noEmit && vite build",
+							deploy: "wrangler deploy",
+						},
+						dependencies: {
+							hono: PINNED_VERSIONS.hono,
+							"lucide-react": PINNED_VERSIONS.lucideReact,
+							postgres: PINNED_VERSIONS.postgres,
+							react: PINNED_VERSIONS.react,
+							"react-dom": PINNED_VERSIONS.reactDom,
+							"react-router-dom": PINNED_VERSIONS.reactRouterDom,
+							zod: PINNED_VERSIONS.zod,
+						},
+						devDependencies: {
+							"@tailwindcss/vite": PINNED_VERSIONS.tailwindcss,
+							tailwindcss: PINNED_VERSIONS.tailwindcss,
+							typescript: PINNED_VERSIONS.typescript,
+							vite: PINNED_VERSIONS.vite,
+							wrangler: PINNED_VERSIONS.wrangler,
+						},
+					},
+					null,
+					2,
+				),
+			},
+			{
+				path: "wrangler.jsonc",
+				content: JSON.stringify(
+					{
+						name: "generated-app",
+						main: "src/worker.ts",
+						compatibility_date: "2026-12-02",
+						compatibility_flags: ["nodejs_compat"],
+						assets: { directory: "dist", run_worker_first: ["/api/*"] },
+						hyperdrive: [{ binding: "HYPERDRIVE", id: "00000000000000000000000000000000" }],
+						r2_buckets: [{ binding: "STORAGE", bucket_name: "generated-app-files" }],
+					},
+					null,
+					2,
+				),
+			},
+			{
+				path: "src/server/pg.ts",
+				content: String.raw`import postgres from "postgres";
+
+export type PreviewPgBridge = {
+  query: <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
+  exec: (sql: string, params?: unknown[]) => Promise<{ count: number }>;
+  tx: <T>(fn: (q: {
+    query: <R = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<R[]>;
+    one: <R = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<R | null>;
+    exec: (sql: string, params?: unknown[]) => Promise<{ count: number }>;
+  }) => Promise<T>) => Promise<T>;
+};
+
+export type Env = {
+  HYPERDRIVE: { connectionString: string };
+  STORAGE: R2Bucket;
+  __HB_PG?: PreviewPgBridge;
+};
+
+type SqlParam = string | number | boolean | Date | null | undefined;
+
+function normalizeParams(params: unknown[]): SqlParam[] {
+  return params.map((value) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+    if (value instanceof Date) return value;
+    return JSON.stringify(value);
+  });
+}
+
+// Per-request Hyperdrive client avoids cross-request I/O errors in Cloudflare Workers while Hyperdrive handles pooling.
+async function withHyperdrive<T>(
+  env: Env,
+  fn: (sql: ReturnType<typeof postgres>) => Promise<T>,
+): Promise<T> {
+  const conn = env.HYPERDRIVE?.connectionString;
+  if (!conn) throw new Error("HYPERDRIVE binding is not configured.");
+  const sql = postgres(conn, { max: 1, fetch_types: false, prepare: false });
+  try {
+    return await fn(sql);
+  } finally {
+    await sql.end({ timeout: 2 }).catch(() => undefined);
+  }
+}
+
+export async function pgQuery<T = Record<string, unknown>>(
+  env: Env,
+  sqlText: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  if (env.__HB_PG) return env.__HB_PG.query<T>(sqlText, params);
+  return withHyperdrive(env, async (sql) => {
+    const rows = await sql.unsafe(sqlText, normalizeParams(params) as never[]);
+    return Array.from(rows) as unknown as T[];
+  });
+}
+
+export async function pgOne<T = Record<string, unknown>>(
+  env: Env,
+  sqlText: string,
+  params: unknown[] = [],
+): Promise<T | null> {
+  const rows = await pgQuery<T>(env, sqlText, params);
+  return rows[0] ?? null;
+}
+
+export async function pgExec(
+  env: Env,
+  sqlText: string,
+  params: unknown[] = [],
+): Promise<{ count: number }> {
+  if (env.__HB_PG) return env.__HB_PG.exec(sqlText, params);
+  return withHyperdrive(env, async (sql) => {
+    const res = await sql.unsafe(sqlText, normalizeParams(params) as never[]);
+    return { count: Number((res as { count?: number }).count ?? res.length ?? 0) };
+  });
+}
+
+export async function pgTx<T>(
+  env: Env,
+  fn: (tx: {
+    query: <R = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<R[]>;
+    one: <R = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<R | null>;
+    exec: (sql: string, params?: unknown[]) => Promise<{ count: number }>;
+  }) => Promise<T>,
+): Promise<T> {
+  if (env.__HB_PG) return env.__HB_PG.tx(fn);
+  return withHyperdrive(env, async (sql) =>
+    sql.begin(async (txSql) => {
+      const txRunner = {
+        query: async <R = Record<string, unknown>>(sqlText: string, params: unknown[] = []): Promise<R[]> => {
+          const rows = await (txSql as unknown as typeof sql).unsafe(sqlText, normalizeParams(params) as never[]);
+          return Array.from(rows) as unknown as R[];
+        },
+        one: async <R = Record<string, unknown>>(sqlText: string, params: unknown[] = []): Promise<R | null> => {
+          const rows = await (txSql as unknown as typeof sql).unsafe(sqlText, normalizeParams(params) as never[]);
+          return (Array.from(rows)[0] as unknown as R | undefined) ?? null;
+        },
+        exec: async (sqlText: string, params: unknown[] = []): Promise<{ count: number }> => {
+          const res = await (txSql as unknown as typeof sql).unsafe(sqlText, normalizeParams(params) as never[]);
+          return { count: Number((res as { count?: number }).count ?? res.length ?? 0) };
+        },
+      };
+      return fn(txRunner as never);
+    }) as Promise<T>,
+  );
+}
+`,
+			},
+			{
+				path: "src/server/auth.ts",
+				content: String.raw`import type { Context, Hono, Next } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { type Env, pgExec, pgOne } from "./pg";
+
+// Protected: PostgreSQL-backed email and password authentication with PBKDF2 hashes and HttpOnly cookies.
+export type AuthUser = { id: string; email: string; name: string };
+export type AppEnv = { Bindings: Env; Variables: { user: AuthUser } };
+type AppContext = Context<AppEnv>;
+
+const SESSION_COOKIE = "session";
+const SESSION_DAYS = 14;
+const PBKDF2_ITERATIONS = 100000;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const encoder = new TextEncoder();
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
+}
+
+async function derivePasswordHash(password: string, salt: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: salt as BufferSource, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return toHex(new Uint8Array(bits));
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return toHex(salt) + ":" + (await derivePasswordHash(password, salt));
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [saltHex, expected] = stored.split(":");
+  if (!saltHex || !expected) return false;
+  const actual = await derivePasswordHash(password, fromHex(saltHex));
+  let diff = actual.length ^ expected.length;
+  for (let i = 0; i < actual.length && i < expected.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+async function readBody(c: AppContext): Promise<Record<string, unknown>> {
+  const parsed: unknown = await c.req.json().catch(() => null);
+  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+}
+
+function textField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export async function currentUser(c: AppContext): Promise<AuthUser | null> {
+  const token = getCookie(c, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await pgOne<AuthUser>(
+    c.env,
+    "SELECT users.id, users.email, users.name FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = $1 AND sessions.expires_at > NOW()",
+    [await sha256Hex(token)],
+  );
+  return row ?? null;
+}
+
+export async function requireUser(c: AppContext, next: Next) {
+  const user = await currentUser(c);
+  if (!user) return c.json({ error: "Sign in required" }, 401);
+  c.set("user", user);
+  await next();
+}
+
+async function startSession(c: AppContext, userId: string) {
+  const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await pgExec(
+    c.env,
+    "INSERT INTO sessions (id, user_id, expires_at) VALUES ($1, $2, $3::timestamptz)",
+    [await sha256Hex(token), userId, expiresAt],
+  );
+  setCookie(c, SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: SESSION_DAYS * 24 * 60 * 60,
+  });
+}
+
+export function registerAuthRoutes(app: Hono<AppEnv>) {
+  app.post("/api/auth/signup", async (c) => {
+    const body = await readBody(c);
+    const email = textField(body.email).trim().toLowerCase();
+    const password = textField(body.password);
+    const name = textField(body.name).trim().slice(0, 80);
+    if (!EMAIL_PATTERN.test(email)) return c.json({ error: "Enter a valid email address" }, 400);
+    if (password.length < 8) return c.json({ error: "Password must be at least 8 characters" }, 400);
+    if (password.length > 200) return c.json({ error: "Password must be 200 characters or fewer" }, 400);
+    const existing = await pgOne<{ id: string }>(c.env, "SELECT id FROM users WHERE email = $1", [email]);
+    if (existing) return c.json({ error: "An account with this email already exists" }, 409);
+    const id = crypto.randomUUID();
+    const displayName = name || email.split("@")[0];
+    await pgExec(
+      c.env,
+      "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, $3, $4)",
+      [id, email, displayName, await hashPassword(password)],
+    );
+    await startSession(c, id);
+    return c.json({ user: { id, email, name: displayName } }, 201);
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    const body = await readBody(c);
+    const email = textField(body.email).trim().toLowerCase();
+    const row = await pgOne<AuthUser & { password_hash: string }>(
+      c.env,
+      "SELECT id, email, name, password_hash FROM users WHERE email = $1",
+      [email],
+    );
+    if (!row || !(await verifyPassword(textField(body.password), row.password_hash))) {
+      return c.json({ error: "Email or password is incorrect" }, 401);
+    }
+    await startSession(c, row.id);
+    return c.json({ user: { id: row.id, email: row.email, name: row.name } });
+  });
+
+  app.post("/api/auth/logout", async (c) => {
+    const token = getCookie(c, SESSION_COOKIE);
+    if (token) await pgExec(c.env, "DELETE FROM sessions WHERE id = $1", [await sha256Hex(token)]);
+    deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/auth/me", async (c) => c.json({ user: await currentUser(c) }));
+}
+`,
+			},
+			{
+				path: "src/worker.ts",
+				content: String.raw`import { Hono } from "hono";
+import { type AppEnv, registerAuthRoutes, requireUser } from "./server/auth";
+import { pgExec, pgOne, pgQuery } from "./server/pg";
+import { registerAppRoutes } from "./server/routes";
+
+// Protected entry point: health, file storage, sign-in routes, then the app's own PostgreSQL routes.
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_FILE_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "text/plain",
+  "text/csv",
+  "application/json",
+];
+
+const app = new Hono<AppEnv>();
+
+app.use("*", async (c, next) => {
+  await next();
+  c.header("x-content-type-options", "nosniff");
+  c.header("referrer-policy", "strict-origin-when-cross-origin");
+});
+
+app.get("/api/health", async (c) => {
+  await pgOne(c.env, "SELECT 1 AS ok");
+  return c.json({ status: "ok" });
+});
+
+registerAuthRoutes(app);
+
+app.get("/api/files", requireUser, async (c) => {
+  const user = c.get("user");
+  const results = await pgQuery(
+    c.env,
+    "SELECT id, name, mime_type, size, created_at FROM files WHERE owner_id = $1 ORDER BY created_at DESC",
+    [user.id],
+  );
+  return c.json(results);
+});
+
+app.post("/api/files", requireUser, async (c) => {
+  const user = c.get("user");
+  const form = await c.req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) return c.json({ error: "Attach a file in the file field" }, 400);
+  if (file.size === 0) return c.json({ error: "The file is empty" }, 400);
+  if (file.size > MAX_FILE_BYTES) return c.json({ error: "Files must be 5 MB or smaller" }, 413);
+  if (!ALLOWED_FILE_TYPES.includes(file.type)) return c.json({ error: "This file type is not allowed" }, 415);
+  const id = crypto.randomUUID();
+  const storageKey = "users/" + user.id + "/" + id;
+  const name = file.name.replace(/[^A-Za-z0-9._ -]/g, "_").slice(0, 200) || "file";
+  await c.env.STORAGE.put(storageKey, file.stream(), { httpMetadata: { contentType: file.type } });
+  await pgExec(
+    c.env,
+    "INSERT INTO files (id, owner_id, name, mime_type, size, storage_key) VALUES ($1, $2, $3, $4, $5, $6)",
+    [id, user.id, name, file.type, file.size, storageKey],
+  );
+  return c.json({ id, name, mime_type: file.type, size: file.size }, 201);
+});
+
+app.get("/api/files/:id", requireUser, async (c) => {
+  const user = c.get("user");
+  const row = await pgOne<{ name: string; mime_type: string; storage_key: string }>(
+    c.env,
+    "SELECT name, mime_type, storage_key FROM files WHERE id = $1 AND owner_id = $2",
+    [c.req.param("id"), user.id],
+  );
+  if (!row) return c.json({ error: "Not found" }, 404);
+  const object = await c.env.STORAGE.get(row.storage_key);
+  if (!object) return c.json({ error: "Not found" }, 404);
+  return new Response(object.body, {
+    headers: {
+      "content-type": row.mime_type,
+      "content-disposition": 'attachment; filename="' + row.name + '"',
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+});
+
+app.delete("/api/files/:id", requireUser, async (c) => {
+  const user = c.get("user");
+  const row = await pgOne<{ storage_key: string }>(
+    c.env,
+    "SELECT storage_key FROM files WHERE id = $1 AND owner_id = $2",
+    [c.req.param("id"), user.id],
+  );
+  if (!row) return c.json({ error: "Not found" }, 404);
+  await c.env.STORAGE.delete(row.storage_key);
+  await pgExec(c.env, "DELETE FROM files WHERE id = $1", [c.req.param("id")]);
+  return c.json({ ok: true });
+});
+
+registerAppRoutes(app);
+
+export default app;
+`,
+			},
+			{
+				path: "src/server/routes.ts",
+				content: String.raw`import type { Hono } from "hono";
+import { type AppEnv, requireUser } from "./auth";
+import { pgExec, pgOne, pgQuery } from "./pg";
+
+// Model-owned: this app's own PostgreSQL API routes using pgQuery/pgOne/pgExec/pgTx with $1, $2 parameters.
+// Never expose users, sessions, files or app_meta tables through these routes.
+export function registerAppRoutes(app: Hono<AppEnv>) {
+  app.get("/api/items", async (c) => {
+    const results = await pgQuery(c.env, "SELECT * FROM items ORDER BY id DESC");
+    return c.json(results);
+  });
+
+  app.get("/api/items/:id", async (c) => {
+    const item = await pgOne(c.env, "SELECT * FROM items WHERE id = $1", [Number(c.req.param("id"))]);
+    return item ? c.json(item) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.post("/api/items", requireUser, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; description?: string };
+    if (!body.name?.trim()) return c.json({ error: "name is required" }, 400);
+    const row = await pgOne(
+      c.env,
+      "INSERT INTO items (name, description) VALUES ($1, $2) RETURNING *",
+      [body.name.trim(), body.description ?? ""],
+    );
+    return c.json(row, 201);
+  });
+
+  app.patch("/api/items/:id", requireUser, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; description?: string };
+    const row = await pgOne(
+      c.env,
+      "UPDATE items SET name = COALESCE($1, name), description = COALESCE($2, description) WHERE id = $3 RETURNING *",
+      [body.name ?? null, body.description ?? null, Number(c.req.param("id"))],
+    );
+    return row ? c.json(row) : c.json({ error: "Not found" }, 404);
+  });
+
+  app.delete("/api/items/:id", requireUser, async (c) => {
+    await pgExec(c.env, "DELETE FROM items WHERE id = $1", [Number(c.req.param("id"))]);
+    return c.json({ ok: true });
+  });
+}
+`,
+			},
+			FULLSTACK_FILES.find((f) => f.path === "src/lib/api.ts")!,
+			FULLSTACK_FILES.find((f) => f.path === "src/auth/AuthGate.tsx")!,
+			FULLSTACK_FILES.find((f) => f.path === "src/App.tsx")!,
+			FULLSTACK_FILES.find((f) => f.path === "src/Home.tsx")!,
+			{
+				path: "migrations/0001_init.sql",
+				content: `CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+INSERT INTO app_meta (key, value) VALUES ('schema', '0001') ON CONFLICT (key) DO NOTHING;
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO items (name, description)
+  SELECT 'Starter item', 'Replace with your own data.' WHERE NOT EXISTS (SELECT 1 FROM items);`,
+			},
+			{
+				path: "migrations/0002_auth_storage.sql",
+				content: `CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
+CREATE TABLE IF NOT EXISTS files (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  storage_key TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS files_owner_id_idx ON files (owner_id);
+UPDATE app_meta SET value = '0002' WHERE key = 'schema';`,
+			},
+		],
+	},
 	"hono-api": {
 		id: "hono-api",
 		version: "1.0.0",
@@ -943,6 +1478,8 @@ export function templateShellPaths(templateId: StarterTemplateId): string[] {
 	switch (templateId) {
 		case "fullstack-cloudflare":
 			return ["src/worker.ts", "src/auth/AuthGate.tsx", "src/lib/api.ts"];
+		case "fullstack-postgres":
+			return ["src/worker.ts", "src/server/pg.ts", "src/auth/AuthGate.tsx", "src/lib/api.ts"];
 		case "hono-api":
 			return ["src/index.ts"];
 		case "react-vite-tailwind":
@@ -967,9 +1504,11 @@ export function hasFrontendOnlyOptOut(prompt: string): boolean {
 export function selectStackForPrompt(
 	prompt: string,
 	requestedTemplate: StarterTemplateId | "auto" = "auto",
+	cloudTier: "normal" | "pro" = "normal",
 ): StackSelection {
 	const lower = prompt.toLowerCase();
 	const frontendOnly = hasFrontendOnlyOptOut(prompt);
+	const isProTier = cloudTier === "pro" || requestedTemplate === "fullstack-postgres";
 	const needsAuth =
 		!frontendOnly && /\b(auth|login|sign ?in|sign ?up|account|user|session|role|rbac)\b/.test(lower);
 	const optsOutOfAuth =
@@ -980,10 +1519,11 @@ export function selectStackForPrompt(
 	const needsDb =
 		!frontendOnly &&
 		(needsAuth ||
+			isProTier ||
 			/\b(database|d1|sql|postgres|store|persist|crud|tracker|todo|booking|inventory|crm|messag(?:e|es|ing)|chat|inbox|conversations?|social|forum|blog|comments?|shop|cart|orders?|products?|customers?|members?|tickets?|invoices?|expenses?|journal|recipes?|notes?|tasks?|contacts?|users?)\b/.test(
 				lower,
 			));
-	const needsPostgres = !frontendOnly && /\b(postgres|postgresql|hyperdrive)\b/.test(lower);
+	const needsPostgres = !frontendOnly && (isProTier || /\b(postgres|postgresql|hyperdrive)\b/.test(lower));
 	const needsStorage =
 		!frontendOnly && /\b(upload|file|image|avatar|pdf|bucket|r2|attachment)\b/.test(lower);
 	const apiOnly =
@@ -1009,6 +1549,8 @@ export function selectStackForPrompt(
 		templateId = "react-vite-tailwind";
 	} else if (apiOnly) {
 		templateId = "hono-api";
+	} else if (isProTier) {
+		templateId = "fullstack-postgres";
 	} else if (needsAuth || needsDb || needsStorage) {
 		templateId = "fullstack-cloudflare";
 	} else {
@@ -1020,7 +1562,7 @@ export function selectStackForPrompt(
 		frontend: templateId !== "hono-api",
 		backend: templateId !== "react-vite-tailwind",
 		database: frontendOnly ? "none" : needsPostgres ? "hyperdrive-postgres" : needsDb ? "d1" : "none",
-		auth: templateId === "fullstack-cloudflare" ? !optsOutOfAuth : needsAuth,
+		auth: isFullstackTemplateId(templateId) ? !optsOutOfAuth : needsAuth,
 		storage: !frontendOnly && needsStorage ? "r2" : "none",
 		optionalServices,
 	};

@@ -45,7 +45,7 @@ import {
 export type ProjectRole = "owner" | "editor" | "viewer";
 export type ProjectAccess = {
 	role: ProjectRole;
-	project: { id: string; organizationId: string };
+	project: { id: string; organizationId: string; cloudTier?: "normal" | "pro" };
 };
 
 export type RouteContext = Context<{
@@ -190,6 +190,7 @@ export async function handleGenerateProject(
 			prompt: body.prompt,
 			approvedPlan: body.plan,
 			requestedTemplate: body.templateId,
+			cloudTier: body.cloudTier ?? access.project.cloudTier ?? "normal",
 			images: body.images,
 			imagePreviews: body.imagePreviews,
 			phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,
@@ -330,6 +331,7 @@ export async function handleGenerateProjectStream(
 				prompt: body.prompt,
 				approvedPlan: body.plan,
 				requestedTemplate: body.templateId,
+				cloudTier: body.cloudTier ?? access.project.cloudTier ?? "normal",
 				images: body.images,
 				imagePreviews: body.imagePreviews,
 				phasedGenerationEnabled: context.env.PHASED_GENERATION_ENABLED,

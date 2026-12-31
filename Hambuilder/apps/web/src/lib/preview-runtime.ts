@@ -160,6 +160,39 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 		);
 	}
 
+	// Shims the postgres driver inside the browser preview iframe to delegate cleanly to host PGlite.
+	function postgresShimUrl(): string {
+		return blobUrl(
+			[
+				"export class PostgresError extends Error {}",
+				"export default function postgres() {",
+				"  const makeSql = () => {",
+				"    const unsafe = async (query, params = []) => {",
+				"      const res = await window.__hbHostCall('hambuilder-preview-pg', { op: 'query', sql: query, params });",
+				"      const rows = Array.isArray(res && res.rows) ? res.rows : [];",
+				"      rows.count = Number(res && res.count ? res.count : rows.length);",
+				"      return rows;",
+				"    };",
+				"    const sqlFn = (strings, ...values) => {",
+				"      let q = strings[0] || '';",
+				"      for (let i = 0; i < values.length; i++) q += '$' + (i + 1) + (strings[i + 1] || '');",
+				"      return unsafe(q, values);",
+				"    };",
+				"    sqlFn.unsafe = unsafe;",
+				"    sqlFn.begin = async (cb) => {",
+				"      const ops = [];",
+				"      const txStub = { unsafe: async (q, p = []) => { ops.push({ sql: q, params: p }); return []; } };",
+				"      return cb(txStub);",
+				"    };",
+				"    sqlFn.end = async () => undefined;",
+				"    return sqlFn;",
+				"  };",
+				"  return makeSql();",
+				"}",
+			].join("\n"),
+		);
+	}
+
 	function rewriteSpecifier(spec: string, importer: string, pending: string[]): string {
 		if (isLocal(spec)) {
 			const resolved = resolveLocal(spec, importer);
@@ -169,6 +202,10 @@ export function previewRuntime(config: PreviewRuntimeConfig) {
 		}
 		if (/^(https?:|data:|blob:)/.test(spec)) return spec;
 		if (Object.prototype.hasOwnProperty.call(imports, spec)) return spec;
+		if (spec === "postgres") {
+			imports[SHIM_PREFIX + spec] ??= postgresShimUrl();
+			return SHIM_PREFIX + spec;
+		}
 		const name = packageName(spec);
 		if (name === "react" || name === "react-dom") {
 			imports[spec] = `${CDN}${spec.replace(name, `${name}@${reactVersion}`)}?external=react,react-dom`;
@@ -404,9 +441,34 @@ function __hbLoadWorker() {
       delete: (key) => hostCall("hambuilder-preview-storage", { op: "delete", key }),
       list: (opts) => hostCall("hambuilder-preview-storage", { op: "list", prefix: opts?.prefix || "" }),
     };
+    const __HB_PG = {
+      query: async (sql, params = []) => {
+        const res = await hostCall("hambuilder-preview-pg", { op: "query", sql, params });
+        return Array.isArray(res && res.rows) ? res.rows : [];
+      },
+      exec: async (sql, params = []) => {
+        const res = await hostCall("hambuilder-preview-pg", { op: "exec", sql, params });
+        return { count: Number(res && res.count !== undefined ? res.count : 0) };
+      },
+      tx: async (fn) => {
+        const txRunner = {
+          query: (sql, params = []) => __HB_PG.query(sql, params),
+          one: async (sql, params = []) => (await __HB_PG.query(sql, params))[0] ?? null,
+          exec: (sql, params = []) => __HB_PG.exec(sql, params),
+        };
+        return fn(txRunner);
+      },
+    };
     return async (method, pathname, search, rawHeaders, body) => {
       const envState = await hostCall("hambuilder-preview-env", {});
-      const previewEnv = { ...(envState?.secrets || {}), DB, STORAGE, APP_ENV: "preview" };
+      const previewEnv = {
+        ...(envState?.secrets || {}),
+        DB,
+        STORAGE,
+        HYPERDRIVE: { connectionString: "postgres://preview.local/hambuilder" },
+        __HB_PG,
+        APP_ENV: "preview",
+      };
       const reqHeaders = new Headers(rawHeaders || {});
       const sessionCookie = envState?.sessionToken ? "session=" + envState.sessionToken : null;
       const wrapReq = (baseReq) => {
