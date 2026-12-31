@@ -55,7 +55,7 @@ import {
 } from "@hambuilder/shared-types";
 import { InvalidProjectPathError } from "@hambuilder/virtual-fs";
 import { AuthConfigurationError, createAuth } from "./auth";
-import { aiBatchJob, auditLog, member, project, projectMember, usageRecord } from "./db/schema";
+import { aiBatchJob, auditLog, generationRun, member, project, projectMember, projectVersion, usageRecord } from "./db/schema";
 import {
 	AiGenerationError,
 	answerDatabaseQuestion,
@@ -774,7 +774,7 @@ app.patch(
 		const projectId = context.req.param("projectId");
 		const db = drizzle(context.env.DB);
 		const access = await db
-			.select({ role: projectMember.role })
+			.select({ role: projectMember.role, currentCloudTier: project.cloudTier })
 			.from(projectMember)
 			.innerJoin(project, eq(projectMember.projectId, project.id))
 			.innerJoin(
@@ -816,6 +816,18 @@ app.patch(
 			values.description = body.description;
 		}
 		if (body.cloudTier !== undefined) {
+			if (body.cloudTier !== (access.currentCloudTier ?? "normal")) {
+				const [existingRun, existingVersion] = await Promise.all([
+					db.select({ id: generationRun.id }).from(generationRun).where(eq(generationRun.projectId, projectId)).limit(1).get(),
+					db.select({ id: projectVersion.id }).from(projectVersion).where(eq(projectVersion.projectId, projectId)).limit(1).get(),
+				]);
+				if (existingRun || existingVersion) {
+					return context.json(
+						apiErrorResponseSchema.parse({ error: "Cloud tier cannot be changed after a build has started." }),
+						409,
+					);
+				}
+			}
 			values.cloudTier = body.cloudTier;
 		}
 
@@ -929,7 +941,7 @@ app.delete(
 		const memberUserId = context.req.param("memberUserId");
 		const db = drizzle(context.env.DB);
 		const access = await db
-			.select({ role: projectMember.role })
+			.select({ role: projectMember.role, currentCloudTier: project.cloudTier })
 			.from(projectMember)
 			.innerJoin(project, eq(projectMember.projectId, project.id))
 			.innerJoin(
@@ -1010,7 +1022,7 @@ app.delete(
 		const projectId = context.req.param("projectId");
 		const db = drizzle(context.env.DB);
 		const access = await db
-			.select({ role: projectMember.role })
+			.select({ role: projectMember.role, currentCloudTier: project.cloudTier })
 			.from(projectMember)
 			.innerJoin(project, eq(projectMember.projectId, project.id))
 			.innerJoin(

@@ -2163,24 +2163,6 @@ export function BuilderStudio({
 							</button>
 						</div>
 					)}
-
-					<button
-						type="button"
-						onClick={() => {
-							setLeftTab("database");
-							setSidebarCollapsed(false);
-							setMobilePane("studio");
-						}}
-						title="Configure Cloud tier & database"
-						className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition md:inline-flex ${
-							activeCloudTier === "pro"
-								? "border-emerald-600/40 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-								: "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-						}`}
-					>
-						<Cloud size={11} aria-hidden="true" />
-						<span>{activeCloudTier === "pro" ? "Cloud Pro · PostgreSQL" : "Normal Cloud · D1"}</span>
-					</button>
 				</div>
 
 				<div className="flex items-center gap-1.5 sm:gap-2">
@@ -2396,35 +2378,52 @@ export function BuilderStudio({
 									<p className="text-[11px] text-zinc-500">Applying migrations…</p>
 								)}
 
-								<div className="flex flex-wrap items-center justify-between gap-2">
-									<div role="group" aria-label="Cloud tier" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
-										{(
-											[
-												{ id: "normal", label: "Normal Cloud · D1" },
-												{ id: "pro", label: "Cloud Pro · PostgreSQL" },
-											] as const
-										).map((tier) => (
-											<button
-												key={tier.id}
-												type="button"
-												disabled={switchCloudTier.isPending}
-												aria-pressed={activeCloudTier === tier.id}
-												onClick={() => {
-													if (activeCloudTier !== tier.id) switchCloudTier.mutate(tier.id);
-												}}
-												className={`rounded-md px-2.5 py-1 font-medium transition ${
-													activeCloudTier === tier.id
-														? tier.id === "pro"
-															? "bg-emerald-600 text-white"
-															: "bg-indigo-600 text-white"
-														: "text-zinc-400 hover:text-zinc-200"
-												}`}
-											>
-												{tier.label}
-											</button>
-										))}
+								{(() => {
+									const cloudTierLocked =
+										(generationsQuery.data?.length ?? 0) > 0 ||
+										(versionsQuery.data?.versions.length ?? 0) > 0 ||
+										generate.isPending;
+									return (
+										<div className="flex flex-wrap items-center justify-between gap-2">
+											<div role="group" aria-label="Cloud tier" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+												{(
+													[
+														{ id: "normal", label: "Cloud" },
+														{ id: "pro", label: "Cloud Pro" },
+													] as const
+												).map((tier) => (
+													<button
+														key={tier.id}
+														type="button"
+														disabled={switchCloudTier.isPending || cloudTierLocked}
+														aria-pressed={activeCloudTier === tier.id}
+														title={cloudTierLocked ? "Cloud tier cannot be changed after a build has started." : undefined}
+														onClick={() => {
+															if (!cloudTierLocked && activeCloudTier !== tier.id) switchCloudTier.mutate(tier.id);
+														}}
+														className={`rounded-md px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${
+															activeCloudTier === tier.id
+																? tier.id === "pro"
+																	? "bg-emerald-600 text-white"
+																	: "bg-indigo-600 text-white"
+																: "text-zinc-400 hover:text-zinc-200"
+														}`}
+													>
+														{tier.label}
+													</button>
+												))}
+											</div>
+											{cloudTierLocked && (
+												<span className="text-[10px] text-zinc-500">Locked after build start</span>
+											)}
+										</div>
+									);
+								})()}
+								{switchCloudTier.isError && (
+									<div role="alert" className="rounded-lg bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+										{switchCloudTier.error.message}
 									</div>
-								</div>
+								)}
 
 								<div role="group" aria-label="Cloud environment" className="inline-flex w-fit items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
 									{(["preview", "production"] as const).map((environment) => (

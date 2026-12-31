@@ -469,6 +469,14 @@ describe("Cloud Pro (PostgreSQL + Hyperdrive + PGlite)", () => {
 			pgFactory,
 		});
 		expect(deployed.status).toBe("live");
+
+		// Once a build/version exists, changing cloudTier must be rejected with 409 Conflict.
+		const lockedPatchRes = await SELF.fetch(`${API_ORIGIN}/api/projects/${project.id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json", Origin: APP_ORIGIN, Cookie: cookie },
+			body: JSON.stringify({ cloudTier: "normal" }),
+		});
+		expect(lockedPatchRes.status).toBe(409);
 		const uploadCall = cfRequests.find((r) => r.url.includes("/workers/scripts/") && r.method === "PUT");
 		expect(uploadCall).toBeDefined();
 		const uploadMeta = JSON.parse(uploadCall!.body) as {

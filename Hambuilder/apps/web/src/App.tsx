@@ -356,8 +356,8 @@ function App() {
 								>
 									{(
 										[
-											{ id: "normal", label: "Normal Cloud (D1)" },
-											{ id: "pro", label: "Cloud Pro (PostgreSQL)" },
+											{ id: "normal", label: "Cloud" },
+											{ id: "pro", label: "Cloud Pro" },
 										] as const
 									).map((tier) => (
 										<button
